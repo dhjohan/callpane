@@ -1,0 +1,23 @@
+# Pre-commit hooks. CI runs the same secret scan, so a clean local run
+# means CI will not surprise you. Install: pre-commit install
+# Third-party hooks must be pinned to an immutable tag (done here).
+# Any hook pinned to a mutable tag must be reviewed before merge.
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-added-large-files
+        args: ["--maxkb=1024"]
+      - id: check-yaml
+      - id: check-toml
+      - id: check-json
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+      # NOTE: no line-ending hook here on purpose. Line endings are owned by
+      # .gitattributes (Rust/PowerShell CRLF, text-ish config LF, assets binary)
+      # so that checkout matches the repo policy without fighting git eol.
