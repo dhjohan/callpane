@@ -172,17 +172,29 @@ impl RevisionSuppression {
 
 /// The single source of truth mapping file paths to analyzable grammars.
 /// Anything not listed here is `Unknown` and must never claim to be analyzed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+///
+/// The analyzable families are TypeScript (`.ts`, `.mts`, `.cts`), TSX
+/// (`.tsx`), JavaScript (`.js`, `.mjs`, `.cjs`), JSX (`.jsx`), Python
+/// (`.py`, `.pyi`), Rust (`.rs`), and Go (`.go`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
-    /// `.ts`, `.mts`, `.cts`
+    /// TypeScript: `.ts`, `.mts`, `.cts`
     TypeScript,
-    /// `.tsx`
+    /// TypeScript with JSX: `.tsx`
     Tsx,
-    /// `.js`, `.mjs`, `.cjs`
+    /// JavaScript: `.js`, `.mjs`, `.cjs`
     JavaScript,
-    /// `.jsx`
+    /// JavaScript with JSX: `.jsx`
     Jsx,
+    /// Python: `.py`, `.pyi`
+    Python,
+    /// Rust: `.rs`
+    Rust,
+    /// Go: `.go`
+    Go,
     /// Extension not in the table.
     Unknown,
 }
@@ -199,11 +211,14 @@ impl Language {
             "tsx" => Self::Tsx,
             "js" | "mjs" | "cjs" => Self::JavaScript,
             "jsx" => Self::Jsx,
+            "py" | "pyi" => Self::Python,
+            "rs" => Self::Rust,
+            "go" => Self::Go,
             _ => Self::Unknown,
         }
     }
 
-    /// True only for the four grammars we support.
+    /// True for every language with a supported structural grammar.
     pub fn supports_flow_analysis(&self) -> bool {
         !matches!(self, Self::Unknown)
     }
@@ -215,6 +230,9 @@ impl Language {
             Self::Tsx => "tsx",
             Self::JavaScript => "javascript",
             Self::Jsx => "jsx",
+            Self::Python => "python",
+            Self::Rust => "rust",
+            Self::Go => "go",
             Self::Unknown => "unknown",
         }
     }

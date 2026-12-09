@@ -155,12 +155,19 @@ fn language_classifies_every_supported_extension_case_insensitively() {
         ("source.mjs", Language::JavaScript),
         ("source.cjs", Language::JavaScript),
         ("source.jsx", Language::Jsx),
+        ("source.py", Language::Python),
+        ("source.PY", Language::Python),
+        ("source.pyi", Language::Python),
+        ("source.rs", Language::Rust),
+        ("source.RS", Language::Rust),
+        ("source.go", Language::Go),
+        ("source.GO", Language::Go),
         ("source.TS", Language::TypeScript),
     ] {
         assert_eq!(Language::from_path(Path::new(path)), expected, "{path}");
     }
 
-    for path in ["source.py", "source.md", "source"] {
+    for path in ["source.pyc", "source.json", "source"] {
         assert_eq!(Language::from_path(Path::new(path)), Language::Unknown);
     }
 }
@@ -172,6 +179,9 @@ fn only_unknown_language_does_not_support_flow_analysis() {
         Language::Tsx,
         Language::JavaScript,
         Language::Jsx,
+        Language::Python,
+        Language::Rust,
+        Language::Go,
     ] {
         assert!(language.supports_flow_analysis());
     }
@@ -196,6 +206,12 @@ fn serialized_enum_casing_is_stable() {
         serde_json::to_string(&RevisionSide::Old).unwrap(),
         "\"old\""
     );
+    assert_eq!(
+        serde_json::to_string(&Language::Python).unwrap(),
+        "\"python\""
+    );
+    assert_eq!(serde_json::to_string(&Language::Rust).unwrap(), "\"rust\"");
+    assert_eq!(serde_json::to_string(&Language::Go).unwrap(), "\"go\"");
 }
 
 #[test]
