@@ -255,8 +255,12 @@ impl RepoContext {
 /// Return a symlink target as raw bytes.
 ///
 /// On Unix this is the exact byte sequence Git stores in a symlink blob. Other
-/// platforms expose no byte-oriented `OsStr` in stable std, so there the target
-/// is encoded as UTF-8, which is how those platforms represent link targets.
+/// platforms expose no byte-oriented `OsStr` in stable std: a UTF-8 target is
+/// returned as its UTF-8 bytes (identical to Git's blob bytes for the targets
+/// Git actually stores as UTF-8), and a non-UTF-8 target is encoded losslessly
+/// as wide characters rather than lossily. Exact blob bytes on those platforms
+/// require reading the tree/index entry instead of the worktree, which a later
+/// slice implements.
 #[cfg(unix)]
 fn symlink_target_bytes(target: &std::ffi::OsStr) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
@@ -266,7 +270,14 @@ fn symlink_target_bytes(target: &std::ffi::OsStr) -> Vec<u8> {
 /// Return a symlink target as raw bytes; see the Unix variant for the contract.
 #[cfg(not(unix))]
 fn symlink_target_bytes(target: &std::ffi::OsStr) -> Vec<u8> {
-    target.to_string_lossy().into_owned().into_bytes()
+    if let Some(text) = target.to_str() {
+        return text.as_bytes().to_vec();
+    }
+    use std::os::windows::ffi::OsStrExt;
+    target
+        .encode_wide()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect()
 }
 
 fn open_options() -> gix::open::Options {
