@@ -10,7 +10,6 @@ repository.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-fd-core = { path = "../fd-core" }
 gix = "=0.91.0"
 
 [dev-dependencies]
