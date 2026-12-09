@@ -13,12 +13,17 @@
 //! and not `Sync`, so each operation reopens a fresh handle instead of sharing or
 //! caching one. Besides making the ownership boundary explicit, this ensures sequential
 //! operations observe commits made between them.
+//!
+//! Worktree reads are byte-safe: [`RepoContext::read_worktree_entry`] distinguishes
+//! missing entries, exact file bytes, symlink target bytes, and a size-budget rejection
+//! checked before any read, and it propagates I/O errors instead of substituting other
+//! content.
 
 #![deny(missing_docs)]
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// A typed failure while discovering, opening, or resolving a repository revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +54,11 @@ pub enum GitError {
         /// Diagnostic supplied by gix or by repository validation.
         source: String,
     },
+    /// A worktree path was absolute or contained a `..` component.
+    InvalidPath {
+        /// The offending path as supplied by the caller.
+        path: String,
+    },
 }
 
 impl fmt::Display for GitError {
@@ -68,11 +78,38 @@ impl fmt::Display for GitError {
                 write!(formatter, "revision {revspec:?} did not resolve: {reason}")
             }
             Self::Git { source } => write!(formatter, "Git operation failed: {source}"),
+            Self::InvalidPath { path } => {
+                write!(formatter, "invalid worktree-relative path: {path}")
+            }
         }
     }
 }
 
 impl std::error::Error for GitError {}
+
+/// The plan's worktree/diff size budget for a single worktree entry: 4 MB.
+///
+/// This budget is contract, not a tuning knob; see the repository invariants.
+pub const MAX_WORKTREE_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// The byte-safe outcome of reading one worktree entry.
+///
+/// The entry's own metadata decides the variant: symlinks are never followed,
+/// and file contents are returned as exact bytes with no lossy conversion, so
+/// non-UTF-8 content stays byte-identical.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeContent {
+    /// The path does not exist in the worktree.
+    Missing,
+    /// Exact bytes of a regular file; never lossy-converted.
+    File(Vec<u8>),
+    /// The symlink's own target bytes, matching Git's symlink blob
+    /// representation; never the linked file's content.
+    Symlink(Vec<u8>),
+    /// The entry is a regular file whose length exceeded the budget. The size
+    /// was checked before any read, so no bytes were materialized.
+    TooLarge,
+}
 
 /// Paths identifying a repository, with no cached repository handle.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +185,112 @@ impl RepoContext {
             reason: format!("{error:#}"),
         })
     }
+
+    /// Read one worktree entry byte-safely, relative to the working-directory root.
+    ///
+    /// `relative` must be a worktree-relative path: absolute paths and paths
+    /// containing a `..` component are rejected with
+    /// [`GitError::InvalidPath`]. The entry is inspected with
+    /// `symlink_metadata`, so symlinks are never followed. A regular file whose
+    /// metadata length exceeds `max_bytes` yields [`WorktreeContent::TooLarge`]
+    /// without reading any bytes; smaller files are read exactly. Read and stat
+    /// failures propagate as [`GitError::Io`]; no other content (HEAD, index) is
+    /// ever substituted. Nothing is cached between calls.
+    pub fn read_worktree_entry(
+        &self,
+        relative: &Path,
+        max_bytes: usize,
+    ) -> Result<WorktreeContent, GitError> {
+        // Windows prefix-only paths such as `C:foo` are neither absolute nor
+        // rooted, but `Path::join` replaces the whole base with them, which
+        // would read outside the worktree. They are rejected on Windows;
+        // other platforms have no prefix component, and a colon is legal in
+        // a Unix file name.
+        #[cfg(windows)]
+        let has_prefix = relative
+            .components()
+            .any(|component| matches!(component, Component::Prefix(_)));
+        #[cfg(not(windows))]
+        let has_prefix = false;
+
+        if relative.is_absolute()
+            || relative.has_root()
+            || has_prefix
+            || relative
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err(GitError::InvalidPath {
+                path: relative.display().to_string(),
+            });
+        }
+        let absolute = self.path().join(relative);
+        let metadata = match std::fs::symlink_metadata(&absolute) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(WorktreeContent::Missing);
+            }
+            Err(error) => {
+                return Err(GitError::Io(format!(
+                    "stat {} failed: {error}",
+                    relative.display()
+                )));
+            }
+        };
+
+        if metadata.is_file() {
+            if metadata.len() > max_bytes as u64 {
+                return Ok(WorktreeContent::TooLarge);
+            }
+            let bytes = std::fs::read(&absolute).map_err(|error| {
+                GitError::Io(format!("read {} failed: {error}", relative.display()))
+            })?;
+            Ok(WorktreeContent::File(bytes))
+        } else if metadata.file_type().is_symlink() {
+            let target = std::fs::read_link(&absolute).map_err(|error| {
+                GitError::Io(format!(
+                    "read symlink target of {} failed: {error}",
+                    relative.display()
+                ))
+            })?;
+            Ok(WorktreeContent::Symlink(symlink_target_bytes(
+                target.as_os_str(),
+            )))
+        } else {
+            Err(GitError::Io(format!(
+                "{} is not a file or symlink",
+                relative.display()
+            )))
+        }
+    }
+}
+
+/// Return a symlink target as raw bytes.
+///
+/// On Unix this is the exact byte sequence Git stores in a symlink blob. Other
+/// platforms expose no byte-oriented `OsStr` in stable std: a UTF-8 target is
+/// returned as its UTF-8 bytes (identical to Git's blob bytes for the targets
+/// Git actually stores as UTF-8), and a non-UTF-8 target is encoded losslessly
+/// as wide characters rather than lossily. Exact blob bytes on those platforms
+/// require reading the tree/index entry instead of the worktree, which a later
+/// slice implements.
+#[cfg(unix)]
+fn symlink_target_bytes(target: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    target.as_bytes().to_vec()
+}
+
+/// Return a symlink target as raw bytes; see the Unix variant for the contract.
+#[cfg(not(unix))]
+fn symlink_target_bytes(target: &std::ffi::OsStr) -> Vec<u8> {
+    if let Some(text) = target.to_str() {
+        return text.as_bytes().to_vec();
+    }
+    use std::os::windows::ffi::OsStrExt;
+    target
+        .encode_wide()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect()
 }
 
 fn open_options() -> gix::open::Options {
