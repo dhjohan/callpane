@@ -1,0 +1,35 @@
+# Line-ending policy for this repository.
+#
+# Rust and PowerShell check out with CRLF (native Windows tooling); docs,
+# config, data, and license files check out with LF (portable, diff-friendly);
+# binary assets are never converted. The worktree checkout always matches the
+# attribute, so no contributor has to remember a per-file rule.
+#
+# See AGENTS.md: line endings are owned by this file, not by per-file overrides.
+
+# --- Text with CRLF on checkout ---
+*.rs  text eol=crlf
+*.ps1 text eol=crlf
+
+# --- Text with LF on checkout ---
+*.md    text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.json  text eol=lf
+*.toml  text eol=lf
+*.lock  text eol=lf
+LICENSE text eol=lf
+SECURITY.md text eol=lf
+
+# --- Binary assets: never normalized, never textually diffed ---
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.ico   binary
+*.icns  binary
+*.woff  binary
+*.woff2 binary
+*.ttf   binary
+*.otf   binary
+*.snap  binary
