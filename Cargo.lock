@@ -266,7 +266,6 @@ dependencies = [
 name = "fd-git"
 version = "0.1.0"
 dependencies = [
- "fd-core",
  "gix",
  "tempfile",
 ]
