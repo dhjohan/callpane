@@ -200,8 +200,21 @@ fn uninspectable_configuration_fails_closed() {
     let fixture = Fixture::new();
     let context = RepoContext::discover(fixture.root()).expect("discover valid repository");
     fs::write(context.git_dir().join("config"), "[core\n").expect("corrupt fixture configuration");
+    let error = context
+        .open()
+        .expect_err("malformed configuration must not silently open");
     assert!(
-        context.open().is_err(),
-        "malformed configuration must not silently open"
+        matches!(error, GitError::Io(_)),
+        "strict config failure must be a typed Io error, got {error:?}"
+    );
+}
+
+#[test]
+fn corrupt_configuration_fails_closed_even_at_discovery() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root().join(".git/config"), "[core\n").expect("corrupt fixture config");
+    assert!(
+        RepoContext::discover(fixture.root()).is_err(),
+        "malformed configuration must fail closed during discovery too"
     );
 }

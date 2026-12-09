@@ -35,6 +35,8 @@ pub enum GitError {
         /// Sorted, deduplicated full configuration key names.
         offending: Vec<String>,
     },
+    /// The discovered repository has no working directory (bare repository).
+    BareRepository,
     /// A revision could not be resolved to a commit.
     RevisionNotFound {
         /// The revision specification supplied by the caller.
@@ -61,6 +63,7 @@ impl fmt::Display for GitError {
                 "unsafe external Git filter configuration: {}",
                 offending.join(", ")
             ),
+            Self::BareRepository => write!(formatter, "repository has no working directory"),
             Self::RevisionNotFound { revspec, reason } => {
                 write!(formatter, "revision {revspec:?} did not resolve: {reason}")
             }
@@ -102,7 +105,7 @@ impl RepoContext {
         enforce_filter_policy(&repository)?;
         let path = repository
             .workdir()
-            .ok_or_else(|| GitError::Io("repository has no working directory".to_owned()))?
+            .ok_or(GitError::BareRepository)?
             .to_path_buf();
         let git_dir = repository.git_dir().to_path_buf();
         Ok(Self { path, git_dir })

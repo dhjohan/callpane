@@ -130,3 +130,104 @@ fn non_commit_revisions_error_instead_of_panicking() {
         }
     }
 }
+
+#[test]
+fn required_driver_key_is_refused() {
+    let fixture = Fixture::new(&["[filter \"req\"]\n\trequired = true\n"]);
+
+    assert_eq!(
+        RepoContext::discover(fixture.root()).expect_err("filter.required must be refused"),
+        GitError::UnsafeRepositoryConfig {
+            offending: vec!["filter.req.required".to_owned()],
+        }
+    );
+}
+
+#[test]
+fn legacy_dotted_filter_header_is_refused() {
+    let fixture = Fixture::new(&["[filter.dotted]\n\tclean = /bin/echo hi\n"]);
+
+    assert_eq!(
+        RepoContext::discover(fixture.root())
+            .expect_err("legacy dotted filter header must be refused"),
+        GitError::UnsafeRepositoryConfig {
+            offending: vec!["filter.dotted.clean".to_owned()],
+        }
+    );
+}
+
+#[test]
+fn included_config_cannot_hide_a_driver_because_includes_are_not_followed() {
+    let included = Fixture::new(&["[filter \"hidden\"]\n\tprocess = /bin/echo hi\n"]);
+    let temp = tempfile::tempdir().expect("create fixture directory");
+    let root = temp.path().to_path_buf();
+    let status = Command::new("git")
+        .current_dir(&root)
+        .args(["init", "-q"])
+        .status()
+        .expect("initialize fixture in process");
+    assert!(status.success(), "git init must succeed");
+    git(&root, &["config", "user.name", "Fixture"]);
+    git(&root, &["config", "user.email", "fixture@example.invalid"]);
+    fs::write(root.join("fixture.txt"), "one\n").expect("write fixture file");
+    git(&root, &["add", "fixture.txt"]);
+    git(&root, &["commit", "-q", "-m", "initial"]);
+    // Point at a config file that declares an external driver. gix opens with
+    // includes disabled (no_follow), so this declaration is never loaded and
+    // never executable: the repository opens. If gix ever starts following
+    // includes, this test fails and the safety argument must be revisited.
+    let included_path = included.root().join(".git/config");
+    git(
+        &root,
+        &[
+            "config",
+            "include.path",
+            included_path.to_string_lossy().as_ref(),
+        ],
+    );
+
+    RepoContext::discover(&root)
+        .and_then(|context| context.open())
+        .expect("an unfollowed include cannot execute or hide a driver; the repo must open");
+}
+
+#[test]
+fn non_utf8_filter_subsection_name_fails_closed() {
+    let temp = tempfile::tempdir().expect("create fixture directory");
+    let root = temp.path().to_path_buf();
+    let status = Command::new("git")
+        .current_dir(&root)
+        .args(["init", "-q"])
+        .status()
+        .expect("initialize fixture in process");
+    assert!(status.success(), "git init must succeed");
+    git(&root, &["config", "user.name", "Fixture"]);
+    git(&root, &["config", "user.email", "fixture@example.invalid"]);
+    fs::write(root.join("fixture.txt"), "one\n").expect("write fixture file");
+    git(&root, &["add", "fixture.txt"]);
+    git(&root, &["commit", "-q", "-m", "initial"]);
+    // Raw non-UTF-8 bytes in a quoted subsection name: the policy must fail
+    // closed rather than skip the section.
+    let mut config = fs::read(root.join(".git/config")).expect("read config");
+    config.extend_from_slice(b"[filter \"\xff\xfe\"]\n\tclean = /bin/echo hi\n");
+    fs::write(root.join(".git/config"), config).expect("write config");
+
+    RepoContext::discover(&root).expect_err("non-UTF-8 filter subsection must fail closed");
+}
+
+#[test]
+fn bare_repository_is_a_typed_error() {
+    let temp = tempfile::tempdir().expect("create fixture directory");
+    let root = temp.path().to_path_buf();
+    let status = Command::new("git")
+        .current_dir(&root)
+        .args(["init", "--bare", "-q"])
+        .status()
+        .expect("initialize bare fixture in process");
+    assert!(status.success(), "git init --bare must succeed");
+
+    assert_eq!(
+        RepoContext::discover(&root).expect_err("bare repository has no worktree"),
+        GitError::BareRepository
+    );
+}
