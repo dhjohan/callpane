@@ -1,0 +1,82 @@
+# Rust CI: lockfile verification, formatting, strict lint, tests, and dependency
+# advisory audit. Runs on every push and PR targeting main.
+#
+# Matrix rationale:
+#   - 1.100.0 leg enforces the declared MSRV contract (rust-version in Cargo.toml).
+#   - stable leg catches toolchain drift and future-lint regressions.
+#   - ubuntu-latest + windows-latest: the desktop UI slice targets Windows, so
+#     Windows breakage must be visible now, not at slice 16.
+#
+# Every third-party action is pinned to a full 40-character commit SHA with the
+# human-readable tag as a comment. Mutable tags (@v4) are forbidden.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Least privilege at the top level; no job needs write access.
+permissions:
+  contents: read
+
+# One shell everywhere: bash exists on both runner images, so run steps do not
+# need PowerShell/bash branching (e.g. /dev/null redirection stays valid).
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, ${{ matrix.toolchain }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        toolchain: ["1.100.0", "stable"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master@df2a88e (2026-11-15)
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2.9.x
+
+      - name: Verify lockfile is up to date
+        run: cargo metadata --locked --format-version 1 >/dev/null
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Lint (deny all warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace --locked
+
+  audit:
+    name: Dependency advisory audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master@df2a88e (2026-11-15)
+        with:
+          toolchain: stable
+
+      # cargo-audit 0.23.0: Apache-2.0 OR MIT, rustsec/rustsec, MSRV 1.88 (below
+      # our 1.100.0). Pinned by version; bump via a chore PR, never implicitly.
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+
+      - name: Audit Cargo.lock against RustSec advisory DB
+        run: cargo audit
