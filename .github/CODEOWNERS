@@ -1,0 +1,9 @@
+# Default owners for everything in the repository.
+# CODEOWNERS only enforces when branch protection requires code owner review.
+* @dhjohan
+
+# Repo governance files require an explicit owner review.
+/.github/ @dhjohan
+/AGENTS.md @dhjohan
+/LICENSE @dhjohan
+/SECURITY.md @dhjohan
