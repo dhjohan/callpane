@@ -1,0 +1,59 @@
+# --- Rust build output ---
+/target
+target/
+**/*.rs.bk
+*.pdb
+
+# --- Secrets and local environment ---
+# Never commit real secrets. Sanitized samples belong in .env.example.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+*.keystore
+
+# --- Local agent / MCP / editor configs (may hold tokens or personal paths) ---
+.claude/settings.local.json
+.cursor/
+.cursorrules
+.aider*
+.continue/
+.codex/
+.windsurf/
+.roo/
+.mcp.json
+.mcp.local.json
+.idea/
+.vscode/
+*.code-workspace
+*.iml
+
+# --- OS files ---
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+desktop.ini
+
+# --- Logs, local databases, scratch ---
+*.log
+logs/
+*.sqlite
+*.sqlite3
+*.db
+*.duckdb
+scratch/
+tmp/
+*.tmp
+
+# --- Local run artifacts ---
+callpane
+/dist
