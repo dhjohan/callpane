@@ -65,6 +65,19 @@ fn identity_key_covers_every_semantic_field() {
         }
         .identity_key()
     );
+    // Revision strings may contain ':' (legal in ref names); identity must not alias.
+    assert_ne!(
+        DiffTarget::Range {
+            from: "a:b".into(),
+            to: "c".into(),
+        }
+        .identity_key(),
+        DiffTarget::Range {
+            from: "a".into(),
+            to: "b:c".into(),
+        }
+        .identity_key(),
+    );
 }
 
 #[test]

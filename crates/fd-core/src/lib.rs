@@ -249,7 +249,10 @@ impl DiffTarget {
     /// Canonical semantic identity. Every semantic field participates:
     /// `local:head:true`, `local:HEAD:true` are different strings only because
     /// base_commit was given explicitly; `None` canonicalizes to "head"
-    /// (documented default base). Different base or include_untracked MUST differ.
+    /// (documented default base). Different base, include_untracked, from, or
+    /// to MUST produce different keys. Range fields are length-prefixed so
+    /// revision strings containing `:` cannot alias another target's identity
+    /// (`range:3:a:b:1:c` cannot collide with `range:1:a:3:b:c`).
     pub fn identity_key(&self) -> String {
         match self {
             Self::Local {
@@ -260,7 +263,9 @@ impl DiffTarget {
                 base_commit.as_deref().unwrap_or("head"),
                 include_untracked
             ),
-            Self::Range { from, to } => format!("range:{from}:{to}"),
+            Self::Range { from, to } => {
+                format!("range:{}:{}:{}:{}", from.len(), from, to.len(), to)
+            }
         }
     }
 
