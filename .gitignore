@@ -55,5 +55,5 @@ tmp/
 *.tmp
 
 # --- Local run artifacts ---
-callpane
+/callpane
 /dist

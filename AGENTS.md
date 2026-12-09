@@ -8,9 +8,11 @@ paths, or private URLs here: this repository is public.
 ## Current state (verify before assuming)
 
 Public Rust workspace for `callpane` (binary) that answers "what changed, and how
-might it affect execution flow?" from exact Git revisions. Today only licensing,
-guardrails, and governance exist. Cargo commands below apply once the workspace
-skeleton lands; until then `guardrails` CI (gitleaks + actionlint) is the only CI.
+might it affect execution flow?" from exact Git revisions. Today the workspace
+skeleton plus two CI workflows exist: `guardrails` (gitleaks + actionlint) and
+`ci` (fmt/clippy/test/audit matrix on MSRV 1.100.0 and stable). Feature crates
+and CLI subcommands land in their own PRs; the binary currently supports
+`--version` and `--help` only.
 
 ## Exact commands
 
@@ -21,7 +23,7 @@ skeleton lands; until then `guardrails` CI (gitleaks + actionlint) is the only C
 | Lint | `cargo clippy --workspace --all-targets --locked -- -D warnings` |
 | Tests | `cargo test --workspace --locked` |
 | Secret scan (local) | `pre-commit run --all-files` or `gitleaks git . --redact` |
-| Headless CLI | `cargo run -p callpane -- list --format text` (after skeleton) |
+| Run the binary | `cargo run -p callpane -- --version` |
 
 Local toolchain must match CI MSRV: Rust **1.100.0** (edition 2024). Do not raise
 MSRV and docs separately; change both in the same PR.
@@ -73,6 +75,9 @@ fd-git: Git only. No Tree-sitter, no semantic analysis, no UI.
   propagate a typed error / Because every analysis failure must be a visible notice.
 - Don't follow symlinks or substitute HEAD/index bytes after a worktree read failure /
   Instead report the outcome / Because silently showing other bytes is a correctness lie.
+- Don't publish partial analysis results when a budget or wall-clock deadline expires /
+  Instead emit a terminal `FlowFailed` carrying the truncation reason / Because a
+  partial graph presented as a complete answer is a correctness lie.
 - Don't run external processes or trust repo-local Git config when opening a repo
   (filter drivers can execute commands) / Instead disable external filters and treat
   hostile configs as an error / Because opening an untrusted repo must not execute code.
@@ -84,6 +89,8 @@ fd-git: Git only. No Tree-sitter, no semantic analysis, no UI.
 ## Git & PR rules
 
 - One branch per plan step or sub-step: `chore/`, `ci/`, `docs/`, `feat/`, `fix/`, `sec/`.
+- Each PR is one coherent concern of roughly 300-600 changed lines; larger work is
+  split into lettered sub-PRs (1A/1B/1C/...) tracked in the plan.
 - Conventional Commits, one coherent concern per commit, public-ready messages.
 - Inspect `git status` and `git diff --staged` before every commit.
 - Fast-forward only; delete branches after merge.
