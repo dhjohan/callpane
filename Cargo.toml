@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["bin/callpane"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "Apache-2.0"
+repository = "https://github.com/dhjohan/callpane"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
