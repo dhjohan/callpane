@@ -243,3 +243,27 @@ fn unreadable_file_propagates_io_error() {
         "a permission-denied read must propagate as Io, got {result:?}"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn rooted_and_prefix_paths_are_invalid_path() {
+    // `\foo` is rooted but not absolute, and `C:foo` carries a prefix
+    // without a root: both make `Path::join` discard the worktree base,
+    // so both must be rejected. Neither form can appear in a Git-derived
+    // path, but the validation's claim is 'worktree-relative', and a
+    // caller-supplied string must not be able to escape it.
+    let fixture = Fixture::new();
+    for path in [Path::new("\\foo"), Path::new("C:foo")] {
+        let error = fixture
+            .context
+            .read_worktree_entry(path, MAX_WORKTREE_FILE_BYTES)
+            .expect_err("rooted and prefix-only paths must be rejected");
+        assert_eq!(
+            error,
+            GitError::InvalidPath {
+                path: path.display().to_string(),
+            },
+            "{path:?}"
+        );
+    }
+}

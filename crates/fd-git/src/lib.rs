@@ -201,8 +201,21 @@ impl RepoContext {
         relative: &Path,
         max_bytes: usize,
     ) -> Result<WorktreeContent, GitError> {
+        // Windows prefix-only paths such as `C:foo` are neither absolute nor
+        // rooted, but `Path::join` replaces the whole base with them, which
+        // would read outside the worktree. They are rejected on Windows;
+        // other platforms have no prefix component, and a colon is legal in
+        // a Unix file name.
+        #[cfg(windows)]
+        let has_prefix = relative
+            .components()
+            .any(|component| matches!(component, Component::Prefix(_)));
+        #[cfg(not(windows))]
+        let has_prefix = false;
+
         if relative.is_absolute()
             || relative.has_root()
+            || has_prefix
             || relative
                 .components()
                 .any(|component| matches!(component, Component::ParentDir))
