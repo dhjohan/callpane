@@ -1,0 +1,510 @@
+//! Deterministic committed-range manifests and immutable session identity.
+//!
+//! [`RepoContext::range_manifest`] diffs the committed trees of two pinned
+//! revisions with gix's tree diff (`Tree::changes()` +
+//! `for_each_to_obtain_tree`, gix 0.91.0) and records every changed file by
+//! its canonical path BYTES. Both endpoints are pinned once via
+//! [`RepoContext::pinned_commit`] (annotated tags peel to commits), and every
+//! read uses those exact OIDs against committed trees only — never the current
+//! worktree — so a ref moving mid-analysis cannot change the manifest.
+//!
+//! Rename detection uses gix's rewrite tracking restricted to exact-content
+//! matches (`gix::diff::Rewrites { percentage: None, .. }`, i.e. source and
+//! destination carry the same blob OID — the exact-blob rename heuristic,
+//! implemented by gix itself without reading blob contents for similarity
+//! scoring). `old_path` is preserved on renames.
+//!
+//! Binary detection sniffs at most the first 8000 bytes of the changed blob
+//! (the new side, or the old side for deletions) through a bounded preflight
+//! read: the object header is read first without decoding any data, objects
+//! within the sniff window are read whole (bounded by the window), and larger
+//! loose objects are prefix-inflated into a bounded output buffer — the whole
+//! file is never decoded for a sniff.
+//!
+//! Entries are sorted by canonical path bytes (no `HashMap` anywhere in
+//! output construction), and two distinct non-UTF-8 paths that would collapse
+//! to the same lossy display label are a typed error
+//! ([`GitError::AmbiguousDisplayPath`]), never a silent merge.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use fd_core::{DiffTarget, Language};
+
+use crate::diff::is_binary;
+use crate::{GitError, RepoContext};
+
+/// Leading content bytes sniffed for binary detection, the same window as
+/// [`crate::diff::is_binary`].
+const BINARY_SNIFF_LEN: usize = 8000;
+
+/// Slack for the loose-object header (`"<kind> <size>\0"`, at most 27 bytes)
+/// inside the bounded prefix-inflate output buffer.
+const LOOSE_HEADER_SLACK: usize = 32;
+
+/// Cap on compressed bytes read while prefix-inflating one loose object.
+const LOOSE_PREFIX_INPUT_CAP: usize = 64 * 1024 * 1024;
+
+/// A single changed file entry. Identity is the canonical Git path BYTES.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChange {
+    /// Canonical Git path bytes (identity, not display).
+    pub path: Vec<u8>,
+    /// Old path for renames, when the path changed.
+    pub old_path: Option<Vec<u8>>,
+    /// What happened to the file.
+    pub status: ChangeStatus,
+    /// Language classification from fd-core (extension table).
+    pub language: fd_core::Language,
+    /// Whether either side's content looks binary (NUL in first 8000 bytes).
+    pub binary: bool,
+}
+
+/// Status of a changed file. Unmerged/conflict is explicit, never fabricated content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeStatus {
+    /// The path exists only in the new tree.
+    Added,
+    /// The path exists in both trees with different content or mode.
+    Modified,
+    /// The path exists only in the old tree.
+    Deleted,
+    /// The path moved with identical content (exact-blob rename).
+    Renamed,
+    /// The entry kind changed (e.g. regular file to symlink).
+    TypeChanged,
+    /// Unmerged/conflict state. Committed trees never produce this; it exists
+    /// so the local-change merge (a later slice) reports it explicitly instead
+    /// of fabricating content.
+    Unmerged,
+}
+
+/// Deterministic committed-range manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Manifest {
+    /// The pinned start commit of the range.
+    pub from: gix::ObjectId,
+    /// The pinned end commit of the range.
+    pub to: gix::ObjectId,
+    /// Entries sorted by canonical path bytes (BTreeMap semantics).
+    pub entries: Vec<FileChange>,
+}
+
+/// Immutable session identity: repository + complete target identity + monotonic generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineSessionSnapshot {
+    /// Repository working-directory root.
+    pub repo_path: PathBuf,
+    /// The diff target this session answers to (complete semantic identity).
+    pub target: DiffTarget,
+    /// Monotonic generation; a different generation is a different snapshot.
+    pub generation: u64,
+    /// The manifest this session opened with.
+    pub manifest: Arc<Manifest>,
+}
+
+impl EngineSessionSnapshot {
+    /// A stable identity string including repo path, target identity_key(), and generation.
+    ///
+    /// The repo path is hex-encoded from its lossless `as_encoded_bytes`, so
+    /// non-UTF-8 roots cannot collide. Every semantic field of the target
+    /// participates through `identity_key()` (e.g. `DiffTarget::Local` with
+    /// `include_untracked` true vs false share a label but not an identity),
+    /// and the generation is part of the string, so different generations
+    /// always yield different identities.
+    pub fn identity(&self) -> String {
+        format!(
+            "callpane-session:repo={}:target={}:generation={}",
+            hex_encode(self.repo_path.as_os_str().as_encoded_bytes()),
+            self.target.identity_key(),
+            self.generation,
+        )
+    }
+}
+
+/// One recorded change before language classification and binary sniffing.
+struct RawChange {
+    path: Vec<u8>,
+    old_path: Option<Vec<u8>>,
+    status: ChangeStatus,
+    /// The object whose prefix decides `binary`: the new side, or the old
+    /// side for deletions.
+    sniff: gix::ObjectId,
+}
+
+impl RepoContext {
+    /// Build a deterministic manifest for the committed range from..to.
+    ///
+    /// Both endpoints are pinned ONCE via pinned_commit (annotated tags peel to
+    /// commits), and all reads use those exact OIDs: committed trees only,
+    /// never the current worktree. Renames preserve old_path. No .git entries
+    /// appear in the output. Two distinct non-UTF-8 paths that collapse to the
+    /// same lossy display label must produce a typed error, never a silent merge.
+    pub fn range_manifest(&self, from: &str, to: &str) -> Result<Manifest, GitError> {
+        // Pin both endpoints once; every read below reuses these exact OIDs.
+        let from_id = self.pinned_commit(from)?;
+        let to_id = self.pinned_commit(to)?;
+        let repository = self.open()?;
+        let tree_of = |id: gix::ObjectId| -> Result<gix::Tree<'_>, GitError> {
+            repository
+                .find_commit(id)
+                .and_then(|commit| commit.tree())
+                .map_err(|error| GitError::Git {
+                    source: format!("{error:#}"),
+                })
+        };
+        let from_tree = tree_of(from_id)?;
+        let to_tree = tree_of(to_id)?;
+
+        let mut platform = from_tree.changes().map_err(|error| GitError::Git {
+            source: format!("{error:#}"),
+        })?;
+        platform.options(|options| {
+            options.track_path();
+            // Exact-content rewrite tracking only: `percentage: None` makes
+            // gix accept just 100%-identical matches (same blob OID), the
+            // exact-blob rename heuristic, without similarity scoring over
+            // blob contents. `limit: 0` means no limit; exact matches are
+            // found before any limit applies anyway.
+            options.track_rewrites(Some(gix::diff::Rewrites {
+                copies: None,
+                percentage: None,
+                limit: 0,
+                track_empty: true,
+            }));
+        });
+
+        let mut raw: Vec<RawChange> = Vec::new();
+        platform
+            .for_each_to_obtain_tree(&to_tree, |change| {
+                record_change(change, &mut raw);
+                Ok(ControlFlow::Continue(()))
+            })
+            .map_err(|error| GitError::Git {
+                source: format!("{error:#}"),
+            })?;
+
+        // Deterministic order: canonical path bytes.
+        raw.sort_by(|left, right| left.path.cmp(&right.path));
+        check_display_labels(&raw)?;
+
+        let mut entries = Vec::with_capacity(raw.len());
+        for item in raw {
+            let binary = sniff_blob_binary(&repository, item.sniff)?;
+            let language = language_for_path_bytes(&item.path);
+            entries.push(FileChange {
+                path: item.path,
+                old_path: item.old_path,
+                status: item.status,
+                language,
+                binary,
+            });
+        }
+        Ok(Manifest {
+            from: from_id,
+            to: to_id,
+            entries,
+        })
+    }
+}
+
+/// Record one tree-diff change, skipping directory entries and `.git` paths.
+fn record_change(change: gix::object::tree::diff::Change<'_, '_, '_>, raw: &mut Vec<RawChange>) {
+    use gix::object::tree::diff::Change;
+    match change {
+        Change::Addition {
+            location,
+            entry_mode,
+            id,
+            ..
+        } => {
+            if entry_mode.is_tree() || is_git_path(bstr_bytes(location)) {
+                return;
+            }
+            raw.push(RawChange {
+                path: bstr_bytes(location).to_vec(),
+                old_path: None,
+                status: ChangeStatus::Added,
+                sniff: id.detach(),
+            });
+        }
+        Change::Deletion {
+            location,
+            entry_mode,
+            id,
+            ..
+        } => {
+            if entry_mode.is_tree() || is_git_path(bstr_bytes(location)) {
+                return;
+            }
+            raw.push(RawChange {
+                path: bstr_bytes(location).to_vec(),
+                old_path: None,
+                status: ChangeStatus::Deleted,
+                // The new side is absent; sniff the old blob.
+                sniff: id.detach(),
+            });
+        }
+        Change::Modification {
+            location,
+            previous_entry_mode,
+            entry_mode,
+            id,
+            ..
+        } => {
+            if entry_mode.is_tree()
+                || previous_entry_mode.is_tree()
+                || is_git_path(bstr_bytes(location))
+            {
+                return;
+            }
+            let status = if previous_entry_mode.kind() != entry_mode.kind() {
+                ChangeStatus::TypeChanged
+            } else {
+                ChangeStatus::Modified
+            };
+            raw.push(RawChange {
+                path: bstr_bytes(location).to_vec(),
+                old_path: None,
+                status,
+                sniff: id.detach(),
+            });
+        }
+        Change::Rewrite {
+            source_location,
+            source_entry_mode,
+            entry_mode,
+            location,
+            id,
+            copy,
+            ..
+        } => {
+            if entry_mode.is_tree()
+                || source_entry_mode.is_tree()
+                || is_git_path(bstr_bytes(location))
+                || is_git_path(bstr_bytes(source_location))
+            {
+                return;
+            }
+            let source = bstr_bytes(source_location).to_vec();
+            let (status, old_path) = if copy {
+                (ChangeStatus::Added, None)
+            } else if source_entry_mode.kind() != entry_mode.kind() {
+                (ChangeStatus::TypeChanged, Some(source))
+            } else {
+                (ChangeStatus::Renamed, Some(source))
+            };
+            raw.push(RawChange {
+                path: bstr_bytes(location).to_vec(),
+                old_path,
+                status,
+                sniff: id.detach(),
+            });
+        }
+    }
+}
+
+/// True for paths whose first component is `.git`; such entries never appear
+/// in a manifest.
+fn is_git_path(path: &[u8]) -> bool {
+    let first = match path.iter().position(|byte| *byte == b'/') {
+        Some(index) => &path[..index],
+        None => path,
+    };
+    first == b".git"
+}
+
+/// Byte slice of a `BStr` location, pinned to `&[u8]` for inference.
+fn bstr_bytes(value: &gix::bstr::BStr) -> &[u8] {
+    value.as_ref()
+}
+
+/// Reject distinct canonical paths that share a lossy display label.
+///
+/// Display labels come from `String::from_utf8_lossy`, which maps every
+/// invalid byte to U+FFFD, so e.g. `a\xff` and `a\xfe` both render as
+/// `a\u{FFFD}`. Merging such paths under one label would be a silent lossy
+/// merge, so this is a typed error instead.
+fn check_display_labels(raw: &[RawChange]) -> Result<(), GitError> {
+    let mut paths: BTreeSet<&[u8]> = BTreeSet::new();
+    for item in raw {
+        paths.insert(&item.path);
+        if let Some(old_path) = &item.old_path {
+            paths.insert(old_path);
+        }
+    }
+    let mut by_label: BTreeMap<String, Vec<&[u8]>> = BTreeMap::new();
+    for path in paths {
+        by_label
+            .entry(String::from_utf8_lossy(path).into_owned())
+            .or_default()
+            .push(path);
+    }
+    for (label, group) in by_label {
+        if group.len() > 1 {
+            let mut sorted: Vec<Vec<u8>> = group.into_iter().map(<[u8]>::to_vec).collect();
+            sorted.sort();
+            return Err(GitError::AmbiguousDisplayPath {
+                label,
+                paths: sorted,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Sniff whether blob `id` looks binary, decoding at most `BINARY_SNIFF_LEN`
+/// content bytes.
+///
+/// The object header is read first without decoding any data. Objects within
+/// the sniff window are read whole, which bounds the read by the window.
+/// Larger loose objects are prefix-inflated into a bounded buffer. Only packed
+/// objects larger than the window fall back to a full decode: gix 0.91's
+/// public API offers no bounded partial read for pack entries, and that decode
+/// is still bounded by the object's own size.
+fn sniff_blob_binary(repository: &gix::Repository, id: gix::ObjectId) -> Result<bool, GitError> {
+    use gix::odb::HeaderExt as _;
+    let header = repository
+        .objects
+        .header(id.as_ref())
+        .map_err(|error| GitError::Git {
+            source: format!("{error:#}"),
+        })?;
+    if header.kind() != gix::objs::Kind::Blob {
+        // Gitlink (submodule) entries point at commits, not blobs.
+        return Ok(false);
+    }
+    if header.size() <= BINARY_SNIFF_LEN as u64 {
+        return blob_binary(repository, id);
+    }
+    if matches!(header, gix::odb::find::Header::Loose { .. })
+        && let Some(binary) = sniff_loose_prefix(repository, id)?
+    {
+        return Ok(binary);
+    }
+    blob_binary(repository, id)
+}
+
+/// Full read of a blob known to fit the sniff window (or a packed fallback).
+fn blob_binary(repository: &gix::Repository, id: gix::ObjectId) -> Result<bool, GitError> {
+    let object = repository.find_object(id).map_err(|error| GitError::Git {
+        source: format!("{error:#}"),
+    })?;
+    let blob = object.try_into_blob().map_err(|error| GitError::Git {
+        source: format!("{error:#}"),
+    })?;
+    Ok(is_binary(&blob.data))
+}
+
+/// Bounded prefix read of a loose object: inflate at most
+/// `BINARY_SNIFF_LEN + LOOSE_HEADER_SLACK` bytes, never the whole file.
+///
+/// Returns `Ok(None)` when the object is not stored as a loose object.
+fn sniff_loose_prefix(
+    repository: &gix::Repository,
+    id: gix::ObjectId,
+) -> Result<Option<bool>, GitError> {
+    use std::io::Read as _;
+    let hex = id.to_hex().to_string();
+    let path = repository
+        .common_dir()
+        .join("objects")
+        .join(&hex[..2])
+        .join(&hex[2..]);
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(GitError::Io(format!(
+                "open loose object {} failed: {error}",
+                path.display()
+            )));
+        }
+    };
+    let mut out = vec![0_u8; BINARY_SNIFF_LEN + LOOSE_HEADER_SLACK];
+    // Grow the compressed-input window until the sniff buffer fills or the
+    // file is exhausted; the decompressed read stays bounded by `out`.
+    let mut window = 64 * 1024_usize;
+    loop {
+        let mut input = Vec::new();
+        (&file)
+            .take(window as u64)
+            .read_to_end(&mut input)
+            .map_err(|error| {
+                GitError::Io(format!(
+                    "read loose object {} failed: {error}",
+                    path.display()
+                ))
+            })?;
+        if input.is_empty() {
+            return Err(GitError::Io(format!(
+                "loose object {} is empty",
+                path.display()
+            )));
+        }
+        let mut inflate = gix::zlib::Inflate::default();
+        let (status, _consumed_in, consumed_out) =
+            inflate
+                .prefix(&input, &mut out)
+                .map_err(|error| GitError::Git {
+                    source: format!("{error:#}"),
+                })?;
+        let filled = consumed_out == out.len();
+        let exhausted = status == gix::zlib::Status::StreamEnd || input.len() < window;
+        if filled || exhausted || window >= LOOSE_PREFIX_INPUT_CAP {
+            let (_kind, _size, header_size) = gix::objs::decode::loose_header(&out[..consumed_out])
+                .map_err(|error| GitError::Git {
+                    source: format!("{error:#}"),
+                })?;
+            return Ok(Some(is_binary(&out[header_size..consumed_out])));
+        }
+        window = window.saturating_mul(4);
+    }
+}
+
+/// Classify a canonical path's bytes with fd-core's extension table.
+///
+/// The extension is extracted from the raw bytes (Git paths are always
+/// `/`-separated, so this is platform-independent); only a valid-UTF-8
+/// extension without separator bytes reaches [`Language::from_path`] via a
+/// synthetic file name, keeping fd-core the single source of truth for the
+/// table. Anything else is `Unknown`, exactly as `from_path` reports for
+/// non-UTF-8 extensions.
+fn language_for_path_bytes(path: &[u8]) -> Language {
+    let file_name = match path.iter().rposition(|byte| *byte == b'/') {
+        Some(index) => &path[index + 1..],
+        None => path,
+    };
+    if file_name == b".." {
+        return Language::Unknown;
+    }
+    let Some(dot) = file_name.iter().rposition(|byte| *byte == b'.') else {
+        return Language::Unknown;
+    };
+    if dot == 0 {
+        // A leading dot is part of the file name, not an extension separator.
+        return Language::Unknown;
+    }
+    let extension = &file_name[dot + 1..];
+    let Ok(extension) = std::str::from_utf8(extension) else {
+        return Language::Unknown;
+    };
+    if extension.contains('/') || extension.contains('\\') {
+        return Language::Unknown;
+    }
+    Language::from_path(Path::new(&format!("f.{extension}")))
+}
+
+/// Lossless lowercase hex encoding, so identity strings and error messages
+/// never lossy-convert path bytes.
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}

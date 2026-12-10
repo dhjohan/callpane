@@ -26,6 +26,7 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 pub mod diff;
+pub mod manifest;
 pub mod ranges;
 
 /// A typed failure while discovering, opening, or resolving a repository revision.
@@ -62,6 +63,13 @@ pub enum GitError {
         /// The offending path as supplied by the caller.
         path: String,
     },
+    /// Distinct canonical paths collapse to the same lossy display label.
+    AmbiguousDisplayPath {
+        /// The lossy display label shared by the colliding paths.
+        label: String,
+        /// The distinct canonical path byte strings sharing `label`, sorted.
+        paths: Vec<Vec<u8>>,
+    },
 }
 
 impl fmt::Display for GitError {
@@ -84,6 +92,10 @@ impl fmt::Display for GitError {
             Self::InvalidPath { path } => {
                 write!(formatter, "invalid worktree-relative path: {path}")
             }
+            Self::AmbiguousDisplayPath { label, paths } => write!(
+                formatter,
+                "distinct paths {paths:?} all collapse to the same display label {label:?}"
+            ),
         }
     }
 }
