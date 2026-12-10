@@ -1,0 +1,417 @@
+//! Tests for the local-change manifest: HEAD-to-index, index-to-worktree,
+//! and untracked sources merged into one manifest per canonical path.
+//!
+//! Repo fixtures use `git init` + `git config` + `git commit` like the other
+//! fd-git test suites; the Git CLI is test-only.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use fd_core::Language;
+use fd_git::local::{LocalFileChange, LocalManifest};
+use fd_git::manifest::ChangeStatus;
+use fd_git::{GitError, RepoContext};
+use tempfile::TempDir;
+
+struct Fixture {
+    _temp: TempDir,
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().expect("create fixture directory");
+        let root = temp.path().to_path_buf();
+        git(&root, &["init", "-q"]);
+        git(&root, &["config", "user.name", "Fixture"]);
+        git(&root, &["config", "user.email", "fixture@example.invalid"]);
+        Self { _temp: temp, root }
+    }
+
+    fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn context(&self) -> RepoContext {
+        RepoContext::discover(self.root()).expect("discover fixture repository")
+    }
+
+    fn write(&self, relative: &str, bytes: &[u8]) {
+        let path = self.root.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create fixture directory");
+        }
+        fs::write(path, bytes).expect("write fixture file");
+    }
+
+    /// Stage everything and commit, returning the new commit OID.
+    fn commit_all(&self, message: &str) -> String {
+        git(&self.root, &["add", "-A"]);
+        git(&self.root, &["commit", "-q", "-m", message]);
+        git(&self.root, &["rev-parse", "HEAD"])
+    }
+}
+
+// The Git CLI is used only for fixture setup. CI has Git installed, and these
+// test-only processes are not part of the shipped library.
+fn git(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .expect("run fixture Git command");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("fixture Git output is UTF-8")
+        .trim()
+        .to_owned()
+}
+
+/// Like [`git`], but does not assert success: `git merge` exits non-zero when
+/// it stops on a conflict, which is exactly what the conflict fixture needs.
+fn git_may_fail(root: &Path, args: &[&str]) -> Output {
+    Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .expect("run fixture Git command")
+}
+
+fn oid(hex: &str) -> gix::ObjectId {
+    gix::ObjectId::from_hex(hex.as_bytes()).expect("valid hex object id")
+}
+
+fn entry<'a>(manifest: &'a LocalManifest, path: &[u8]) -> &'a LocalFileChange {
+    manifest
+        .entries
+        .iter()
+        .find(|entry| entry.path == path)
+        .expect("entry present in local manifest")
+}
+
+#[test]
+fn staged_and_unstaged_edits_of_one_file_merge_into_one_entry_against_head() {
+    let fixture = Fixture::new();
+    fixture.write("file.rs", b"fn f() { 1 }\n");
+    let head = fixture.commit_all("base");
+
+    // Staged edit, then a further unstaged edit of the same file.
+    fixture.write("file.rs", b"fn f() { 2 }\n");
+    git(fixture.root(), &["add", "file.rs"]);
+    fixture.write("file.rs", b"fn f() { 3 }\n");
+
+    let context = fixture.context();
+    let manifest = context
+        .local_manifest(None, false)
+        .expect("local manifest against HEAD");
+    assert_eq!(manifest.base, oid(&head));
+    assert_eq!(manifest.entries.len(), 1, "one file appears once");
+    let entry = &manifest.entries[0];
+    assert_eq!(entry.path, b"file.rs");
+    assert_eq!(entry.status, ChangeStatus::Modified);
+    assert_eq!(entry.staged_status, Some(ChangeStatus::Modified));
+    assert_eq!(entry.worktree_status, Some(ChangeStatus::Modified));
+    assert_eq!(entry.old_path, None);
+    assert_eq!(entry.language, Language::Rust);
+    assert!(!entry.binary);
+
+    // An explicit base commit resolves to the same pinned OID and the same
+    // entries.
+    let explicit = context
+        .local_manifest(Some(&head), false)
+        .expect("local manifest against explicit base");
+    assert_eq!(explicit.base, manifest.base);
+    assert_eq!(explicit.entries, manifest.entries);
+}
+
+#[test]
+fn staged_add_then_worktree_delete_produces_no_entry() {
+    let fixture = Fixture::new();
+    fixture.write("base.rs", b"fn b() {}\n");
+    fixture.commit_all("base");
+
+    fixture.write("new.txt", b"staged\n");
+    git(fixture.root(), &["add", "new.txt"]);
+    fs::remove_file(fixture.root().join("new.txt")).expect("remove fixture file");
+
+    // Even with untracked files enabled, the index blob must not be
+    // resurrected: HEAD absent + worktree absent is not a local change.
+    let manifest = fixture
+        .context()
+        .local_manifest(None, true)
+        .expect("local manifest");
+    assert!(
+        manifest
+            .entries
+            .iter()
+            .all(|entry| entry.path != b"new.txt"),
+        "staged-add-then-worktree-delete must not appear: {:?}",
+        manifest.entries
+    );
+    assert!(manifest.entries.is_empty());
+}
+
+#[test]
+fn staged_rename_then_worktree_rename_edit_preserves_old_path() {
+    let fixture = Fixture::new();
+    fixture.write("old.rs", b"fn r() {}\n");
+    fixture.commit_all("base");
+
+    // Staged rename old.rs -> mid.rs (index and worktree move together)...
+    git(fixture.root(), &["mv", "old.rs", "mid.rs"]);
+    // ...then a worktree-only rename edit mid.rs -> new.rs (index untouched).
+    fs::rename(fixture.root().join("mid.rs"), fixture.root().join("new.rs"))
+        .expect("worktree rename");
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, true)
+        .expect("local manifest");
+    assert_eq!(
+        manifest.entries.len(),
+        1,
+        "the staged-add path mid.rs must not be resurrected either: {:?}",
+        manifest.entries
+    );
+    let entry = &manifest.entries[0];
+    assert_eq!(entry.path, b"new.rs");
+    assert_eq!(entry.old_path.as_deref(), Some(b"old.rs".as_slice()));
+    assert_eq!(entry.status, ChangeStatus::Renamed);
+    // The rename merge keeps the NEW path's per-side statuses: new.rs is not
+    // in the index and is untracked in the worktree.
+    assert_eq!(entry.staged_status, None);
+    assert_eq!(entry.worktree_status, Some(ChangeStatus::Added));
+}
+
+#[test]
+fn untracked_files_appear_only_when_enabled_and_ignored_files_never_appear() {
+    let fixture = Fixture::new();
+    fixture.write(".gitignore", b"ignored.txt\n");
+    fixture.write("tracked.rs", b"fn t() {}\n");
+    fixture.commit_all("base");
+
+    fixture.write("ignored.txt", b"ignored\n");
+    fixture.write("untracked.py", b"print(1)\n");
+    fixture.write("tracked.rs", b"fn t() { 1 }\n");
+
+    let context = fixture.context();
+    let with_untracked = context
+        .local_manifest(None, true)
+        .expect("local manifest with untracked");
+    let without_untracked = context
+        .local_manifest(None, false)
+        .expect("local manifest without untracked");
+
+    let with_paths: Vec<&[u8]> = with_untracked
+        .entries
+        .iter()
+        .map(|entry| entry.path.as_slice())
+        .collect();
+    assert_eq!(
+        with_paths,
+        vec![b"tracked.rs".as_slice(), b"untracked.py".as_slice()]
+    );
+    assert!(
+        !with_untracked
+            .entries
+            .iter()
+            .any(|entry| entry.path == b"ignored.txt"),
+        "ignored files never appear"
+    );
+    let untracked = entry(&with_untracked, b"untracked.py");
+    assert_eq!(untracked.status, ChangeStatus::Added);
+    assert_eq!(untracked.staged_status, None);
+    assert_eq!(untracked.worktree_status, Some(ChangeStatus::Added));
+    assert_eq!(untracked.language, Language::Python);
+
+    let without_paths: Vec<&[u8]> = without_untracked
+        .entries
+        .iter()
+        .map(|entry| entry.path.as_slice())
+        .collect();
+    assert_eq!(without_paths, vec![b"tracked.rs".as_slice()]);
+    let tracked = entry(&without_untracked, b"tracked.rs");
+    assert_eq!(tracked.status, ChangeStatus::Modified);
+    assert_eq!(tracked.staged_status, None);
+    assert_eq!(tracked.worktree_status, Some(ChangeStatus::Modified));
+}
+
+#[test]
+fn unsupported_base_commit_is_a_typed_revision_not_found() {
+    let fixture = Fixture::new();
+    fixture.write("file.rs", b"fn f() {}\n");
+    fixture.commit_all("base");
+
+    let result = fixture
+        .context()
+        .local_manifest(Some("no-such-revision"), false);
+    match result {
+        Err(GitError::RevisionNotFound { revspec, .. }) => {
+            assert_eq!(revspec, "no-such-revision");
+        }
+        other => panic!("expected RevisionNotFound, got {other:?}"),
+    }
+}
+
+#[test]
+fn real_merge_conflict_reports_unmerged_without_fabricated_content() {
+    let fixture = Fixture::new();
+    fixture.write("conflict.txt", b"base\n");
+    fixture.commit_all("base");
+    let main_branch = git(fixture.root(), &["branch", "--show-current"]);
+
+    git(fixture.root(), &["checkout", "-q", "-b", "topic"]);
+    fixture.write("conflict.txt", b"topic\n");
+    fixture.commit_all("topic change");
+    git(fixture.root(), &["checkout", "-q", &main_branch]);
+    fixture.write("conflict.txt", b"main\n");
+    fixture.commit_all("main change");
+
+    let merge = git_may_fail(fixture.root(), &["merge", "topic"]);
+    assert!(
+        !merge.status.success(),
+        "the fixture merge must stop on a conflict"
+    );
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, false)
+        .expect("local manifest during conflict");
+    assert_eq!(manifest.entries.len(), 1);
+    let entry = &manifest.entries[0];
+    assert_eq!(entry.path, b"conflict.txt");
+    assert_eq!(entry.status, ChangeStatus::Unmerged);
+    assert_eq!(entry.staged_status, Some(ChangeStatus::Unmerged));
+    assert_eq!(entry.worktree_status, Some(ChangeStatus::Unmerged));
+    assert!(
+        entry.fingerprint.present,
+        "the conflicted worktree file exists"
+    );
+}
+
+#[test]
+fn binary_untracked_file_is_visible_with_binary_metadata() {
+    let fixture = Fixture::new();
+    fixture.write("base.rs", b"fn b() {}\n");
+    fixture.commit_all("base");
+    fixture.write("blob.bin", b"\x00\x89PNG\r\n\x1a\n");
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, true)
+        .expect("local manifest");
+    let entry = entry(&manifest, b"blob.bin");
+    assert_eq!(entry.status, ChangeStatus::Added);
+    assert_eq!(entry.worktree_status, Some(ChangeStatus::Added));
+    assert_eq!(entry.staged_status, None);
+    assert!(entry.binary, "NUL in the first bytes means binary");
+    assert_eq!(entry.language, Language::Unknown);
+    assert!(entry.fingerprint.present);
+}
+
+#[test]
+fn local_manifest_is_deterministic_across_runs_and_sorted_by_path_bytes() {
+    let fixture = Fixture::new();
+    fixture.write("b.rs", b"fn b() {}\n");
+    fixture.write("a.rs", b"fn a() {}\n");
+    fixture.write("sub/c.py", b"def c(): pass\n");
+    fixture.write("del.rs", b"fn d() {}\n");
+    fixture.commit_all("base");
+
+    fixture.write("a.rs", b"fn a() { 1 }\n"); // unstaged modification
+    fs::remove_file(fixture.root().join("del.rs")).expect("remove fixture file"); // unstaged deletion
+    fixture.write("new.go", b"package main\n");
+    git(fixture.root(), &["add", "new.go"]); // staged addition
+    fixture.write("untracked.ts", b"const x = 1;\n"); // untracked
+
+    let context = fixture.context();
+    let first = context
+        .local_manifest(None, true)
+        .expect("first local manifest");
+    let second = context
+        .local_manifest(None, true)
+        .expect("second local manifest");
+    assert_eq!(first, second, "repeated builds are identical");
+
+    let paths: Vec<&[u8]> = first
+        .entries
+        .iter()
+        .map(|entry| entry.path.as_slice())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            b"a.rs".as_slice(),
+            b"del.rs".as_slice(),
+            b"new.go".as_slice(),
+            b"untracked.ts".as_slice(),
+        ]
+    );
+    assert!(
+        paths.windows(2).all(|pair| pair[0] < pair[1]),
+        "entries are sorted by canonical path bytes: {paths:?}"
+    );
+    assert_eq!(entry(&first, b"a.rs").status, ChangeStatus::Modified);
+    assert_eq!(entry(&first, b"del.rs").status, ChangeStatus::Deleted);
+    assert_eq!(entry(&first, b"new.go").status, ChangeStatus::Added);
+    assert_eq!(
+        entry(&first, b"new.go").staged_status,
+        Some(ChangeStatus::Added)
+    );
+    assert_eq!(entry(&first, b"untracked.ts").status, ChangeStatus::Added);
+    assert!(
+        !first
+            .entries
+            .iter()
+            .any(|entry| entry.path == b"b.rs" || entry.path == b"sub/c.py"),
+        "unchanged files do not appear"
+    );
+}
+
+#[test]
+fn every_entry_carries_a_fingerprint_and_deleted_files_are_absent() {
+    let fixture = Fixture::new();
+    fixture.write("keep.rs", b"k\n");
+    fixture.write("del.rs", b"d\n");
+    fixture.write("mod.rs", b"m1\n");
+    let head = fixture.commit_all("base");
+
+    fs::remove_file(fixture.root().join("del.rs")).expect("remove fixture file");
+    fixture.write("mod.rs", b"m2\n");
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, false)
+        .expect("local manifest");
+    assert_eq!(manifest.base, oid(&head));
+    assert_eq!(manifest.entries.len(), 2);
+
+    let deleted = entry(&manifest, b"del.rs");
+    assert_eq!(deleted.status, ChangeStatus::Deleted);
+    assert!(
+        !deleted.fingerprint.present,
+        "a deleted worktree file fingerprints as absent"
+    );
+    assert_eq!(deleted.fingerprint.path, Path::new("del.rs"));
+    assert_eq!(deleted.fingerprint.length, 0);
+
+    let modified = entry(&manifest, b"mod.rs");
+    assert_eq!(modified.status, ChangeStatus::Modified);
+    assert!(modified.fingerprint.present);
+    assert_eq!(modified.fingerprint.path, Path::new("mod.rs"));
+    assert_eq!(modified.fingerprint.length, 3, "\"m2\\n\" is three bytes");
+    assert!(modified.fingerprint.modified.is_some());
+
+    assert!(
+        !manifest
+            .entries
+            .iter()
+            .any(|entry| entry.path == b"keep.rs"),
+        "unchanged files do not appear"
+    );
+}
