@@ -26,6 +26,7 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 pub mod diff;
+pub mod ranges;
 
 /// A typed failure while discovering, opening, or resolving a repository revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,30 +204,7 @@ impl RepoContext {
         relative: &Path,
         max_bytes: usize,
     ) -> Result<WorktreeContent, GitError> {
-        // Windows prefix-only paths such as `C:foo` are neither absolute nor
-        // rooted, but `Path::join` replaces the whole base with them, which
-        // would read outside the worktree. They are rejected on Windows;
-        // other platforms have no prefix component, and a colon is legal in
-        // a Unix file name.
-        #[cfg(windows)]
-        let has_prefix = relative
-            .components()
-            .any(|component| matches!(component, Component::Prefix(_)));
-        #[cfg(not(windows))]
-        let has_prefix = false;
-
-        if relative.is_absolute()
-            || relative.has_root()
-            || has_prefix
-            || relative
-                .components()
-                .any(|component| matches!(component, Component::ParentDir))
-        {
-            return Err(GitError::InvalidPath {
-                path: relative.display().to_string(),
-            });
-        }
-        let absolute = self.path().join(relative);
+        let absolute = worktree_absolute_path(&self.path, relative)?;
         let metadata = match std::fs::symlink_metadata(&absolute) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -265,6 +243,36 @@ impl RepoContext {
             )))
         }
     }
+}
+
+/// Validate a worktree-relative path and join it onto the worktree root.
+///
+/// Absolute paths, rooted paths, and paths containing a `..` component are
+/// rejected with [`GitError::InvalidPath`]. Windows prefix-only paths such as
+/// `C:foo` are neither absolute nor rooted, but `Path::join` replaces the
+/// whole base with them, which would read outside the worktree; they are
+/// rejected on Windows. Other platforms have no prefix component, and a colon
+/// is legal in a Unix file name.
+pub(crate) fn worktree_absolute_path(root: &Path, relative: &Path) -> Result<PathBuf, GitError> {
+    #[cfg(windows)]
+    let has_prefix = relative
+        .components()
+        .any(|component| matches!(component, Component::Prefix(_)));
+    #[cfg(not(windows))]
+    let has_prefix = false;
+
+    if relative.is_absolute()
+        || relative.has_root()
+        || has_prefix
+        || relative
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(GitError::InvalidPath {
+            path: relative.display().to_string(),
+        });
+    }
+    Ok(root.join(relative))
 }
 
 /// Return a symlink target as raw bytes.
