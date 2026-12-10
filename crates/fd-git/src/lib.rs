@@ -25,6 +25,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
+pub mod diff;
+
 /// A typed failure while discovering, opening, or resolving a repository revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitError {
