@@ -10,5 +10,19 @@ repository.workspace = true
 name = "callpane"
 path = "src/main.rs"
 
+[dependencies]
+fd-core = { path = "../../crates/fd-core" }
+fd-git = { path = "../../crates/fd-git" }
+# Already pinned in the workspace lockfile (fd-core's serde); no new crate
+# versions enter Cargo.lock. serde_json 1.0.157 verified on crates.io:
+# not yanked, license "MIT OR Apache-2.0", rust_version 1.71 <= MSRV 1.100.0.
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.157"
+
+[dev-dependencies]
+# Test fixtures only (isolated temporary repositories); already in the
+# workspace lockfile as fd-git's dev-dependency.
+tempfile = "=3.27.0"
+
 [lints]
 workspace = true
