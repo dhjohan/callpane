@@ -415,3 +415,32 @@ fn every_entry_carries_a_fingerprint_and_deleted_files_are_absent() {
         "unchanged files do not appear"
     );
 }
+
+#[test]
+fn oversized_worktree_file_yields_a_notice_and_never_an_identical_content_claim() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root().join("fixture.txt"), "initial\n").expect("write initial fixture");
+    git(fixture.root(), &["add", "fixture.txt"]);
+    git(fixture.root(), &["commit", "-q", "-m", "initial commit"]);
+    // A worktree file beyond the 4 MB budget: the content hash is
+    // unavailable, so the entry can never be considered identical, and a
+    // structured notice explains the degradation.
+    let big = vec![0x41u8; 5 * 1024 * 1024];
+    fs::write(fixture.root().join("big.txt"), &big).expect("write oversized fixture");
+
+    let manifest = RepoContext::discover(fixture.root())
+        .expect("discover fixture")
+        .local_manifest(None, true)
+        .expect("build local manifest");
+
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.path == b"big.txt")
+        .expect("oversized file is still visible in the manifest");
+    assert_eq!(entry.status, ChangeStatus::Added);
+    assert!(manifest.notices.iter().any(|notice| {
+        notice.level == fd_core::NoticeLevel::Warning
+            && notice.message.contains("content hash is unavailable")
+    }));
+}
