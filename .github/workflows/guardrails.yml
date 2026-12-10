@@ -19,6 +19,9 @@ permissions:
 jobs:
   secret-scan:
     name: Secret scanning (gitleaks)
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
     steps:
       - name: Checkout full history
