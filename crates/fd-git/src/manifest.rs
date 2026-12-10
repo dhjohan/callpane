@@ -313,7 +313,7 @@ fn record_change(change: gix::object::tree::diff::Change<'_, '_, '_>, raw: &mut 
 
 /// True for paths whose first component is `.git`; such entries never appear
 /// in a manifest.
-fn is_git_path(path: &[u8]) -> bool {
+pub(crate) fn is_git_path(path: &[u8]) -> bool {
     let first = match path.iter().position(|byte| *byte == b'/') {
         Some(index) => &path[..index],
         None => path,
@@ -332,16 +332,15 @@ fn bstr_bytes(value: &gix::bstr::BStr) -> &[u8] {
 /// invalid byte to U+FFFD, so e.g. `a\xff` and `a\xfe` both render as
 /// `a\u{FFFD}`. Merging such paths under one label would be a silent lossy
 /// merge, so this is a typed error instead.
-fn check_display_labels(raw: &[RawChange]) -> Result<(), GitError> {
-    let mut paths: BTreeSet<&[u8]> = BTreeSet::new();
-    for item in raw {
-        paths.insert(&item.path);
-        if let Some(old_path) = &item.old_path {
-            paths.insert(old_path);
-        }
-    }
+pub(crate) fn check_path_display_labels<'a>(
+    paths: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<(), GitError> {
+    let mut unique: BTreeSet<&[u8]> = BTreeSet::new();
     let mut by_label: BTreeMap<String, Vec<&[u8]>> = BTreeMap::new();
     for path in paths {
+        if !unique.insert(path) {
+            continue;
+        }
         by_label
             .entry(String::from_utf8_lossy(path).into_owned())
             .or_default()
@@ -360,6 +359,15 @@ fn check_display_labels(raw: &[RawChange]) -> Result<(), GitError> {
     Ok(())
 }
 
+/// Reject distinct canonical paths that share a lossy display label.
+fn check_display_labels(raw: &[RawChange]) -> Result<(), GitError> {
+    check_path_display_labels(
+        raw.iter()
+            .map(|item| item.path.as_slice())
+            .chain(raw.iter().filter_map(|item| item.old_path.as_deref())),
+    )
+}
+
 /// Sniff whether blob `id` looks binary, decoding at most `BINARY_SNIFF_LEN`
 /// content bytes.
 ///
@@ -370,7 +378,7 @@ fn check_display_labels(raw: &[RawChange]) -> Result<(), GitError> {
 /// API offers no bounded partial read for pack entries, so a sniff beyond the
 /// budget is skipped with a structured [`fd_core::Notice`] and `binary` is
 /// left unclaimed instead of materializing the whole object.
-fn sniff_blob_binary(
+pub(crate) fn sniff_blob_binary(
     repository: &gix::Repository,
     id: gix::ObjectId,
     notices: &mut Vec<fd_core::Notice>,
@@ -497,7 +505,7 @@ fn sniff_loose_prefix(
 /// synthetic file name, keeping fd-core the single source of truth for the
 /// table. Anything else is `Unknown`, exactly as `from_path` reports for
 /// non-UTF-8 extensions.
-fn language_for_path_bytes(path: &[u8]) -> Language {
+pub(crate) fn language_for_path_bytes(path: &[u8]) -> Language {
     let file_name = match path.iter().rposition(|byte| *byte == b'/') {
         Some(index) => &path[index + 1..],
         None => path,

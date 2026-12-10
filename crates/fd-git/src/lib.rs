@@ -26,6 +26,7 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 pub mod diff;
+pub mod local;
 pub mod manifest;
 pub mod ranges;
 
