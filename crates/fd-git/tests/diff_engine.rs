@@ -345,6 +345,26 @@ fn repo_without_text_config_uses_defaults() {
 }
 
 #[test]
+fn valueless_autocrlf_boolean_means_true() {
+    let fixture = Fixture::new();
+    // A valueless key (an implicit boolean) is true in Git. gix's
+    // string_implicit reports it as Some(None), which parses as true.
+    let mut config =
+        fs::read_to_string(fixture.root().join(".git/config")).expect("read fixture config");
+    config.push_str("[core]\nautocrlf\n");
+    fs::write(fixture.root().join(".git/config"), config).expect("extend fixture config");
+
+    let context = RepoContext::discover(fixture.root()).expect("discover fixture");
+    assert_eq!(
+        context.text_conversion().expect("read conversion"),
+        TextConversion {
+            autocrlf: true,
+            ..TextConversion::default()
+        }
+    );
+}
+
+#[test]
 fn autocrlf_and_eol_are_both_read_from_repo_config() {
     let fixture = Fixture::new();
     git(fixture.root(), &["config", "core.autocrlf", "true"]);
