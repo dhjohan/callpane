@@ -365,10 +365,11 @@ fn check_display_labels(raw: &[RawChange]) -> Result<(), GitError> {
 ///
 /// The object header is read first without decoding any data. Objects within
 /// the sniff window are read whole, which bounds the read by the window.
-/// Larger loose objects are prefix-inflated into a bounded buffer. Only packed
-/// objects larger than the window fall back to a full decode: gix 0.91's
-/// public API offers no bounded partial read for pack entries, and that decode
-/// is still bounded by the object's own size.
+/// Larger loose objects are prefix-inflated into a bounded buffer. Packed
+/// objects larger than the worktree budget are NOT decoded: gix 0.91's public
+/// API offers no bounded partial read for pack entries, so a sniff beyond the
+/// budget is skipped with a structured [`fd_core::Notice`] and `binary` is
+/// left unclaimed instead of materializing the whole object.
 fn sniff_blob_binary(
     repository: &gix::Repository,
     id: gix::ObjectId,
