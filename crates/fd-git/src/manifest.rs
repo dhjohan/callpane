@@ -90,6 +90,9 @@ pub struct Manifest {
     pub to: gix::ObjectId,
     /// Entries sorted by canonical path bytes (BTreeMap semantics).
     pub entries: Vec<FileChange>,
+    /// Structured fallbacks recorded while building the manifest (e.g. a
+    /// binary sniff skipped because a packed blob exceeds the budget).
+    pub notices: Vec<fd_core::Notice>,
 }
 
 /// Immutable session identity: repository + complete target identity + monotonic generation.
@@ -191,8 +194,9 @@ impl RepoContext {
         check_display_labels(&raw)?;
 
         let mut entries = Vec::with_capacity(raw.len());
+        let mut notices = Vec::new();
         for item in raw {
-            let binary = sniff_blob_binary(&repository, item.sniff)?;
+            let binary = sniff_blob_binary(&repository, item.sniff, &mut notices)?;
             let language = language_for_path_bytes(&item.path);
             entries.push(FileChange {
                 path: item.path,
@@ -206,6 +210,7 @@ impl RepoContext {
             from: from_id,
             to: to_id,
             entries,
+            notices,
         })
     }
 }
@@ -364,7 +369,11 @@ fn check_display_labels(raw: &[RawChange]) -> Result<(), GitError> {
 /// objects larger than the window fall back to a full decode: gix 0.91's
 /// public API offers no bounded partial read for pack entries, and that decode
 /// is still bounded by the object's own size.
-fn sniff_blob_binary(repository: &gix::Repository, id: gix::ObjectId) -> Result<bool, GitError> {
+fn sniff_blob_binary(
+    repository: &gix::Repository,
+    id: gix::ObjectId,
+    notices: &mut Vec<fd_core::Notice>,
+) -> Result<bool, GitError> {
     use gix::odb::HeaderExt as _;
     let header = repository
         .objects
@@ -383,6 +392,20 @@ fn sniff_blob_binary(repository: &gix::Repository, id: gix::ObjectId) -> Result<
         && let Some(binary) = sniff_loose_prefix(repository, id)?
     {
         return Ok(binary);
+    }
+    // Packed objects larger than the sniff window cannot be prefix-read
+    // through the public gix API. Decode fully only within the per-file
+    // budget; beyond it, skip the sniff and record the fallback as data
+    // rather than materializing an unbounded blob.
+    if header.size() > crate::MAX_WORKTREE_FILE_BYTES as u64 {
+        notices.push(fd_core::Notice {
+            level: fd_core::NoticeLevel::Warning,
+            message: format!(
+                "binary detection skipped for packed blob {id} ({} bytes > worktree budget)",
+                header.size()
+            ),
+        });
+        return Ok(false);
     }
     blob_binary(repository, id)
 }
@@ -413,24 +436,25 @@ fn sniff_loose_prefix(
         .join("objects")
         .join(&hex[..2])
         .join(&hex[2..]);
-    let file = match std::fs::File::open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(GitError::Io(format!(
-                "open loose object {} failed: {error}",
-                path.display()
-            )));
-        }
-    };
+    if !path.exists() {
+        return Ok(None);
+    }
     let mut out = vec![0_u8; BINARY_SNIFF_LEN + LOOSE_HEADER_SLACK];
     // Grow the compressed-input window until the sniff buffer fills or the
     // file is exhausted; the decompressed read stays bounded by `out`.
     let mut window = 64 * 1024_usize;
     loop {
+        // Re-open per iteration: `take` on a shared handle would continue
+        // from the last read position, feeding a non-prefixed byte stream
+        // into a fresh inflater.
+        let file = std::fs::File::open(&path).map_err(|error| {
+            GitError::Io(format!(
+                "reopen loose object {} failed: {error}",
+                path.display()
+            ))
+        })?;
         let mut input = Vec::new();
-        (&file)
-            .take(window as u64)
+        file.take(window as u64)
             .read_to_end(&mut input)
             .map_err(|error| {
                 GitError::Io(format!(

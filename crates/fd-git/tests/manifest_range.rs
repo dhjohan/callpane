@@ -446,6 +446,7 @@ fn snapshot_identity_distinguishes_generation_and_complete_target_identity() {
         from: oid("1111111111111111111111111111111111111111"),
         to: oid("2222222222222222222222222222222222222222"),
         entries: Vec::new(),
+        notices: Vec::new(),
     });
     let make = |target: DiffTarget, generation: u64| EngineSessionSnapshot {
         repo_path: PathBuf::from(r"C:\repo"),
@@ -530,6 +531,7 @@ fn snapshot_identity_distinguishes_repo_paths() {
         from: oid("1111111111111111111111111111111111111111"),
         to: oid("2222222222222222222222222222222222222222"),
         entries: Vec::new(),
+        notices: Vec::new(),
     });
     let target = DiffTarget::Range {
         from: "a".to_owned(),
@@ -548,4 +550,46 @@ fn snapshot_identity_distinguishes_repo_paths() {
         manifest,
     };
     assert_ne!(first.identity(), second.identity());
+}
+
+#[test]
+fn packed_blob_beyond_budget_is_skipped_with_a_notice_not_a_full_decode() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root().join("fixture.txt"), "initial\n").expect("write initial fixture");
+    git(fixture.root(), &["add", "fixture.txt"]);
+    git(fixture.root(), &["commit", "-q", "-m", "initial commit"]);
+    // A packed blob larger than the worktree budget cannot be prefix-read via
+    // the public gix API; it must be skipped with a structured notice instead
+    // of being fully decoded.
+    let mut big = Vec::with_capacity(5 * 1024 * 1024);
+    big.extend_from_slice(b"\x00\xff\xfe\xfd");
+    big.resize(5 * 1024 * 1024, 0x41);
+    fs::write(fixture.root().join("big.bin"), &big).expect("write big binary fixture");
+    git(fixture.root(), &["add", "big.bin"]);
+    git(fixture.root(), &["commit", "-q", "-m", "add big binary"]);
+    // Pack the objects so the blob is no longer a loose object.
+    git(fixture.root(), &["gc", "--aggressive", "--prune=now"]);
+
+    let manifest = RepoContext::discover(fixture.root())
+        .expect("discover fixture")
+        .range_manifest("HEAD~1", "HEAD")
+        .expect("build range manifest");
+
+    assert!(
+        manifest
+            .notices
+            .iter()
+            .any(|notice| notice.message.contains("binary detection skipped")),
+        "a packed blob beyond budget must produce a notice, got {:?}",
+        manifest.notices
+    );
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.path == b"big.bin")
+        .expect("big.bin is in the manifest");
+    assert!(
+        !entry.binary,
+        "binary detection is skipped, not falsely claimed"
+    );
 }
