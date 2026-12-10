@@ -154,8 +154,8 @@ impl LineIndex {
 /// The built-in text conversion settings this project honors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EolStyle {
-    /// OS-dependent line ending, resolved as `Lf` on Unix and `Crlf` on
-    /// Windows when [`canonicalize`] runs.
+    /// OS-dependent line ending. Working-directory information only:
+    /// [`canonicalize`] ignores eol unless autocrlf is set.
     #[default]
     Native,
     /// `core.eol=lf`: LF line endings.
@@ -235,11 +235,17 @@ fn parse_eol(value: impl AsRef<[u8]>) -> Result<EolStyle, GitError> {
 }
 
 /// Canonicalize worktree bytes for comparison against a committed blob.
-/// Binary content ([`is_binary`]) is NEVER converted. autocrlf=true converts
-/// CRLF->LF; eol=lf converts CRLF->LF; eol=crlf converts LF->CRLF (without
-/// doubling existing CRLF). When autocrlf is set it wins, matching Git where
-/// the clean/comparison direction is governed by autocrlf alone; `native`
-/// resolves to `lf` on Unix and `crlf` on Windows.
+///
+/// Per the Git configuration documentation: `core.autocrlf` (true or
+/// `input`) makes Git treat every file as text, and the clean direction
+/// converts CRLF->LF. `core.eol` sets the line ending used in the
+/// *working directory* for files that are already text, is ignored when
+/// autocrlf is set, and never governs the comparison direction. So when
+/// autocrlf is false, canonicalization is the identity: bytes compare
+/// raw. Per-path `text` / `text=auto` attributes are not honored yet (a
+/// later slice); until then autocrlf is the only conversion trigger.
+///
+/// Binary content ([`is_binary`]) is NEVER converted.
 pub fn canonicalize(bytes: &[u8], conversion: &TextConversion) -> Vec<u8> {
     if is_binary(bytes) {
         return bytes.to_vec();
@@ -247,17 +253,7 @@ pub fn canonicalize(bytes: &[u8], conversion: &TextConversion) -> Vec<u8> {
     if conversion.autocrlf {
         return crlf_to_lf(bytes);
     }
-    match conversion.eol {
-        EolStyle::Lf => crlf_to_lf(bytes),
-        EolStyle::Crlf => lf_to_crlf(bytes),
-        EolStyle::Native => {
-            if cfg!(windows) {
-                lf_to_crlf(bytes)
-            } else {
-                crlf_to_lf(bytes)
-            }
-        }
-    }
+    bytes.to_vec()
 }
 
 /// Replace every CRLF with LF, leaving bare CR and lone LF untouched.
@@ -272,18 +268,6 @@ fn crlf_to_lf(bytes: &[u8]) -> Vec<u8> {
             out.push(bytes[index]);
             index += 1;
         }
-    }
-    out
-}
-
-/// Replace every LF that is not already part of a CRLF with CRLF.
-fn lf_to_crlf(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    for (index, &byte) in bytes.iter().enumerate() {
-        if byte == b'\n' && (index == 0 || bytes[index - 1] != b'\r') {
-            out.push(b'\r');
-        }
-        out.push(byte);
     }
     out
 }

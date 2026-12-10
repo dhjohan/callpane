@@ -221,41 +221,69 @@ fn binary_content_is_never_converted() {
 }
 
 #[test]
-fn eol_lf_and_autocrlf_convert_crlf_to_lf_and_leave_lf_and_bare_cr() {
+fn eol_lf_without_autocrlf_converts_nothing_and_autocrlf_does() {
     let eol_lf = TextConversion {
         autocrlf: false,
         eol: EolStyle::Lf,
     };
-    assert_eq!(canonicalize(b"a\r\nb\nc\r\n", &eol_lf), b"a\nb\nc\n");
-    assert_eq!(canonicalize(b"a\rb\r\n", &eol_lf), b"a\rb\n");
+    assert_eq!(
+        canonicalize(b"a\r\nb\r\n", &eol_lf),
+        b"a\r\nb\r\n".to_vec(),
+        "core.eol alone is not a comparison conversion"
+    );
+
     let autocrlf = TextConversion {
         autocrlf: true,
-        eol: EolStyle::Native,
+        eol: EolStyle::Lf,
     };
-    assert_eq!(canonicalize(b"a\r\nb\nc\r\n", &autocrlf), b"a\nb\nc\n");
-    assert_eq!(canonicalize(b"", &autocrlf), b"");
+    assert_eq!(
+        canonicalize(b"a\r\nb\r\n", &autocrlf),
+        b"a\nb\n".to_vec(),
+        "autocrlf converts CRLF->LF on every platform"
+    );
+    assert_eq!(
+        canonicalize(b"a\nb\n", &autocrlf),
+        b"a\nb\n".to_vec(),
+        "LF stays LF under autocrlf"
+    );
+    assert_eq!(
+        canonicalize(b"a\rb\n", &autocrlf),
+        b"a\rb\n".to_vec(),
+        "bare CR is line content and is never touched"
+    );
 }
 
 #[test]
-fn eol_crlf_converts_lf_to_crlf_without_doubling_existing_crlf() {
-    let eol_crlf = TextConversion {
+fn eol_crlf_without_autocrlf_converts_nothing() {
+    // core.eol steers the working directory only and is not a comparison
+    // trigger, so autocrlf=false with eol=crlf compares bytes raw.
+    let conversion = TextConversion {
         autocrlf: false,
         eol: EolStyle::Crlf,
     };
-    assert_eq!(canonicalize(b"a\nb\n", &eol_crlf), b"a\r\nb\r\n");
-    assert_eq!(canonicalize(b"a\r\nb\n", &eol_crlf), b"a\r\nb\r\n");
-    assert_eq!(canonicalize(b"\n", &eol_crlf), b"\r\n");
-    assert_eq!(canonicalize(b"", &eol_crlf), b"");
+    assert_eq!(canonicalize(b"a\rb\n", &conversion), b"a\rb\n".to_vec());
+    assert_eq!(canonicalize(b"a\r\nb\n", &conversion), b"a\r\nb\n".to_vec());
 }
 
 #[test]
-fn native_eol_follows_the_operating_system() {
-    let converted = canonicalize(b"a\nb\n", &TextConversion::default());
-    if cfg!(windows) {
-        assert_eq!(converted, b"a\r\nb\r\n");
-    } else {
-        assert_eq!(converted, b"a\nb\n");
-    }
+fn native_eol_without_autocrlf_converts_nothing_on_either_platform() {
+    // The default (no config) is autocrlf=false + native. Comparison must be
+    // the identity on both platforms: an OS-dependent conversion here would
+    // make default-repo diffs depend on where the tool runs.
+    let conversion = TextConversion::default();
+    assert!(!conversion.autocrlf);
+    assert_eq!(conversion.eol, EolStyle::Native);
+    assert_eq!(canonicalize(b"a\r\nb\n", &conversion), b"a\r\nb\n".to_vec());
+    assert_eq!(canonicalize(b"a\nb\n", &conversion), b"a\nb\n".to_vec());
+}
+
+#[test]
+fn autocrlf_converts_crlf_to_lf_on_every_platform() {
+    let conversion = TextConversion {
+        autocrlf: true,
+        eol: EolStyle::Native,
+    };
+    assert_eq!(canonicalize(b"a\r\nb\n", &conversion), b"a\nb\n".to_vec());
 }
 
 struct Fixture {
