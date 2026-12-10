@@ -75,6 +75,21 @@ pub fn diff_lines(old: &[u8], new: &[u8]) -> Result<Vec<DiffHunk>, CoreError> {
         .collect()
 }
 
+/// Byte offsets at which each line starts, built from the same `\n` split
+/// that `imara_diff::sources::byte_lines` tokenizes. The returned vec has one
+/// entry per line (so `raw_line_starts(b"a\nb").len() == 2`); the
+/// one-past-the-end boundary (line index == line count) is the input length
+/// and is recovered by callers as `starts.get(i).copied().unwrap_or(len)`.
+pub(crate) fn raw_line_starts(bytes: &[u8]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut offset = 0;
+    for line in imara_diff::sources::byte_lines(bytes) {
+        starts.push(offset);
+        offset += line.len();
+    }
+    starts
+}
+
 /// Strip the single `\n` line terminator from a line token so that a trailing
 /// newline on the final line is not a change (`"a\n"` vs `"a"` -> no hunks).
 /// The `\r` of a `\r\n` ending stays part of the line content.
