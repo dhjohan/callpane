@@ -499,16 +499,14 @@ fn blob_oid(repository: &gix::Repository, bytes: &[u8]) -> Result<gix::ObjectId,
 
 /// The tree entry mode a worktree regular file maps to: executable bit where
 /// the platform exposes it, plain blob otherwise.
-fn file_entry_mode(metadata: &std::fs::Metadata) -> gix::objs::tree::EntryMode {
+fn file_entry_mode(_metadata: &std::fs::Metadata) -> gix::objs::tree::EntryMode {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        if metadata.permissions().mode() & 0o111 != 0 {
+        if _metadata.permissions().mode() & 0o111 != 0 {
             return gix::objs::tree::EntryMode::from(gix::objs::tree::EntryKind::BlobExecutable);
         }
     }
-    #[cfg(not(unix))]
-    let _ = metadata;
     gix::objs::tree::EntryMode::from(gix::objs::tree::EntryKind::Blob)
 }
 
