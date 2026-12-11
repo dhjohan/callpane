@@ -326,9 +326,18 @@ fn poisoned_event_lock_does_not_block_shutdown_or_draining() {
         panic!("poison the event lock on purpose");
     });
     settle();
-    // try_recv_events recovers a poisoned lock instead of propagating it.
-    let events = handle.try_recv_events();
-    assert!(events.is_empty() || !events.is_empty());
+    // After the lock is poisoned, a real session still opens and its snapshot
+    // drains normally (both the worker's emit path and the drain recover the
+    // lock instead of propagating the poison).
+    handle.send(EngineCommand::Open {
+        target: local_target(),
+        generation: 1,
+    });
+    let events = drain_until(&handle, |events| !opened(events).is_empty(), 4000);
+    assert!(
+        !opened(&events).is_empty(),
+        "a real session must open and drain after the event lock was poisoned"
+    );
     handle.shutdown();
 }
 
@@ -349,4 +358,77 @@ fn deleted_file_selection_uses_the_old_side_bytes() {
     assert_eq!(view.side, fd_core::RevisionSide::Old);
     assert_eq!(view.bytes, b"gone\n".to_vec());
     handle.shutdown();
+}
+
+#[test]
+fn range_target_deleted_file_uses_the_pinned_from_side_not_head() {
+    // c1 has gone.ts = "v1"; c2 deletes it; HEAD re-adds it with "v3".
+    // A range from=c1 to=c2 must display c1's bytes, never HEAD's.
+    let temp = tempfile::tempdir().expect("create fixture directory");
+    let root = temp.path().to_path_buf();
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "user.name", "Fixture"]);
+    git(&root, &["config", "user.email", "fixture@example.invalid"]);
+    fs::write(
+        root.join("gone.ts"),
+        "v1
+",
+    )
+    .expect("write v1");
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "c1"]);
+    let c1 = git_output(&root, &["rev-parse", "HEAD"]);
+    git(&root, &["rm", "gone.ts"]);
+    git(&root, &["commit", "-q", "-m", "c2"]);
+    let c2 = git_output(&root, &["rev-parse", "HEAD"]);
+    fs::write(
+        root.join("gone.ts"),
+        "v3
+",
+    )
+    .expect("write v3");
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "c3"]);
+
+    let context = fd_git::RepoContext::discover(&root).expect("discover fixture");
+    let handle = EngineHandle::spawn(context, |_| {});
+    handle.send(EngineCommand::Open {
+        target: DiffTarget::Range {
+            from: c1.clone(),
+            to: c2.clone(),
+        },
+        generation: 1,
+    });
+    handle.send(EngineCommand::Select {
+        path: b"gone.ts".to_vec(),
+        request_id: 1,
+    });
+    let events = drain_until(&handle, |events| !ready(events).is_empty(), 4000);
+    let view = ready(&events)[0];
+    assert_eq!(view.side, fd_core::RevisionSide::Old);
+    assert_eq!(
+        view.bytes,
+        b"v1
+"
+        .to_vec(),
+        "old side must be the pinned from"
+    );
+    handle.shutdown();
+}
+
+fn git_output(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .expect("run fixture Git command");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("fixture Git output is UTF-8")
+        .trim()
+        .to_owned()
 }

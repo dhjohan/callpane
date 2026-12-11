@@ -278,7 +278,9 @@ fn run_worker(
         }
     }
 
-    let _ = emit(EngineUiEvent::ShutdownComplete, &events);
+    // Best-effort terminal event: the sink may already be gone, and shutdown
+    // still completes. `drop` is explicit, not a silent `let _ =`.
+    emit(EngineUiEvent::ShutdownComplete, &events);
 }
 
 /// Coalesce only replaceable bursts: the latest Open, the latest Reload, and
@@ -500,7 +502,8 @@ fn load_source_view(
     let language = language_for_path(path);
 
     let bytes = match (&session.target, deleted) {
-        (_, true) => read_revision_bytes(repo, "HEAD", relative)?,
+        (DiffTarget::Local { .. }, true) => read_revision_bytes(repo, "HEAD", relative)?,
+        (DiffTarget::Range { from, .. }, true) => read_revision_bytes(repo, from, relative)?,
         (DiffTarget::Local { .. }, false) => {
             match repo
                 .read_worktree_entry(relative, fd_git::MAX_WORKTREE_FILE_BYTES)
