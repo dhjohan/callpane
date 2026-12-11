@@ -442,12 +442,12 @@ fn identical_endpoints_produce_an_empty_manifest() {
 
 #[test]
 fn snapshot_identity_distinguishes_generation_and_complete_target_identity() {
-    let manifest = Arc::new(Manifest {
+    let manifest = Arc::new(fd_git::manifest::SessionManifest::Range(Manifest {
         from: oid("1111111111111111111111111111111111111111"),
         to: oid("2222222222222222222222222222222222222222"),
         entries: Vec::new(),
         notices: Vec::new(),
-    });
+    }));
     let make = |target: DiffTarget, generation: u64| EngineSessionSnapshot {
         repo_path: PathBuf::from(r"C:\repo"),
         target,
@@ -527,12 +527,12 @@ fn snapshot_identity_distinguishes_generation_and_complete_target_identity() {
 
 #[test]
 fn snapshot_identity_distinguishes_repo_paths() {
-    let manifest = Arc::new(Manifest {
+    let manifest = Arc::new(fd_git::manifest::SessionManifest::Range(Manifest {
         from: oid("1111111111111111111111111111111111111111"),
         to: oid("2222222222222222222222222222222222222222"),
         entries: Vec::new(),
         notices: Vec::new(),
-    });
+    }));
     let target = DiffTarget::Range {
         from: "a".to_owned(),
         to: "b".to_owned(),

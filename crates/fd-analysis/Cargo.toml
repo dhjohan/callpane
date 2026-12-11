@@ -1,0 +1,28 @@
+[package]
+name = "fd-analysis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+fd-core = { path = "../fd-core" }
+fd-git = { path = "../fd-git" }
+gix = "=0.91.0"
+# crossbeam-channel 0.5.17 verified on crates.io (2026-12-10): the version
+# exists, is not yanked, license is "MIT OR Apache-2.0", and rust_version is
+# 1.60 <= MSRV 1.100.0. It is already pinned in the workspace lockfile as a
+# transitive dependency, so no new registry versions enter Cargo.lock.
+crossbeam-channel = "=0.5.17"
+
+[dev-dependencies]
+# Test fixtures only (isolated temporary repositories); already in the
+# workspace lockfile as fd-git's dev-dependency.
+tempfile = "=3.27.0"
+
+[lints]
+workspace = true
