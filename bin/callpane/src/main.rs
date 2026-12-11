@@ -6,11 +6,26 @@
 //! stderr), 1 repository/revision-loading errors and explicit
 //! not-implemented modes.
 
+// Repository restriction lints: this binary may never crash or swallow a
+// failure; `clippy.toml` relaxes them for `#[cfg(test)]` code, and the lints
+// are crate-level attributes so the integration tests stay free to panic.
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::dbg_macro,
+    clippy::let_underscore_untyped,
+    clippy::let_underscore_must_use
+)]
+
 mod output;
 
 use std::path::PathBuf;
 
 use fd_core::DiffTarget;
+use fd_git::manifest::SessionManifest;
 use fd_git::{GitError, RepoContext};
 
 use crate::output::{DoctorReport, GhView, ManifestReport, RepositoryView};
@@ -275,21 +290,21 @@ fn current_dir() -> Result<PathBuf, AppError> {
 }
 
 /// Discover the repository from the current directory and build the manifest
-/// view for `target` through fd-git's own workflow.
+/// view for `target` through the engine's own snapshot workflow.
+///
+/// The CLI never builds a manifest itself: it validates the target and hands it
+/// to [`fd_analysis::open_snapshot`], the same path the interactive session
+/// uses, so a headless read and a session can never disagree about what a
+/// target means (there is no second analysis path).
 fn load_manifest(target: &Target) -> Result<ManifestReport, AppError> {
     let cwd = current_dir()?;
     let context = RepoContext::discover(&cwd).map_err(git_failed)?;
     let diff_target = target.diff_target();
-    match target {
-        Target::Local => {
-            let manifest = context.local_manifest(None, true).map_err(git_failed)?;
-            Ok(ManifestReport::local(&diff_target, &manifest))
-        }
-        Target::Range { from, to } => {
-            let manifest = context.range_manifest(from, to).map_err(git_failed)?;
-            Ok(ManifestReport::range(&diff_target, &manifest))
-        }
-    }
+    let snapshot = fd_analysis::open_snapshot(&context, &diff_target).map_err(git_failed)?;
+    Ok(match &*snapshot.manifest {
+        SessionManifest::Range(manifest) => ManifestReport::range(&snapshot.target, manifest),
+        SessionManifest::Local(manifest) => ManifestReport::local(&snapshot.target, manifest),
+    })
 }
 
 /// Build the doctor report: repository detection, pinned HEAD, gh presence.
