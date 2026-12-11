@@ -514,7 +514,11 @@ fn sniff_loose_prefix(
 /// synthetic file name, keeping fd-core the single source of truth for the
 /// table. Anything else is `Unknown`, exactly as `from_path` reports for
 /// non-UTF-8 extensions.
-pub(crate) fn language_for_path_bytes(path: &[u8]) -> Language {
+///
+/// This is the ONLY byte-level implementation of the table lookup: every crate
+/// that classifies a Git path (fd-git manifests, the engine's source views)
+/// calls it, so the extraction rules cannot drift between callers.
+pub fn language_for_path_bytes(path: &[u8]) -> Language {
     let file_name = match path.iter().rposition(|byte| *byte == b'/') {
         Some(index) => &path[index + 1..],
         None => path,
@@ -549,4 +553,60 @@ fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[(byte & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_for_path_bytes_matches_the_core_table_on_raw_bytes() {
+        for (path, expected) in [
+            (b"source.rs".as_slice(), Language::Rust),
+            (b"dir/nested/source.go".as_slice(), Language::Go),
+            (b"source.PY".as_slice(), Language::Python),
+            // A dot in a directory name is not an extension separator.
+            (b"dir.d/file".as_slice(), Language::Unknown),
+            // A leading dot is part of the file name.
+            (b".hidden".as_slice(), Language::Unknown),
+            (b".hidden.rs".as_slice(), Language::Rust),
+            // Only the LAST dot decides, and only the bytes after it: invalid
+            // UTF-8 before the extension is irrelevant, invalid UTF-8 in the
+            // extension itself leaves the language unclaimed.
+            (b"source.\xff.rs".as_slice(), Language::Rust),
+            (b"source.r\xff".as_slice(), Language::Unknown),
+            // No extension at all.
+            (b"Makefile".as_slice(), Language::Unknown),
+            // A trailing slash leaves an empty file name: no extension.
+            (b"source.rs/".as_slice(), Language::Unknown),
+        ] {
+            assert_eq!(
+                language_for_path_bytes(path),
+                expected,
+                "path {path:?} must classify as {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn display_label_collisions_between_distinct_paths_are_a_typed_error() {
+        // Both paths render as "a\u{FFFD}"; merging them under one label would
+        // be a silent lossy merge, so this is an error instead.
+        let error = check_path_display_labels([b"a\xff".as_slice(), b"a\xfe".as_slice()])
+            .expect_err("distinct paths sharing a lossy label must be an error");
+        let GitError::AmbiguousDisplayPath { label, paths } = error else {
+            panic!("expected an ambiguous display path error, got {error:?}");
+        };
+        assert_eq!(label, "a\u{fffd}");
+        assert_eq!(paths, vec![b"a\xfe".to_vec(), b"a\xff".to_vec()]);
+    }
+
+    #[test]
+    fn distinct_labels_and_repeated_paths_are_accepted() {
+        check_path_display_labels([b"a.rs".as_slice(), b"b.rs".as_slice()])
+            .expect("distinct labels are fine");
+        // The same path twice is one path, not a collision.
+        check_path_display_labels([b"a.rs".as_slice(), b"a.rs".as_slice()])
+            .expect("a repeated path is not a collision");
+    }
 }
