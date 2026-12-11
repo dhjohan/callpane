@@ -61,6 +61,14 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked
 
+      # The guardrail suites are part of `cargo test --workspace` too, but a
+      # named step keeps a broken architectural rule legible: a failure here is
+      # "the documented architecture changed", not "some test failed".
+      - name: Architecture guardrails
+        run: |
+          cargo test -p fd-core --test architecture --locked
+          cargo test -p fd-analysis --test architecture --locked
+
   audit:
     name: Dependency advisory audit
     runs-on: ubuntu-latest
