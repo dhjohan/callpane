@@ -95,6 +95,15 @@ pub struct Manifest {
     pub notices: Vec<fd_core::Notice>,
 }
 
+/// The manifest a session was opened with: committed-range or local.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionManifest {
+    /// A committed-range manifest (from..to pinned OIDs).
+    Range(Manifest),
+    /// A local-change manifest (base commit + merged entries).
+    Local(crate::local::LocalManifest),
+}
+
 /// Immutable session identity: repository + complete target identity + monotonic generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineSessionSnapshot {
@@ -105,7 +114,7 @@ pub struct EngineSessionSnapshot {
     /// Monotonic generation; a different generation is a different snapshot.
     pub generation: u64,
     /// The manifest this session opened with.
-    pub manifest: Arc<Manifest>,
+    pub manifest: Arc<SessionManifest>,
 }
 
 impl EngineSessionSnapshot {

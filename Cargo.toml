@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["bin/callpane", "crates/fd-core", "crates/fd-git", "crates/fd-grammars"]
+members = [
+    "bin/callpane",
+    "crates/fd-analysis",
+    "crates/fd-core",
+    "crates/fd-git",
+    "crates/fd-grammars",
+]
 
 [workspace.package]
 version = "0.1.0"
