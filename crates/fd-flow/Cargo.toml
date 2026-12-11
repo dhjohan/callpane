@@ -11,18 +11,23 @@ path = "src/lib.rs"
 
 [dependencies]
 fd-core = { path = "../fd-core" }
-# Only the lang-typescript family is in this crate's scope (the Python/Rust/Go
-# families are a later slice), so the registry is compiled without them.
-fd-grammars = { path = "../fd-grammars", default-features = false, features = ["lang-typescript"] }
-# All three verified on crates.io (2026-12-11): each version exists, is not
+# All four language families are in this crate's scope, so the registry is
+# compiled with every family feature.
+fd-grammars = { path = "../fd-grammars", default-features = false, features = ["lang-typescript", "lang-python", "lang-rust", "lang-go"] }
+# All six verified on crates.io (2026-12-11): each version exists, is not
 # yanked, and is MIT-licensed; tree-sitter 0.27.2 declares rust_version 1.90
-# (<= MSRV 1.100.0) and the grammar crates declare none. All three are already
+# (<= MSRV 1.100.0) and the grammar crates declare none. All six are already
 # pinned in the workspace lockfile via fd-grammars, so no new registry versions
 # enter Cargo.lock. tree-sitter-typescript/tree-sitter-javascript pin the
-# TS/TSX and JS/JSX grammars that fd-grammars' lang-typescript feature compiles.
+# TS/TSX and JS/JSX grammars, tree-sitter-python/tree-sitter-rust/tree-sitter-go
+# pin the Python, Rust, and Go grammars that fd-grammars' lang-python, lang-rust,
+# and lang-go features compile.
 tree-sitter = "=0.27.2"
 tree-sitter-typescript = "=0.23.2"
 tree-sitter-javascript = "=0.25.0"
+tree-sitter-python = "=0.25.0"
+tree-sitter-rust = "=0.24.2"
+tree-sitter-go = "=0.25.0"
 
 [lints]
 workspace = true
