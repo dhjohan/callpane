@@ -18,7 +18,8 @@ CI workflows (`guardrails` and `ci`). The headless CLI supports bare local
 reading, `A..B` and single-revision ranges, `list`, `print`, and `doctor`; `pr` is
 an explicit unimplemented error until its own slice lands. The CLI reaches
 manifests only through `fd_analysis::open_snapshot`, so there is exactly one
-analysis path. `fd-flow` (syntax analysis) is the next crate.
+analysis path. `fd-flow` holds the pure syntax analysis for the TS/JSX/JS
+family; the remaining language families and call resolution are next.
 
 Dependency direction and the workspace's architectural rules are now enforced by
 tests, not only by review: `crates/fd-core/tests/architecture.rs` (workspace
@@ -55,9 +56,11 @@ Dependency direction is enforced by tooling (`dependency_direction_matches_the_d
 bin/callpane -> fd-analysis -> { fd-git, fd-flow }
 bin/callpane -> fd-ui -> fd-core
 fd-ui -> fd-core only          (renders immutable snapshots; sends commands)
-fd-git, fd-flow, fd-grammars -> fd-core
+fd-git, fd-grammars -> fd-core
+fd-flow -> { fd-core, fd-grammars }
 fd-core: contracts only. No Git, filesystem, parsing, UI, or LSP.
-fd-flow: pure syntax analysis over supplied bytes. No I/O, network, env, or LSP.
+fd-flow: pure syntax analysis over supplied bytes. No I/O, network, env, or LSP
+(in-process tree-sitter parsing is what "pure" means here).
 fd-git: Git only. No Tree-sitter, no semantic analysis, no UI.
 ```
 

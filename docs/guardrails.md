@@ -47,6 +47,7 @@ code (`allow-unwrap-in-tests`, `allow-expect-in-tests`,
 | The CLI built manifests through `fd-git` directly, creating a second analysis path beside the engine | there was no shared headless entry point | `fd_analysis::open_snapshot`; the CLI calls it, and the dependency-direction test enforces `bin -> {fd-core, fd-git, fd-analysis}` |
 | The engine carried its own byte-level copy of the language table extraction, so it could drift from `fd-git`'s | two implementations of one rule | one public `fd_git::manifest::language_for_path_bytes`; `language_for_path_bytes_matches_the_core_table_on_raw_bytes` |
 | A selection whose path left the manifest was dropped silently on reload | the UI kept a view for a file the active manifest no longer contains | `a_selection_that_leaves_the_manifest_is_reported_not_silently_dropped` |
+| The guardrail tables banned exactly what `fd-flow` is: `fd-grammars` as its only non-core edge and `tree_sitter` in its source | the tables were written before the crate existed, from the words of the graph instead of the crate's job | `dependency_direction_matches_the_documented_graph` allows `fd-flow -> fd-grammars`, and the no-I/O table is per-member: `fd-core` stays contracts-only (no parser, no Git) while `fd-flow` bans real I/O only — in-process parsing over supplied bytes is what "pure" means |
 
 ## Rules
 
@@ -54,7 +55,9 @@ code (`allow-unwrap-in-tests`, `allow-expect-in-tests`,
   that fails without the fix. A test that passes on the broken code is not a
   guardrail; verify by reverting the fix and watching the test fail.
 - New workspace crates enter `ALLOWED_DEPENDENCIES` in
-  `crates/fd-core/tests/architecture.rs` with an explicit edge set.
+  `crates/fd-core/tests/architecture.rs` with an explicit edge set, and the
+  no-I/O table gets a row from the crate's *job*: a pure parser needs its
+  parser, a contracts crate names no library at all.
 - Hash collections are banned in production code because every iteration order
   that reaches output must be sorted. If a cache is ever genuinely needed, the
   escape hatch is an explicit `#[allow]` with a comment stating why iteration

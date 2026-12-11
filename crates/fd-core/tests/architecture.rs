@@ -76,16 +76,20 @@ const MEMBERS: &[Member] = &[
 /// bin/callpane -> fd-analysis -> { fd-git, fd-flow }
 /// bin/callpane -> fd-ui -> fd-core
 /// fd-ui -> fd-core only
-/// fd-git, fd-flow, fd-grammars -> fd-core
+/// fd-git, fd-grammars -> fd-core
+/// fd-flow -> { fd-core, fd-grammars }
 /// fd-core: no workspace dependency
 /// ```
+///
+/// `fd-flow` reads its compiled grammars through the `fd-grammars` registry,
+/// which is why it is the one analysis crate with an edge past `fd-core`.
 ///
 /// A member is checked against this table only while it exists, so future
 /// crates are constrained the moment they appear.
 const ALLOWED_DEPENDENCIES: &[(&str, &[&str])] = &[
     ("fd-core", &[]),
     ("fd-git", &["fd-core"]),
-    ("fd-flow", &["fd-core"]),
+    ("fd-flow", &["fd-core", "fd-grammars"]),
     ("fd-grammars", &["fd-core"]),
     ("fd-analysis", &["fd-core", "fd-git", "fd-flow"]),
     ("fd-ui", &["fd-core"]),
@@ -95,9 +99,40 @@ const ALLOWED_DEPENDENCIES: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Crates whose production code must never touch I/O, the environment, or an
-/// external process: `fd-core` holds contracts only.
-const NO_IO_MEMBERS: &[&str] = &["fd-core", "fd-flow"];
+/// Production code that must never touch I/O, the environment, or an external
+/// process, with what each member may not even name.
+///
+/// `fd-core` holds contracts only, so it may not name `gix::` or `tree_sitter`
+/// either. `fd-flow` is pure *syntax* analysis over supplied bytes: parsing
+/// those bytes in-process with tree-sitter is exactly what "pure" means here
+/// (no I/O, network, environment, or external process), so only real I/O is
+/// forbidden there.
+const NO_IO_MEMBERS: &[(&str, &[&str])] = &[
+    (
+        "fd-core",
+        &[
+            "std::fs",
+            "std::io",
+            "std::net",
+            "std::process",
+            "std::env",
+            "Command::new",
+            "gix::",
+            "tree_sitter",
+        ],
+    ),
+    (
+        "fd-flow",
+        &[
+            "std::fs",
+            "std::io",
+            "std::net",
+            "std::process",
+            "std::env",
+            "Command::new",
+        ],
+    ),
+];
 
 /// Crates whose production code must never spawn an external process. Opening
 /// an untrusted repository must not execute code (ADR 0001).
@@ -306,24 +341,18 @@ fn production_code_never_iterates_a_hash_collection() {
 #[test]
 fn contract_crates_have_no_io_environment_or_external_process() {
     for member in existing_members() {
-        if !NO_IO_MEMBERS.contains(&member.package) {
+        let Some((_, forbidden)) = NO_IO_MEMBERS
+            .iter()
+            .find(|(package, _)| *package == member.package)
+        else {
             continue;
-        }
+        };
         for file in rust_files(member.source_dir) {
             let source = strip_comments(&read_path(&file));
-            for forbidden in [
-                "std::fs",
-                "std::io",
-                "std::net",
-                "std::process",
-                "std::env",
-                "Command::new",
-                "gix::",
-                "tree_sitter",
-            ] {
+            for forbidden in *forbidden {
                 assert!(
                     !source.contains(forbidden),
-                    "{} is a contracts-only crate but {} uses {forbidden}",
+                    "{} keeps no I/O, environment, or external process but {} uses {forbidden}",
                     member.package,
                     file.display()
                 );
