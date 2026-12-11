@@ -16,10 +16,13 @@ channel, generation-scoped events, pinned-revision source views), and
 `fd-grammars` (structural grammar registry for TS/JSX/JS/Python/Rust/Go), plus two
 CI workflows (`guardrails` and `ci`). The headless CLI supports bare local
 reading, `A..B` and single-revision ranges, `list`, `print`, and `doctor`; `pr` is
-an explicit unimplemented error until its own slice lands. The CLI reaches
-manifests only through `fd_analysis::open_snapshot`, so there is exactly one
-analysis path. `fd-flow` holds the pure syntax analysis for the TS/JSX/JS
-family; the remaining language families and call resolution are next.
+an explicit unimplemented error until its own slice lands. Local targets can also
+select their base and untracked policy explicitly (`--base <revision>`,
+`--no-untracked`); those flags reach the engine verbatim, so a local target the
+CLI can express is a local target the analysis answers. The CLI reaches manifests
+only through `fd_analysis::open_snapshot`, so there is exactly one analysis path.
+`fd-flow` holds the pure syntax analysis for the TS/JSX/JS family; the remaining
+language families and call resolution are next.
 
 Dependency direction and the workspace's architectural rules are now enforced by
 tests, not only by review: `crates/fd-core/tests/architecture.rs` (workspace
@@ -111,6 +114,9 @@ fd-git: Git only. No Tree-sitter, no semantic analysis, no UI.
 - Don't build a manifest outside the engine / Instead call
   `fd_analysis::open_snapshot` / Because a second analysis path can disagree with the
   session it claims to be.
+- Don't reuse one event type for two different outcomes (an open failure is not a
+  failed selection) / Instead add a variant that names the outcome / Because the UI
+  can only report what the event type says.
 - Don't follow symlinks or substitute HEAD/index bytes after a worktree read failure /
   Instead report the outcome / Because silently showing other bytes is a correctness lie.
 - Don't publish partial analysis results when a budget or wall-clock deadline expires /

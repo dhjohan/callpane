@@ -52,6 +52,10 @@ Commands:
 Options:
       --format <text|json>    Output format for list/print/doctor (default: text)
       --range <A..B>          Select a committed range target (not valid for doctor)
+      --base <revision>       Diff local changes against <revision> instead of HEAD
+                              (local targets only; not valid for doctor)
+      --no-untracked          Exclude untracked files from local changes
+                              (local targets only; not valid for doctor)
       --metrics-file <path>   Desktop-only metrics output (bare launch only)
   -h, --help                  Print help
   -V, --version               Print version"
@@ -68,8 +72,18 @@ enum Format {
 /// The selected diff target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Target {
-    /// Local changes against HEAD, including untracked files.
-    Local,
+    /// Local changes against a base commit (None means HEAD), with untracked
+    /// files included unless `--no-untracked` was given.
+    ///
+    /// Both fields are carried verbatim: a local target whose base or
+    /// untracked policy cannot be expressed would silently analyze a different
+    /// question than the one the user asked.
+    Local {
+        /// None means the repository default base (HEAD).
+        base_commit: Option<String>,
+        /// Whether untracked files participate in the diff.
+        include_untracked: bool,
+    },
     /// A committed range; a single revision X is normalized to HEAD..X.
     Range { from: String, to: String },
 }
@@ -77,9 +91,12 @@ enum Target {
 impl Target {
     fn diff_target(&self) -> DiffTarget {
         match self {
-            Self::Local => DiffTarget::Local {
-                base_commit: None,
-                include_untracked: true,
+            Self::Local {
+                base_commit,
+                include_untracked,
+            } => DiffTarget::Local {
+                base_commit: base_commit.clone(),
+                include_untracked: *include_untracked,
             },
             Self::Range { from, to } => DiffTarget::Range {
                 from: from.clone(),
@@ -189,11 +206,34 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
 
     let mut format: Option<Format> = None;
     let mut target: Option<Target> = None;
+    let mut base: Option<String> = None;
+    let mut include_untracked = true;
     let mut metrics_file: Option<PathBuf> = None;
 
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "--base" => {
+                if mode == "doctor" {
+                    return Err("--base is not accepted by doctor".to_owned());
+                }
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--base requires a revision".to_owned())?;
+                if base.is_some() {
+                    return Err("duplicate --base flag".to_owned());
+                }
+                base = Some(value.clone());
+            }
+            "--no-untracked" => {
+                if mode == "doctor" {
+                    return Err("--no-untracked is not accepted by doctor".to_owned());
+                }
+                if !include_untracked {
+                    return Err("duplicate --no-untracked flag".to_owned());
+                }
+                include_untracked = false;
+            }
             "--format" => {
                 let value = iter
                     .next()
@@ -267,7 +307,21 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 .to_owned(),
         );
     }
-    let target = target.unwrap_or(Target::Local);
+    // The base and the untracked policy describe LOCAL changes only. Combining
+    // them with a range would silently analyze a different target than the one
+    // the flags describe, so it is a usage error instead.
+    let local_options = base.is_some() || !include_untracked;
+    if local_options && target.is_some() {
+        return Err(
+            "--base and --no-untracked describe local changes and cannot be combined with \
+             a range target"
+                .to_owned(),
+        );
+    }
+    let target = target.unwrap_or(Target::Local {
+        base_commit: base,
+        include_untracked,
+    });
 
     Ok(Parsed::Command(match mode {
         "list" => Command::List { target, format },
@@ -436,10 +490,24 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{VERSION_LINE, run};
+    use super::{Command, DiffTarget, Parsed, VERSION_LINE, parse, run};
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    /// Parse a command line and return the diff target it selected.
+    fn target_of(list: &[&str]) -> DiffTarget {
+        match parse(&args(list)) {
+            Ok(Parsed::Command(
+                Command::Launch { target, .. }
+                | Command::List { target, .. }
+                | Command::Print { target, .. },
+            )) => target.diff_target(),
+            Ok(Parsed::Command(_)) => panic!("{list:?} selects no diff target"),
+            Ok(_) => panic!("{list:?} is not a command"),
+            Err(message) => panic!("{list:?} must parse: {message}"),
+        }
     }
 
     #[test]
@@ -508,5 +576,65 @@ mod tests {
         assert_eq!(run(&args(&["pr", "7"])), 1);
         assert_eq!(run(&args(&["pr"])), 2);
         assert_eq!(run(&args(&["pr", "not-a-number"])), 2);
+    }
+
+    #[test]
+    fn base_flag_selects_the_local_base_revision() {
+        let target = target_of(&["list", "--base", "main~1"]);
+        assert_eq!(
+            target.identity_key(),
+            DiffTarget::Local {
+                base_commit: Some("main~1".to_owned()),
+                include_untracked: true,
+            }
+            .identity_key(),
+            "--base must reach the target it names"
+        );
+    }
+
+    #[test]
+    fn an_explicit_head_base_shares_a_label_but_not_an_identity() {
+        let default = target_of(&[]);
+        let explicit = target_of(&["--base", "HEAD"]);
+        assert_eq!(default.label(), explicit.label());
+        assert_ne!(default.identity_key(), explicit.identity_key());
+    }
+
+    #[test]
+    fn no_untracked_flag_changes_the_target_identity() {
+        let target = target_of(&["print", "--no-untracked"]);
+        assert_eq!(
+            target,
+            DiffTarget::Local {
+                base_commit: None,
+                include_untracked: false,
+            }
+        );
+        assert_ne!(target.identity_key(), target_of(&[]).identity_key());
+    }
+
+    #[test]
+    fn local_only_flags_cannot_be_combined_with_a_range() {
+        for list in [
+            &["--base", "main~1", "main..HEAD"][..],
+            &["--range", "main..HEAD", "--base", "main~1"][..],
+            &["--no-untracked", "main..HEAD"][..],
+        ] {
+            assert_eq!(run(&args(list)), 2, "{list:?} must be a usage error");
+            assert_eq!(run(&args(&["list", "--base", "HEAD", "--no-untracked"])), 0);
+        }
+    }
+
+    #[test]
+    fn doctor_rejects_local_only_flags() {
+        assert_eq!(run(&args(&["doctor", "--base", "HEAD"])), 2);
+        assert_eq!(run(&args(&["doctor", "--no-untracked"])), 2);
+    }
+
+    #[test]
+    fn malformed_local_only_flags_exit_two() {
+        assert_eq!(run(&args(&["--base"])), 2);
+        assert_eq!(run(&args(&["--base", "HEAD", "--base", "main"])), 2);
+        assert_eq!(run(&args(&["--no-untracked", "--no-untracked"])), 2);
     }
 }
