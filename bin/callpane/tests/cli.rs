@@ -84,6 +84,11 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+/// Parse the JSON output of a command.
+fn json(output: &Output) -> serde_json::Value {
+    serde_json::from_str(&stdout(output)).expect("JSON output parses")
+}
+
 /// Extract the `entries: N` statistic from a text summary.
 fn text_entry_count(stdout: &str) -> u64 {
     stdout
@@ -216,6 +221,109 @@ fn three_dot_range_is_explicitly_rejected_with_exit_two() {
         stderr(&output)
     );
     assert!(stderr(&output).contains("Usage: callpane"));
+}
+
+#[test]
+fn base_flag_diffs_local_changes_against_an_explicit_base() {
+    // c1: a.rs = "1". c2 (HEAD): a.rs unchanged, b.rs added. Then a.rs is
+    // edited in the worktree and one untracked file appears.
+    //
+    // Against HEAD the manifest holds a.rs (worktree edit) plus the untracked
+    // file. Against c1 it must also hold b.rs, because c1 does not have it.
+    let fixture = Fixture::new();
+    fixture.write("a.rs", b"fn a() { 1 }\n");
+    let c1 = fixture.commit_all("first");
+    fixture.write("b.rs", b"fn b() { 1 }\n");
+    fixture.commit_all("second");
+    fixture.write("a.rs", b"fn a() { 2 }\n");
+    fixture.write("untracked.rs", b"fn u() {}\n");
+
+    let default = cli(fixture.root(), &["list", "--format", "json"]);
+    assert_eq!(
+        default.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr(&default)
+    );
+    let default_value = json(&default);
+    assert_eq!(default_value["entries"].as_array().map(Vec::len), Some(2));
+
+    let based = cli(fixture.root(), &["list", "--base", &c1, "--format", "json"]);
+    assert_eq!(based.status.code(), Some(0), "stderr: {}", stderr(&based));
+    let based_value = json(&based);
+    assert_eq!(
+        based_value["base"].as_str(),
+        Some(c1.as_str()),
+        "the manifest must be built against the base the flag names"
+    );
+    assert_eq!(based_value["entries"].as_array().map(Vec::len), Some(3));
+    let paths: Vec<&str> = based_value["entries"]
+        .as_array()
+        .expect("entries is an array")
+        .iter()
+        .map(|entry| entry["path"].as_str().expect("path is a string"))
+        .collect();
+    assert!(paths.contains(&"b.rs"), "paths: {paths:?}");
+    assert!(paths.contains(&"a.rs"), "paths: {paths:?}");
+    assert!(paths.contains(&"untracked.rs"), "paths: {paths:?}");
+}
+
+#[test]
+fn no_untracked_flag_hides_untracked_files() {
+    let (fixture, _head) = dirty_local_fixture();
+
+    let default = cli(fixture.root(), &["list"]);
+    assert_eq!(text_entry_count(&stdout(&default)), 3);
+
+    let without_untracked = cli(fixture.root(), &["list", "--no-untracked"]);
+    assert_eq!(
+        without_untracked.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr(&without_untracked)
+    );
+    let out = stdout(&without_untracked);
+    assert_eq!(text_entry_count(&out), 2, "out: {out}");
+    assert!(!out.contains("untracked.txt"), "out: {out}");
+    assert!(out.contains("modified a.rs"), "out: {out}");
+    assert!(out.contains("modified b.rs"), "out: {out}");
+    // The label still names the reduced target, so it can never be mistaken for
+    // the default one.
+    assert!(out.contains("target: local changes"), "out: {out}");
+}
+
+#[test]
+fn local_only_flags_are_rejected_for_doctor_and_range_targets() {
+    let fixture = Fixture::new();
+    fixture.write("f.rs", b"fn f() {}\n");
+    let a = fixture.commit_all("first");
+    fixture.write("g.rs", b"fn g() {}\n");
+    let b = fixture.commit_all("second");
+    let range = format!("{a}..{b}");
+
+    for list in [
+        vec!["doctor", "--base", "HEAD"],
+        vec!["doctor", "--no-untracked"],
+        vec!["--base", "HEAD", &range],
+        vec!["--no-untracked", &range],
+        vec!["list", "--base", "HEAD", "--range", &range],
+        vec!["--base"],
+        vec!["--base", "HEAD", "--base", "main"],
+        vec!["--no-untracked", "--no-untracked"],
+    ] {
+        let output = cli(fixture.root(), &list);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{list:?} should exit 2, stderr: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("Usage: callpane"),
+            "{list:?} should print usage, stderr: {}",
+            stderr(&output)
+        );
+    }
 }
 
 #[test]

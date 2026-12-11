@@ -114,6 +114,19 @@ pub enum EngineUiEvent {
     /// A source view for the selected file is ready (new side preferred;
     /// deleted files use the old side).
     SourceViewReady(SourceView),
+    /// The requested session could not be opened at all: the repository, a
+    /// revision endpoint, or the manifest itself failed.
+    ///
+    /// Deliberately distinct from [`EngineUiEvent::SourceViewFailed`]: an open
+    /// failure is not a failed selection, so a UI must never render it as one
+    /// (an earlier version reused `SourceViewFailed { path: [], request_id: 0 }`,
+    /// which made a repository error look like a selection error).
+    OpenFailed {
+        /// The generation this open belonged to.
+        generation: u64,
+        /// Why the open failed.
+        reason: String,
+    },
     /// The selected file could not be loaded.
     SourceViewFailed {
         /// Canonical Git path bytes of the failed selection.
@@ -426,10 +439,9 @@ fn open_session(
     let snapshot = match build_snapshot(repo, &target, generation) {
         Ok(snapshot) => snapshot,
         Err(error) => {
+            // An open failure is its own outcome: never a failed selection.
             return emit(
-                EngineUiEvent::SourceViewFailed {
-                    path: Vec::new(),
-                    request_id: 0,
+                EngineUiEvent::OpenFailed {
                     generation,
                     reason: error.to_string(),
                 },
