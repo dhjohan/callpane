@@ -349,6 +349,53 @@ fn a_selection_that_leaves_the_manifest_is_reported_not_silently_dropped() {
 }
 
 #[test]
+fn an_open_failure_is_its_own_outcome_never_a_failed_selection() {
+    // An unresolvable range endpoint must reach the UI as "this open failed",
+    // not as a selection failure with an empty path (an earlier version reused
+    // SourceViewFailed { path: [], request_id: 0 }, which made a repository or
+    // revision error render as a file-selection error).
+    let fixture = Fixture::new();
+    fixture.write("f.ts", b"v1\n");
+    fixture.commit_all("c1");
+
+    let handle = EngineHandle::spawn(fixture.context(), |_| {});
+    handle.send(EngineCommand::Open {
+        target: DiffTarget::Range {
+            from: "definitely-not-a-revision".to_owned(),
+            to: "HEAD".to_owned(),
+        },
+        generation: 5,
+    });
+    let events = drain_until(
+        &handle,
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineUiEvent::OpenFailed { .. }))
+        },
+        4000,
+    );
+    let Some(EngineUiEvent::OpenFailed { generation, reason }) = events
+        .iter()
+        .find(|event| matches!(event, EngineUiEvent::OpenFailed { .. }))
+    else {
+        panic!("an unresolvable range must produce an open failure, got {events:?}");
+    };
+    assert_eq!(
+        *generation, 5,
+        "the failure belongs to the open's generation"
+    );
+    assert!(!reason.is_empty(), "the failure must say why: {reason}");
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, EngineUiEvent::SourceViewFailed { path, .. } if path.is_empty())),
+        "no empty-path selection failure may stand in for an open failure: {events:?}"
+    );
+    handle.shutdown();
+}
+
+#[test]
 fn sending_shutdown_never_blocks_the_caller() {
     // How long the sink stalls the worker, which keeps the bounded command
     // queue full. Bounded on purpose: a regression here must fail the test,
