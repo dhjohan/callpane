@@ -11,11 +11,20 @@ Public Rust workspace for `callpane` (binary) that answers "what changed, and ho
 might it affect execution flow?" from exact Git revisions. Today the workspace
 contains `fd-core` (immutable contracts), `fd-git` (repo-open hygiene, byte-safe
 worktree reads, imara-diff line diffing, changed-range contracts, deterministic
-committed-range and local manifests), and `fd-grammars` (structural grammar
-registry for TS/JSX/JS/Python/Rust/Go), plus two CI workflows (`guardrails` and
-`ci`). The headless CLI supports bare local reading, `A..B` and single-revision
-ranges, `list`, `print`, and `doctor`; `pr` is an explicit unimplemented error
-until its own slice lands. The `fd-analysis` engine is being built next.
+committed-range and local manifests), `fd-analysis` (the engine: bounded command
+channel, generation-scoped events, pinned-revision source views), and
+`fd-grammars` (structural grammar registry for TS/JSX/JS/Python/Rust/Go), plus two
+CI workflows (`guardrails` and `ci`). The headless CLI supports bare local
+reading, `A..B` and single-revision ranges, `list`, `print`, and `doctor`; `pr` is
+an explicit unimplemented error until its own slice lands. The CLI reaches
+manifests only through `fd_analysis::open_snapshot`, so there is exactly one
+analysis path. `fd-flow` (syntax analysis) is the next crate.
+
+Dependency direction and the workspace's architectural rules are now enforced by
+tests, not only by review: `crates/fd-core/tests/architecture.rs` (workspace
+rules) and `crates/fd-analysis/tests/architecture.rs` (engine rules). The error
+catalogue and the guardrail that closes each past error live in
+`docs/guardrails.md`.
 
 ## Exact commands
 
@@ -25,20 +34,28 @@ until its own slice lands. The `fd-analysis` engine is being built next.
 | Format check | `cargo fmt --all --check` |
 | Lint | `cargo clippy --workspace --all-targets --locked -- -D warnings` |
 | Tests | `cargo test --workspace --locked` |
+| Guardrail suites (architecture rules) | `cargo test -p fd-core --test architecture --locked` and `cargo test -p fd-analysis --test architecture --locked` |
 | Secret scan (local) | `pre-commit run --all-files` or `gitleaks git . --redact` |
 | Run the binary | `cargo run -p callpane -- --version` |
 
 Local toolchain must match CI MSRV: Rust **1.100.0** (edition 2024). Do not raise
 MSRV and docs separately; change both in the same PR.
 
+Production code may not panic, `unwrap`, `expect`, `todo`, `unimplemented!`, or
+discard a result with `let _ =`: every `src/lib.rs` and the CLI's `main.rs` deny
+those lints at crate level, and `clippy.toml` exempts `#[cfg(test)]` code, where
+a panic is the right outcome. Integration tests are separate crates and are not
+covered by those attributes.
+
 ## Architecture boundaries
 
-Dependency direction is enforced by review, not by tooling yet:
+Dependency direction is enforced by tooling (`dependency_direction_matches_the_documented_graph`):
 
 ```
 bin/callpane -> fd-analysis -> { fd-git, fd-flow }
+bin/callpane -> fd-ui -> fd-core
 fd-ui -> fd-core only          (renders immutable snapshots; sends commands)
-fd-git, fd-flow -> fd-core
+fd-git, fd-flow, fd-grammars -> fd-core
 fd-core: contracts only. No Git, filesystem, parsing, UI, or LSP.
 fd-flow: pure syntax analysis over supplied bytes. No I/O, network, env, or LSP.
 fd-git: Git only. No Tree-sitter, no semantic analysis, no UI.
@@ -47,15 +64,18 @@ fd-git: Git only. No Tree-sitter, no semantic analysis, no UI.
 - `EngineUiEvent` lives in `fd-analysis`, never `fd-core` (it carries
   `RevisionAnalysisResult`; putting it in `fd-core` would create a cycle).
 - Never hand-edit generated/frozen output directories; treat them as artifacts.
-- CLI is a thin dispatcher: target validation, then the engine's own workflow.
+- CLI is a thin dispatcher: target validation, then the engine's own workflow
+  (`fd_analysis::open_snapshot`). No command may build a manifest itself.
 
 ## Invariants (non-obvious, load-bearing)
 
 1. Revision endpoints are pinned once per analysis (manifest, source views, and
    flow all reuse the same OIDs). A ref moving mid-analysis is a bug, not a race.
 2. Old and new revisions never resolve against each other. Side is part of node ID.
-3. Output ordering is deterministic: `BTreeMap`/`BTreeSet` anywhere iteration
-   order reaches output; no `HashMap` iteration in results, layout, or statistics.
+3. Output ordering is deterministic: `BTreeMap`/`BTreeSet` anywhere iteration order
+   reaches results, layout, or statistics. Hash collections are banned in
+   production code entirely (`production_code_never_iterates_a_hash_collection`),
+   because "does not reach output" is a claim that decays as code changes.
 4. Truth levels are exact: `PossibleCall` (unique syntax candidate), `SemanticCall`
    (resolver-verified, later phase), `RuntimeExecution` (observed, never claimed by
    static analysis). `Ambiguous` = several candidates; `Unresolved` = intentionally
@@ -76,6 +96,18 @@ fd-git: Git only. No Tree-sitter, no semantic analysis, no UI.
   root cause / Because green-but-wrong is the failure mode this repo exists to avoid.
 - Don't use `unwrap`/`expect`/silent `let _ =` in `src/` (tests excepted) / Instead
   propagate a typed error / Because every analysis failure must be a visible notice.
+- Don't re-resolve a revision name during an analysis (HEAD, a branch, a range
+  endpoint) / Instead read the OID the manifest pinned once / Because a ref moving
+  mid-analysis is a bug, not a race.
+- Don't drop a semantic field of a `DiffTarget` when building its manifest /
+  Instead forward every field / Because an identity the analysis ignores is a label.
+- Don't let production code iterate a hash collection / Instead use
+  `BTreeMap`/`BTreeSet` / Because output, layout, and statistics must be deterministic.
+- Don't block a caller on a bounded queue / Instead bound the wait and report the
+  drop / Because an unbounded wait turns a dropped command into a hang.
+- Don't build a manifest outside the engine / Instead call
+  `fd_analysis::open_snapshot` / Because a second analysis path can disagree with the
+  session it claims to be.
 - Don't follow symlinks or substitute HEAD/index bytes after a worktree read failure /
   Instead report the outcome / Because silently showing other bytes is a correctness lie.
 - Don't publish partial analysis results when a budget or wall-clock deadline expires /
@@ -104,3 +136,7 @@ fd-git: Git only. No Tree-sitter, no semantic analysis, no UI.
 A change is done only when all verification commands above run clean, their real
 output is pasted in the PR, CI is green, and docs/AGENTS.md were updated for any
 behavior, command, or boundary change. "It should work" is not verification.
+
+A fix for a correctness lie also carries the guardrail that closes it: a clippy
+restriction lint, an architectural test, or a regression test that fails without
+the fix (verified by reverting the fix). Record the entry in `docs/guardrails.md`.

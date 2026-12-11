@@ -1,0 +1,13 @@
+# Clippy configuration for the workspace restriction lints (see Cargo.toml).
+#
+# The repository bans `unwrap`/`expect`/`panic`/`let _ =` in `src/` because a
+# crash or a silently discarded failure is a correctness lie: every analysis
+# failure must be a typed error or a visible notice. Tests are the place where
+# a panic is the right outcome, so the restriction lints are relaxed there.
+
+# Test code (unit tests, integration tests, benches, examples) may panic and
+# unwrap; `src/` may not.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true

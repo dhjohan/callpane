@@ -20,6 +20,19 @@
 //! content.
 
 #![deny(missing_docs)]
+// Repository restriction lints: production code here may never crash or swallow
+// a failure. `clippy.toml` relaxes them for `#[cfg(test)]` code, and the lints
+// are crate-level attributes so integration tests stay free to panic.
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::dbg_macro,
+    clippy::let_underscore_untyped,
+    clippy::let_underscore_must_use
+)]
 
 use std::collections::BTreeSet;
 use std::fmt;

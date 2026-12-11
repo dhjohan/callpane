@@ -19,6 +19,14 @@ repository = "https://github.com/dhjohan/callpane"
 unsafe_code = "deny"
 
 [workspace.lints.clippy]
+# Every crate inherits this. `all` is the correctness/style baseline, denied
+# workspace-wide by `cargo clippy --workspace --all-targets -- -D warnings`.
+#
+# The repository restriction lints (unwrap/expect/panic/let _ =) are deliberately
+# NOT listed here: they are crate-level `#![deny(...)]` attributes in each
+# `src/lib.rs` (and `src/main.rs`), so they cover production code while leaving
+# integration tests and `#[cfg(test)]` modules free to panic. See
+# docs/guardrails.md for the error each rule prevents.
 all = "deny"
 
 [profile.dev]
