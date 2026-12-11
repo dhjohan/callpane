@@ -4,6 +4,7 @@ members = [
     "bin/callpane",
     "crates/fd-analysis",
     "crates/fd-core",
+    "crates/fd-flow",
     "crates/fd-git",
     "crates/fd-grammars",
 ]

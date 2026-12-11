@@ -1,0 +1,28 @@
+[package]
+name = "fd-flow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+fd-core = { path = "../fd-core" }
+# Only the lang-typescript family is in this crate's scope (the Python/Rust/Go
+# families are a later slice), so the registry is compiled without them.
+fd-grammars = { path = "../fd-grammars", default-features = false, features = ["lang-typescript"] }
+# All three verified on crates.io (2026-12-11): each version exists, is not
+# yanked, and is MIT-licensed; tree-sitter 0.27.2 declares rust_version 1.90
+# (<= MSRV 1.100.0) and the grammar crates declare none. All three are already
+# pinned in the workspace lockfile via fd-grammars, so no new registry versions
+# enter Cargo.lock. tree-sitter-typescript/tree-sitter-javascript pin the
+# TS/TSX and JS/JSX grammars that fd-grammars' lang-typescript feature compiles.
+tree-sitter = "=0.27.2"
+tree-sitter-typescript = "=0.23.2"
+tree-sitter-javascript = "=0.25.0"
+
+[lints]
+workspace = true
