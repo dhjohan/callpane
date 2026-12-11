@@ -291,6 +291,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fd-flow"
+version = "0.1.0"
+dependencies = [
+ "fd-core",
+ "fd-grammars",
+ "tree-sitter",
+ "tree-sitter-javascript",
+ "tree-sitter-typescript",
+]
+
+[[package]]
 name = "fd-git"
 version = "0.1.0"
 dependencies = [
