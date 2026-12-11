@@ -9,10 +9,13 @@ paths, or private URLs here: this repository is public.
 
 Public Rust workspace for `callpane` (binary) that answers "what changed, and how
 might it affect execution flow?" from exact Git revisions. Today the workspace
-skeleton plus two CI workflows exist: `guardrails` (gitleaks + actionlint) and
-`ci` (fmt/clippy/test/audit matrix on MSRV 1.100.0 and stable). Feature crates
-and CLI subcommands land in their own PRs; the binary currently supports
-`--version` and `--help` only.
+contains `fd-core` (immutable contracts), `fd-git` (repo-open hygiene, byte-safe
+worktree reads, imara-diff line diffing, changed-range contracts, deterministic
+committed-range and local manifests), and `fd-grammars` (structural grammar
+registry for TS/JSX/JS/Python/Rust/Go), plus two CI workflows (`guardrails` and
+`ci`). The headless CLI supports bare local reading, `A..B` and single-revision
+ranges, `list`, `print`, and `doctor`; `pr` is an explicit unimplemented error
+until its own slice lands. The `fd-analysis` engine is being built next.
 
 ## Exact commands
 
