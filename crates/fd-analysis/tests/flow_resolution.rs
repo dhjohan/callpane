@@ -513,3 +513,44 @@ function use(obj: any) {
     let member = fixture.resolution_of_kind(CallKind::NoncomputedMember);
     assert_eq!(member.reason, Some(UnresolvedReason::ReceiverUntyped));
 }
+
+#[test]
+fn rust_scoped_path_without_a_matching_method_falls_back_to_the_whole_path() {
+    // `Foo::bar()` where no method is named `bar`: the scoped match finds no
+    // method, the documented fallback matches the whole path as a name, and
+    // no callable is named `Foo::bar`, so the site is unresolved with a reason
+    // instead of silently resolving to an unrelated callable.
+    let src = "\
+impl Foo {
+    fn other(&self) {}
+}
+
+fn main() {
+    Foo::bar();
+}
+";
+    let fixture = fixture(RevisionSide::New, "src/a.rs", src);
+    let resolved = fixture.resolution_of("Foo::bar");
+    assert_eq!(resolved.level, TruthLevel::Unresolved);
+    assert_eq!(resolved.reason, Some(UnresolvedReason::NoCandidateInFile));
+    assert_eq!(resolved.callee, None);
+    assert!(resolved.candidates.is_empty());
+}
+
+#[test]
+fn a_file_that_is_a_single_declaration_keeps_the_declaration_as_the_caller() {
+    // The callable shares the module container's exact byte range, so the
+    // caller tie is the documented case: the declaration wins over the module.
+    let src = "fn only() { inner(); }\n";
+    let fixture = fixture(RevisionSide::New, "src/a.rs", src);
+    let resolved = fixture.resolution_of("inner");
+    assert_eq!(
+        resolved.caller,
+        fixture.callable_id("only"),
+        "the innermost callable wins even when it spans the whole file"
+    );
+    assert_ne!(
+        resolved.caller, fixture.result.module.id,
+        "the module container is the fallback, not the winner"
+    );
+}

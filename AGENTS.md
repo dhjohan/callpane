@@ -21,8 +21,9 @@ select their base and untracked policy explicitly (`--base <revision>`,
 `--no-untracked`); those flags reach the engine verbatim, so a local target the
 CLI can express is a local target the analysis answers. The CLI reaches manifests
 only through `fd_analysis::open_snapshot`, so there is exactly one analysis path.
-`fd-flow` holds the pure syntax analysis for the TS/JSX/JS family; the remaining
-language families and call resolution are next.
+`fd-flow` holds the pure syntax analysis for all six analyzable families, and
+`fd-analysis` resolves its call sites to callables with the exact truth levels;
+cross-file resolution, the execution-impact rail, and the flow worker are next.
 
 Dependency direction and the workspace's architectural rules are now enforced by
 tests, not only by review: `crates/fd-core/tests/architecture.rs` (workspace

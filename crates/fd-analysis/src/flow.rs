@@ -228,6 +228,10 @@ fn resolve_site(site: &fd_flow::CallSite, caller: NodeId, callables: &[Callable]
         return unresolved(site, caller, UnresolvedReason::AnonymousCallee);
     };
     // An unsupported shape that still carries a callee name is a boundary.
+    // Defensive: every classifier in this crate's grammar version returns
+    // `(Unsupported, None)`, so this arm is unreachable today; it exists so a
+    // future classifier that names an unsupported shape reports the shape,
+    // not an anonymous callee.
     if site.kind == CallKind::Unsupported {
         return unresolved(site, caller, UnresolvedReason::BoundaryShape);
     }
