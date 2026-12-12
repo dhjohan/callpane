@@ -195,6 +195,11 @@ pub struct Callable {
     pub id: NodeId,
     /// The callable kind.
     pub kind: CallableKind,
+    /// The callable's name from its `name` field, when the syntax node has one.
+    /// Anonymous closures, arrows, lambdas, and function expressions with no
+    /// name field carry `None`: they can only be called through a binding the
+    /// syntax tier does not track.
+    pub name: Option<String>,
     /// Whether the callable's range intersects changed lines.
     pub changed: bool,
     /// Whether this node was inside an ERROR/MISSING subtree (partial parse).
@@ -291,6 +296,8 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
                 ordinal: 0,
             },
             kind: CallableKind::Function,
+            // The module container has no `name` field: it is not called by name.
+            name: None,
             changed: input
                 .changed_ranges
                 .iter()
@@ -420,6 +427,25 @@ fn is_constructor(node: tree_sitter::Node<'_>, bytes: &[u8]) -> bool {
     node.child_by_field_name("name")
         .and_then(|name| node_text(&name, bytes))
         .is_some_and(|text| text == "constructor")
+}
+
+/// The callable's name from its `name` field, when the syntax node has one.
+///
+/// Every callable node kind the extractor handles (`function_declaration`,
+/// `generator_function_declaration`, `function_expression` when it has one,
+/// `generator_function`, `method_definition` — a constructor's name is
+/// `constructor` — and the Python/Rust/Go equivalents) takes its `name` field
+/// text when that field exists. The anonymous shapes (`arrow_function`,
+/// `closure_expression`, `lambda`, `func_literal`) have no `name` field in
+/// their grammars and are forced to `None`: they can only be called through a
+/// binding the syntax tier does not track.
+fn callable_name(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<String> {
+    match node.kind() {
+        "arrow_function" | "closure_expression" | "lambda" | "func_literal" => None,
+        _ => node
+            .child_by_field_name("name")
+            .and_then(|name| node_text(&name, bytes).map(str::to_owned)),
+    }
 }
 
 /// Classify a `call_expression` by the syntax node in its `function` field.
@@ -729,6 +755,7 @@ impl Extractor<'_> {
         self.callables.push(Callable {
             id,
             kind,
+            name: callable_name(node, self.bytes),
             changed: self.changed_for_lines(start_line, end_line),
             partial: node.has_error(),
         });
@@ -760,8 +787,9 @@ impl Extractor<'_> {
             id,
             // The module container shares the `Callable` shape; its identity
             // kind is `NodeKind::Module`, and its body executes like a
-            // top-level function body.
+            // top-level function body. It has no name: nothing calls it.
             kind: CallableKind::Function,
+            name: None,
             changed: self.changed_for_lines(start_line, end_line),
             partial: root.has_error(),
         }

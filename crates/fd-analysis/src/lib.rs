@@ -31,6 +31,8 @@
     clippy::let_underscore_must_use
 )]
 
+pub mod flow;
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
