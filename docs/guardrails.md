@@ -65,7 +65,7 @@ not proof; do not treat a green run as a parse.
 | The engine carried its own byte-level copy of the language table extraction, so it could drift from `fd-git`'s | two implementations of one rule | one public `fd_git::manifest::language_for_path_bytes`; `language_for_path_bytes_matches_the_core_table_on_raw_bytes` |
 | A selection whose path left the manifest was dropped silently on reload | the UI kept a view for a file the active manifest no longer contains | `a_selection_that_leaves_the_manifest_is_reported_not_silently_dropped` |
 | The guardrail tables banned exactly what `fd-flow` is: `fd-grammars` as its only non-core edge and `tree_sitter` in its source | the tables were written before the crate existed, from the words of the graph instead of the crate's job | `dependency_direction_matches_the_documented_graph` allows `fd-flow -> fd-grammars`, and the no-I/O table is per-member: `fd-core` stays contracts-only (no parser, no Git) while `fd-flow` bans real I/O only — in-process parsing over supplied bytes is what "pure" means |
-| A delegated implementation arrived with double-encoded UTF-8: em-dashes and a union sign in comments rendered as Windows-1252 garbage that compiled, linted, and read as nonsense | the delegating toolchain wrote UTF-8 bytes through a Windows-1252 codec; the corruption is invisible in a normal review because it only shows in a byte-level scan | `rust_files_carry_no_double_encoded_utf8` bans the CP1252 rendering pair (a lead byte followed by a continuation character) in every tracked `.rs` file under `crates/` and `bin/`; deliberate non-ASCII stays allowed because the detection needs the pair, and a planted mojibake file fails the test (verified) |
+| A delegated implementation arrived with double-encoded UTF-8: em-dashes and a union sign in comments rendered as Windows-1252 garbage that compiled, linted, and read as nonsense | the delegating toolchain wrote UTF-8 bytes through a Windows-1252 codec; the corruption is invisible in a normal review because it only shows in a byte-level scan | `rust_files_carry_no_double_encoded_utf8` bans the CP1252 rendering pair (a lead byte followed by a continuation character) in every `.rs` file in the working tree under `crates/` and `bin/`; deliberate non-ASCII stays allowed because the detection needs the pair, and a planted mojibake file fails the test (verified) |
 
 ## Rules
 
@@ -93,4 +93,9 @@ not proof; do not treat a green run as a parse.
   are ASCII-only; where a legitimate non-ASCII character is wanted, write it
   as a real character, never as the Windows-1252 rendering of its bytes. The
   check scans `crates/**` and `bin/**` for the lead-plus-continuation pair,
-  so it is exact for the defect and blind to correct text.
+  so it is exact for the defect and blind to correct text. Its reach is the
+  E2/C2/C3 lead bytes against the 27 defined CP1252 continuations: that covers
+  the punctuation class the incident produced and stays false-positive-free,
+  while other UTF-8 lead bytes (CJK, emoji) and C3 continuations in 0xA0..=0xBF
+  are deliberately not detected. A passing build means no pair, not full
+  Unicode coverage.
