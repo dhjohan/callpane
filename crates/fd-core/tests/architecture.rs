@@ -425,3 +425,57 @@ fn every_production_crate_root_denies_the_repository_restriction_lints() {
         }
     }
 }
+
+/// Lead bytes whose Windows-1252 rendering starts a double-encoded UTF-8
+/// sequence. A correct file never contains them, because correct UTF-8 uses
+/// multi-byte sequences, not the single-byte CP1252 renderings.
+const MOJIBAKE_LEADS: &[char] = &['\u{00e2}', '\u{00c2}', '\u{00c3}'];
+
+/// Continuation characters that Windows-1252 maps the 0x80..=0x9F range to.
+/// They exist in a UTF-8 file only as the second character of a mojibake pair,
+/// so any of them following a lead byte is double-encoded text.
+const MOJIBAKE_CONTINUATIONS: &[char] = &[
+    '\u{20ac}', '\u{201a}', '\u{0192}', '\u{201e}', '\u{2026}', '\u{2020}', '\u{2021}', '\u{02c6}',
+    '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{017d}', '\u{2018}', '\u{2019}', '\u{201c}',
+    '\u{201d}', '\u{2022}', '\u{2013}', '\u{2014}', '\u{02dc}', '\u{2122}', '\u{0161}', '\u{203a}',
+    '\u{0153}', '\u{017e}', '\u{0178}',
+];
+
+/// Whether the text carries a CP1252 rendering of UTF-8 bytes: a lead byte
+/// directly followed by a continuation character. Correct UTF-8 has no such
+/// pair, so this is exact for the defect and blind to legitimate non-ASCII.
+fn is_mojibake(text: &str) -> bool {
+    let mut chars = text.chars();
+    let Some(mut previous) = chars.next() else {
+        return false;
+    };
+    for current in chars {
+        if MOJIBAKE_LEADS.contains(&previous) && MOJIBAKE_CONTINUATIONS.contains(&current) {
+            return true;
+        }
+        previous = current;
+    }
+    false
+}
+
+#[test]
+fn rust_files_carry_no_double_encoded_utf8() {
+    // A file written by a tool that encodes UTF-8 bytes as Windows-1252 comes
+    // back as mojibake (an em-dash becomes "a-circumflex, euro, quote"), which
+    // compiles, lints, and reads as garbage. Only a byte-level scan catches it,
+    // so this rule is the guardrail. Correct non-ASCII (an em-dash, a union
+    // sign) is legitimate and stays allowed: the detection needs the pair.
+    let root = workspace_root();
+    for directory in ["crates", "bin"] {
+        for file in rust_files(&root.join(directory)) {
+            let source = read_path(&file);
+            assert!(
+                !is_mojibake(&source),
+                "{} carries double-encoded UTF-8 (mojibake): a UTF-8 sequence was \
+                 written as Windows-1252. Write ASCII-only text; the repository \
+                 permits deliberate non-ASCII, but never a mangled sequence.",
+                file.display()
+            );
+        }
+    }
+}
