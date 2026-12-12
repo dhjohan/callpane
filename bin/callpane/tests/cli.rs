@@ -287,9 +287,10 @@ fn no_untracked_flag_hides_untracked_files() {
     assert!(!out.contains("untracked.txt"), "out: {out}");
     assert!(out.contains("modified a.rs"), "out: {out}");
     assert!(out.contains("modified b.rs"), "out: {out}");
-    // The label still names the reduced target, so it can never be mistaken for
-    // the default one.
-    assert!(out.contains("target: local changes"), "out: {out}");
+    // The label names the reduced target, so it can never be mistaken for the
+    // default one that includes untracked files.
+    assert!(out.contains("target: local changes\n"), "out: {out}");
+    assert!(!out.contains("(+untracked)"), "out: {out}");
 }
 
 #[test]
