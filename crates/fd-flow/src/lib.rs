@@ -4,25 +4,53 @@
 //! supplies the exact bytes of one file-revision and receives an immutable
 //! [`RevisionAnalysisResult`]. The scope of this slice is the
 //! TypeScript/JSX/JavaScript family (`Language::TypeScript`, `Tsx`,
-//! `JavaScript`, `Jsx`); Python, Rust, and Go are a later slice and are
-//! rejected with [`FlowError::UnsupportedLanguage`].
+//! `JavaScript`, `Jsx`) plus Python (`Language::Python`), Rust
+//! (`Language::Rust`), and Go (`Language::Go`); anything else is rejected
+//! with [`FlowError::UnsupportedLanguage`].
 //!
-//! Extraction rules:
-//! - the module container (the `program` root) is always present, and its
+//! Extraction rules (shared by every family):
+//! - the module container (the grammar's root node) is always present, and its
 //!   `changed` flag is computed from its range like any other node;
 //! - only callable nodes *with bodies* become [`Callable`]s; signatures
 //!   without bodies are not callables;
-//! - constructors are recognized by the method's `name` field being
-//!   `constructor`, never by scanning source text;
-//! - call shapes are classified by syntax nodes (`member_expression` vs
-//!   `subscript_expression`), never by scanning text for `[`, so
-//!   `run("a[b]")` stays a direct call;
+//! - call shapes are classified by syntax nodes, never by scanning text, so
+//!   `run("a[b]")` in TS/JS stays a direct call;
 //! - ERROR/MISSING subtrees of a partial parse are skipped entirely, while
 //!   valid nodes outside them are kept; per-node `partial` comes from
 //!   `Node::has_error` on the callable/call node itself;
 //! - extractor recursion is bounded at 2048; depth-limited results are marked
 //!   partial;
 //! - invalid UTF-8 is rejected, never lossy-converted.
+//!
+//! Per-family rules (node kinds verified empirically against the pinned
+//! grammars):
+//! - TS/JSX/JS: constructors are recognized by the method's `name` field being
+//!   `constructor`, never by scanning source text; `new` expressions are
+//!   [`CallKind::ConstructorCall`].
+//! - Python: `function_definition` is a `Function`, or a `Method` when the
+//!   nearest enclosing scope is a class body (decorators wrap the definition in
+//!   a `decorated_definition`, which is walked through); `lambda` is a
+//!   `Closure`. A `call`'s callee is its `function` field: `identifier` is
+//!   Direct, `attribute` on the `self` identifier is ThisMethod, any other
+//!   `attribute` is NoncomputedMember, `subscript` is Computed.
+//! - Rust: `function_item` is a `Function`, or a `Method` when declared inside
+//!   an `impl_item`/`trait_item`; `closure_expression` is a `Closure`. A
+//!   `call_expression`'s callee is its `function` field: `identifier` is
+//!   Direct, `field_expression` on a `self` value is ThisMethod, any other
+//!   `field_expression` is NoncomputedMember, `scoped_identifier` (`Foo::new`)
+//!   is Direct with the whole path as the callee, `index_expression` is
+//!   Computed. Struct literals (`struct_expression`) are not calls.
+//! - Go: `function_declaration` is a `Function`, `method_declaration` is a
+//!   `Method`, `func_literal` is a `Closure`. A `call_expression`'s callee is
+//!   its `function` field: `identifier` is Direct, `selector_expression` is
+//!   NoncomputedMember (Go has no `this`, so no ThisMethod), `index_expression`
+//!   is Computed.
+//!
+//! Binding decision: [`CallKind::ConstructorCall`] remains a TS/JS-only shape
+//! (`new_expression`). Python, Rust, and Go have no `new`-expression node, so
+//! their constructor-ish calls (`ClassName()`, `Foo::new()`, `new(T)`) are
+//! classified as Direct or NoncomputedMember like any other call;
+//! constructor-ness is a semantic property the resolver tier decides later.
 
 #![deny(missing_docs)]
 // Repository restriction lints: production code here may never crash or swallow
@@ -218,7 +246,8 @@ pub struct RevisionAnalysisResult {
 pub enum FlowError {
     /// The supplied bytes are not valid UTF-8; they are never lossy-converted.
     InvalidUtf8,
-    /// The language is outside the TS/JSX/JS family supported by this slice.
+    /// The language is outside the families supported by this slice
+    /// (TS/JSX/JS, Python, Rust, Go).
     UnsupportedLanguage,
     /// An internal extractor failure.
     Internal(String),
@@ -236,7 +265,7 @@ impl fmt::Display for FlowError {
             Self::UnsupportedLanguage => {
                 write!(
                     formatter,
-                    "language is outside the TS/JSX/JS family supported by this slice"
+                    "language is outside the families supported by this slice (TS/JSX/JS, Python, Rust, Go)"
                 )
             }
             Self::Internal(message) => write!(formatter, "internal flow error: {message}"),
@@ -280,6 +309,7 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
         return Err(FlowError::InvalidUtf8);
     }
     let language = grammar_for(input.language)?;
+    let family = family_of(input.language).ok_or(FlowError::UnsupportedLanguage)?;
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&language)
@@ -289,6 +319,7 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
         .ok_or_else(|| FlowError::Internal("tree-sitter parse produced no tree".to_owned()))?;
     let root = tree.root_node();
     let mut extractor = Extractor {
+        family,
         side: input.side,
         path: &input.path,
         bytes: &input.bytes,
@@ -318,21 +349,50 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
     })
 }
 
-/// Resolve the compiled grammar for a TS/JSX/JS-family language through the
-/// fd-grammars registry. Other languages are out of scope for this slice.
+/// Resolve the compiled grammar for a supported language through the
+/// fd-grammars registry. `Language::Unknown` is out of scope for this slice.
 fn grammar_for(language: Language) -> Result<tree_sitter::Language, FlowError> {
     match language {
-        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
-            fd_grammars::language_for(language).ok_or_else(|| {
-                FlowError::Internal(format!(
-                    "grammar for {language:?} is not compiled into this build"
-                ))
-            })
-        }
-        Language::Python | Language::Rust | Language::Go | Language::Unknown => {
-            Err(FlowError::UnsupportedLanguage)
-        }
+        Language::TypeScript
+        | Language::Tsx
+        | Language::JavaScript
+        | Language::Jsx
+        | Language::Python
+        | Language::Rust
+        | Language::Go => fd_grammars::language_for(language).ok_or_else(|| {
+            FlowError::Internal(format!(
+                "grammar for {language:?} is not compiled into this build"
+            ))
+        }),
+        Language::Unknown => Err(FlowError::UnsupportedLanguage),
     }
+}
+
+/// The language family whose node kinds the extractor handles. Every
+/// supported language maps to exactly one family; `Unknown` maps to none.
+fn family_of(language: Language) -> Option<Family> {
+    match language {
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+            Some(Family::Ts)
+        }
+        Language::Python => Some(Family::Python),
+        Language::Rust => Some(Family::Rust),
+        Language::Go => Some(Family::Go),
+        Language::Unknown => None,
+    }
+}
+
+/// Language family, deciding which syntax node kinds the extractor recognizes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Family {
+    /// TypeScript/TSX/JavaScript/JSX.
+    Ts,
+    /// Python (`.py`, `.pyi`).
+    Python,
+    /// Rust.
+    Rust,
+    /// Go.
+    Go,
 }
 
 /// One-based inclusive line span of a node.
@@ -402,8 +462,138 @@ fn constructor_callee(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<Strin
     }
 }
 
+/// Whether a Python `function_definition` is a method: the nearest enclosing
+/// scope is a class body. Decorators wrap the definition in a
+/// `decorated_definition`, which is walked through; a nested
+/// function/lambda is its own scope and stops the walk.
+fn python_encloses_class(node: tree_sitter::Node<'_>) -> bool {
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        match parent.kind() {
+            "class_definition" => return true,
+            "function_definition" | "lambda" | "module" => return false,
+            _ => {}
+        }
+        current = parent.parent();
+    }
+    false
+}
+
+/// Whether a Rust `function_item` is a method: it is declared inside an
+/// `impl_item` or `trait_item` declaration list. A function item nested in
+/// another function body is its own scope and stops the walk.
+fn rust_in_impl_or_trait(node: tree_sitter::Node<'_>) -> bool {
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        match parent.kind() {
+            "impl_item" | "trait_item" => return true,
+            "function_item" | "closure_expression" | "source_file" => return false,
+            _ => {}
+        }
+        current = parent.parent();
+    }
+    false
+}
+
+/// Classify a Python `call` by the syntax node in its `function` field.
+fn classify_python_call(node: tree_sitter::Node<'_>, bytes: &[u8]) -> (CallKind, Option<String>) {
+    let Some(function) = node
+        .child_by_field_name("function")
+        .or_else(|| node.named_child(0))
+    else {
+        return (CallKind::Unsupported, None);
+    };
+    match function.kind() {
+        "identifier" => (
+            CallKind::Direct,
+            node_text(&function, bytes).map(str::to_owned),
+        ),
+        "attribute" => {
+            // `self.m()` vs `obj.m()`: the receiver decides. The attribute
+            // name must be a plain (noncomputed) identifier.
+            let Some(attribute) = function.child_by_field_name("attribute") else {
+                return (CallKind::Unsupported, None);
+            };
+            if attribute.kind() != "identifier" {
+                return (CallKind::Unsupported, None);
+            }
+            let callee = node_text(&attribute, bytes).map(str::to_owned);
+            let is_self = function
+                .child_by_field_name("object")
+                .is_some_and(|object| {
+                    object.kind() == "identifier" && node_text(&object, bytes) == Some("self")
+                });
+            if is_self {
+                (CallKind::ThisMethod, callee)
+            } else {
+                (CallKind::NoncomputedMember, callee)
+            }
+        }
+        "subscript" => (CallKind::Computed, None),
+        _ => (CallKind::Unsupported, None),
+    }
+}
+
+/// Classify a Rust `call_expression` by the syntax node in its `function`
+/// field. A `scoped_identifier` (`Foo::new`) is a Direct call whose callee is
+/// the whole path text, because a Rust path is the function's name.
+fn classify_rust_call(node: tree_sitter::Node<'_>, bytes: &[u8]) -> (CallKind, Option<String>) {
+    let Some(function) = node.child_by_field_name("function") else {
+        return (CallKind::Unsupported, None);
+    };
+    match function.kind() {
+        "identifier" => (
+            CallKind::Direct,
+            node_text(&function, bytes).map(str::to_owned),
+        ),
+        "field_expression" => {
+            let callee = function
+                .child_by_field_name("field")
+                .and_then(|field| node_text(&field, bytes).map(str::to_owned));
+            let is_self = function
+                .child_by_field_name("value")
+                .is_some_and(|value| value.kind() == "self");
+            if is_self {
+                (CallKind::ThisMethod, callee)
+            } else {
+                (CallKind::NoncomputedMember, callee)
+            }
+        }
+        "scoped_identifier" => (
+            CallKind::Direct,
+            node_text(&function, bytes).map(str::to_owned),
+        ),
+        "index_expression" => (CallKind::Computed, None),
+        _ => (CallKind::Unsupported, None),
+    }
+}
+
+/// Classify a Go `call_expression` by the syntax node in its `function`
+/// field. Go has no `this`, so every selector call is a NoncomputedMember
+/// (a receiver named `self` is just a variable).
+fn classify_go_call(node: tree_sitter::Node<'_>, bytes: &[u8]) -> (CallKind, Option<String>) {
+    let Some(function) = node.child_by_field_name("function") else {
+        return (CallKind::Unsupported, None);
+    };
+    match function.kind() {
+        "identifier" => (
+            CallKind::Direct,
+            node_text(&function, bytes).map(str::to_owned),
+        ),
+        "selector_expression" => {
+            let callee = function
+                .child_by_field_name("field")
+                .and_then(|field| node_text(&field, bytes).map(str::to_owned));
+            (CallKind::NoncomputedMember, callee)
+        }
+        "index_expression" => (CallKind::Computed, None),
+        _ => (CallKind::Unsupported, None),
+    }
+}
+
 /// Deterministic tree walker that extracts callables and call sites.
 struct Extractor<'a> {
+    family: Family,
     side: RevisionSide,
     path: &'a [u8],
     bytes: &'a [u8],
@@ -424,6 +614,20 @@ impl Extractor<'_> {
             self.depth_limited = true;
             return;
         }
+        match self.family {
+            Family::Ts => self.visit_ts(node),
+            Family::Python => self.visit_python(node),
+            Family::Rust => self.visit_rust(node),
+            Family::Go => self.visit_go(node),
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            self.visit(child, depth + 1);
+        }
+    }
+
+    /// TS/JSX/JS node kinds.
+    fn visit_ts(&mut self, node: tree_sitter::Node<'_>) {
         match node.kind() {
             "function_declaration" => self.push_callable(node, CallableKind::Function),
             "generator_function_declaration" => self.push_callable(node, CallableKind::Generator),
@@ -448,9 +652,64 @@ impl Extractor<'_> {
             }
             _ => {}
         }
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.visit(child, depth + 1);
+    }
+
+    /// Python node kinds.
+    fn visit_python(&mut self, node: tree_sitter::Node<'_>) {
+        match node.kind() {
+            "function_definition" => {
+                // `async def` is still a function_definition (async is a
+                // token); a definition whose enclosing scope is a class body
+                // is a method, possibly wrapped in a decorated_definition.
+                let kind = if python_encloses_class(node) {
+                    CallableKind::Method
+                } else {
+                    CallableKind::Function
+                };
+                self.push_callable(node, kind);
+            }
+            "lambda" => self.push_callable(node, CallableKind::Closure),
+            "call" => {
+                let (kind, callee) = classify_python_call(node, self.bytes);
+                self.push_callsite(node, kind, callee);
+            }
+            _ => {}
+        }
+    }
+
+    /// Rust node kinds.
+    fn visit_rust(&mut self, node: tree_sitter::Node<'_>) {
+        match node.kind() {
+            "function_item" => {
+                // `async fn` is still a function_item; one declared inside an
+                // impl or trait declaration list is a method.
+                let kind = if rust_in_impl_or_trait(node) {
+                    CallableKind::Method
+                } else {
+                    CallableKind::Function
+                };
+                self.push_callable(node, kind);
+            }
+            "closure_expression" => self.push_callable(node, CallableKind::Closure),
+            "call_expression" => {
+                let (kind, callee) = classify_rust_call(node, self.bytes);
+                self.push_callsite(node, kind, callee);
+            }
+            _ => {}
+        }
+    }
+
+    /// Go node kinds.
+    fn visit_go(&mut self, node: tree_sitter::Node<'_>) {
+        match node.kind() {
+            "function_declaration" => self.push_callable(node, CallableKind::Function),
+            "method_declaration" => self.push_callable(node, CallableKind::Method),
+            "func_literal" => self.push_callable(node, CallableKind::Closure),
+            "call_expression" => {
+                let (kind, callee) = classify_go_call(node, self.bytes);
+                self.push_callsite(node, kind, callee);
+            }
+            _ => {}
         }
     }
 

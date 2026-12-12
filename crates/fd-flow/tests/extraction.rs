@@ -360,7 +360,9 @@ fn only_nodes_with_bodies_are_callables() {
 
 #[test]
 fn unsupported_languages_are_rejected() {
-    for path in ["src/a.py", "src/a.rs", "src/a.go", "src/a.txt"] {
+    // Python/Rust/Go are supported families since the S8b slice (covered in
+    // extraction_languages.rs); only unknown extensions stay rejected here.
+    for path in ["src/a.txt", "src/a.md"] {
         let result = analyze(&input(RevisionSide::New, path, "x = 1\n"));
         assert_eq!(result, Err(FlowError::UnsupportedLanguage), "{path}");
     }
