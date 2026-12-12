@@ -12,6 +12,11 @@ path = "src/lib.rs"
 [dependencies]
 fd-core = { path = "../fd-core" }
 fd-git = { path = "../fd-git" }
+# This edge is in the documented graph (AGENTS.md: fd-analysis ->
+# { fd-core, fd-git, fd-flow }), enforced by fd-core's architecture tests.
+# fd-flow is a workspace member, so this adds no registry versions to
+# Cargo.lock.
+fd-flow = { path = "../fd-flow" }
 gix = "=0.91.0"
 # crossbeam-channel 0.5.17 verified on crates.io (2026-12-10): the version
 # exists, is not yanked, license is "MIT OR Apache-2.0", and rust_version is
