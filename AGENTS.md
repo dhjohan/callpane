@@ -121,11 +121,12 @@ never build a manifest itself.
   Instead forward every field / Because an identity the analysis ignores is a label.
 - Don't let production code iterate a hash collection / Instead use
   `BTreeMap`/`BTreeSet` / Because output, layout, and statistics must be deterministic.
-- Don't write non-ASCII text into tracked files through automated tooling /
-  Instead write ASCII-only (deliberate non-ASCII is written as a real character,
-  never as the Windows-1252 rendering of its bytes) / Because a double-encoded
-  sequence compiles, lints, and reads as garbage, and only a byte-level scan
-  catches it (`rust_files_carry_no_double_encoded_utf8`).
+- Don't write non-ASCII text into tracked Rust source through automated tooling
+  / Instead write ASCII-only (deliberate non-ASCII is written as a real
+  character, never as the Windows-1252 rendering of its bytes) / Because a
+  double-encoded sequence compiles, lints, and reads as garbage, and only a
+  byte-level scan catches it (`rust_files_carry_no_double_encoded_utf8` covers
+  `.rs` files under `crates/` and `bin/`).
 - Don't block a caller on a bounded queue / Instead bound the wait and report the
   drop / Because an unbounded wait turns a dropped command into a hang.
 - Don't build a manifest outside the engine / Instead call
