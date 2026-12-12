@@ -57,3 +57,6 @@ tmp/
 # --- Local run artifacts ---
 /callpane
 /dist
+
+# --- Local handoff notes (status for the next session; never public history) ---
+/HANDOFF.md
