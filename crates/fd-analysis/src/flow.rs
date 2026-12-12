@@ -44,8 +44,24 @@
 //! against the file's callables. `Ambiguous` and `Unresolved` never fan out
 //! edges: the full candidate list and the reason are reported, and at most
 //! one callee appears per edge (invariant 4).
+//!
+//! The execution-impact rail ([`execution_impact`]) builds on this tier to
+//! answer the product's core question for one file side — what changed, and how
+//! might it affect execution flow? The changed-line seed (the changed
+//! callables, plus the module container when module-level lines changed)
+//! propagates upward along resolved `PossibleCall` edges and downward into
+//! nested callables, so a caller of changed code and a closure inside changed
+//! code are both reported as impacted, each with the evidence chain that
+//! connects it back to the seed. The rail deliberately does NOT resolve
+//! cross-file propagation, receiver-typed member calls, constructor identity,
+//! or bindings: those are exactly the [`TruthLevel::Ambiguous`] /
+//! [`TruthLevel::Unresolved`] outcomes of this tier, and the rail never fans
+//! out such a site — each becomes a visible [`ImpactBoundary`] instead. A walk
+//! that exceeds [`MAX_IMPACT_VISITS`] is a typed [`ImpactError`], never a
+//! partial graph presented as a complete answer (ADR 0002).
 
 use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fd_flow::{CallKind, Callable, CallableKind, NodeId, RevisionSide};
 
@@ -327,4 +343,269 @@ fn unresolved(site: &fd_flow::CallSite, caller: NodeId, reason: UnresolvedReason
         candidates: Vec::new(),
         reason: Some(reason),
     }
+}
+
+/// One callable whose execution flow may change because of the diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Impacted {
+    /// The impacted callable.
+    pub callable: fd_flow::NodeId,
+    /// The evidence chain from this callable (exclusive) to the changed
+    /// callable (inclusive). Each resolved call edge contributes its call
+    /// site's NodeId and then the callee's NodeId; a containment hop
+    /// contributes the inner callable's NodeId.
+    pub via: Vec<fd_flow::NodeId>,
+}
+
+/// One boundary the rail refuses to cross, kept visible (invariant 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImpactBoundary {
+    /// The call site that did not resolve.
+    pub site: fd_flow::NodeId,
+    /// The truth level it stopped at.
+    pub level: TruthLevel,
+    /// The reason, for `Unresolved`.
+    pub reason: Option<UnresolvedReason>,
+}
+
+/// The execution-impact rail for one file side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImpactReport {
+    /// The changed seed: callables whose range intersects the changed lines,
+    /// plus the module container when module-level lines changed. Sorted.
+    pub changed: Vec<fd_flow::NodeId>,
+    /// Impacted callables with their evidence chains, sorted by NodeId.
+    pub impacted: Vec<Impacted>,
+    /// Boundaries encountered while walking, sorted by site NodeId.
+    pub boundaries: Vec<ImpactBoundary>,
+}
+
+/// The visit budget of the propagation walk. Exceeding it fails the analysis
+/// instead of publishing a partial graph presented as complete (ADR 0002).
+pub const MAX_IMPACT_VISITS: usize = 1_000_000;
+
+/// Why the rail could not be computed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImpactError {
+    /// The walk exceeded `MAX_IMPACT_VISITS`; no report is produced.
+    BudgetExhausted {
+        /// Visits performed before giving up.
+        visits: usize,
+        /// The budget that was hit.
+        limit: usize,
+    },
+}
+
+/// Compute the execution-impact rail for one analyzed file-revision. Pure.
+///
+/// The seed is the changed callables (plus the module container in
+/// [`ImpactReport::changed`] when module-level lines changed). Impact
+/// propagates upward along resolved `PossibleCall` edges — a caller becomes
+/// impacted when one of its resolved call sites has a callee that is changed
+/// or already impacted — and downward into callables nested inside an
+/// impacted callable (a closure executes within its enclosing callable's
+/// flow). Containment is downward only: a changed closure does not make its
+/// enclosing callable impacted by containment alone, because the closure runs
+/// only when called, which is what the resolved-edge rule covers. The module
+/// container never propagates: defining a callable is not executing it, so a
+/// module-level change must not cascade into every callable in the file.
+///
+/// `Ambiguous` and `Unresolved` sites never propagate and never fan out
+/// (invariant 4): each becomes an [`ImpactBoundary`] when its enclosing
+/// callable is changed or impacted, so the boundary the rail refused to cross
+/// stays visible. A boundary in an unchanged, unimpacted callable is not
+/// interesting yet and is not emitted.
+///
+/// The walk is a deterministic fixpoint: work is processed in NodeId order,
+/// and each callable keeps the shortest — then lexicographically smallest —
+/// evidence chain offered to it. Every propagation visit (each candidate
+/// caller examined, each containment hop) counts against
+/// [`MAX_IMPACT_VISITS`]; hitting the budget returns
+/// [`ImpactError::BudgetExhausted`] instead of a partial report. There is no
+/// wall-clock deadline here: this function is pure, and the engine owns
+/// clocks.
+pub fn execution_impact(
+    result: &fd_flow::RevisionAnalysisResult,
+    resolution: &FileResolution,
+) -> Result<ImpactReport, ImpactError> {
+    // The changed seed: every changed callable, plus the module container
+    // when it is changed. Sorted by NodeId.
+    let mut changed: Vec<NodeId> = result
+        .callables
+        .iter()
+        .filter(|callable| callable.changed)
+        .map(|callable| callable.id.clone())
+        .collect();
+    if result.module.changed {
+        changed.push(result.module.id.clone());
+    }
+    changed.sort();
+    let changed_set: BTreeSet<NodeId> = changed.iter().cloned().collect();
+
+    // Propagation seeds: the changed callables ONLY. The module is reported
+    // in `changed` but never propagates.
+    let mut work: BTreeSet<NodeId> = result
+        .callables
+        .iter()
+        .filter(|callable| callable.changed)
+        .map(|callable| callable.id.clone())
+        .collect();
+
+    // callee -> [(caller, site)] from the PossibleCall resolutions only.
+    // Ambiguous and Unresolved never contribute an edge (invariant 4).
+    let mut callers_of: BTreeMap<NodeId, Vec<(NodeId, NodeId)>> = BTreeMap::new();
+    for resolved in &resolution.resolutions {
+        if resolved.level == TruthLevel::PossibleCall
+            && let Some(callee) = &resolved.callee
+        {
+            callers_of
+                .entry(callee.clone())
+                .or_default()
+                .push((resolved.caller.clone(), resolved.site.clone()));
+        }
+    }
+    for edges in callers_of.values_mut() {
+        edges.sort();
+    }
+
+    // Impacted callable -> its evidence chain. Seeds carry an empty chain.
+    let mut impacted: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+    let mut visits: usize = 0;
+
+    while let Some(node) = work.pop_first() {
+        // The module container never propagates, even when module-level code
+        // reaches a changed callable through a resolved edge.
+        if node == result.module.id {
+            continue;
+        }
+        let via_node: Vec<NodeId> = impacted.get(&node).cloned().unwrap_or_default();
+
+        // Upward along resolved edges: each candidate caller examined is one
+        // visit. The chain contributed by the edge is the site's NodeId then
+        // the callee's NodeId, prepended to the callee's own chain, so it
+        // reads from the impacted caller down to the changed seed.
+        if let Some(edges) = callers_of.get(&node) {
+            for (caller, site) in edges {
+                if visits >= MAX_IMPACT_VISITS {
+                    return Err(ImpactError::BudgetExhausted {
+                        visits,
+                        limit: MAX_IMPACT_VISITS,
+                    });
+                }
+                visits += 1;
+                if changed_set.contains(caller) {
+                    // Already reported in `changed`; the two lists stay disjoint.
+                    continue;
+                }
+                let mut chain = Vec::with_capacity(via_node.len() + 2);
+                chain.push(site.clone());
+                chain.push(node.clone());
+                chain.extend_from_slice(&via_node);
+                offer(&mut impacted, &mut work, caller.clone(), chain);
+            }
+        }
+
+        // Downward into nesting: each containment hop is one visit, the
+        // innermost callables first. The hop contributes the inner callable's
+        // NodeId, prepended to the enclosing callable's chain. Downward only:
+        // a changed closure never impacts its enclosing callable this way.
+        let node_range = callable_range(result, &node);
+        let mut contained: Vec<&Callable> = result
+            .callables
+            .iter()
+            .filter(|callable| {
+                callable.id != node
+                    && node_range.start <= callable.id.byte_range.start
+                    && callable.id.byte_range.end <= node_range.end
+            })
+            .collect();
+        contained.sort_by(|a, b| {
+            (Reverse(a.id.byte_range.start), a.id.byte_range.end)
+                .cmp(&(Reverse(b.id.byte_range.start), b.id.byte_range.end))
+        });
+        for callable in contained {
+            if visits >= MAX_IMPACT_VISITS {
+                return Err(ImpactError::BudgetExhausted {
+                    visits,
+                    limit: MAX_IMPACT_VISITS,
+                });
+            }
+            visits += 1;
+            if changed_set.contains(&callable.id) {
+                continue;
+            }
+            let mut chain = Vec::with_capacity(via_node.len() + 1);
+            chain.push(callable.id.clone());
+            chain.extend_from_slice(&via_node);
+            offer(&mut impacted, &mut work, callable.id.clone(), chain);
+        }
+    }
+
+    // Boundaries: every Ambiguous/Unresolved site whose enclosing callable is
+    // in changed ∪ impacted (the module counts through `changed`). A site in
+    // an unchanged, unimpacted callable is not interesting yet and is NOT
+    // emitted. No boundary ever propagates impact.
+    let mut boundaries: Vec<ImpactBoundary> = Vec::new();
+    for resolved in &resolution.resolutions {
+        if (resolved.level == TruthLevel::Ambiguous || resolved.level == TruthLevel::Unresolved)
+            && (changed_set.contains(&resolved.caller) || impacted.contains_key(&resolved.caller))
+        {
+            boundaries.push(ImpactBoundary {
+                site: resolved.site.clone(),
+                level: resolved.level,
+                reason: resolved.reason,
+            });
+        }
+    }
+    boundaries.sort_by(|a, b| a.site.cmp(&b.site));
+
+    // BTreeMap iteration is NodeId order, so `impacted` comes out sorted and
+    // no callable appears twice.
+    let impacted: Vec<Impacted> = impacted
+        .into_iter()
+        .map(|(callable, via)| Impacted { callable, via })
+        .collect();
+
+    Ok(ImpactReport {
+        changed,
+        impacted,
+        boundaries,
+    })
+}
+
+/// Offer one candidate impact. The first chain wins; a later candidate
+/// replaces it only when it is shorter or, on equal length, lexicographically
+/// smaller, so at the fixpoint every callable carries the shortest (then
+/// lexicographically smallest) evidence chain. A replaced callable is
+/// re-queued so its new chain propagates onward.
+fn offer(
+    impacted: &mut BTreeMap<NodeId, Vec<NodeId>>,
+    work: &mut BTreeSet<NodeId>,
+    callable: NodeId,
+    chain: Vec<NodeId>,
+) {
+    match impacted.get(&callable) {
+        None => {
+            impacted.insert(callable.clone(), chain);
+            work.insert(callable);
+        }
+        Some(existing) => {
+            if (chain.len(), &chain) < (existing.len(), existing) {
+                impacted.insert(callable.clone(), chain);
+                work.insert(callable);
+            }
+        }
+    }
+}
+
+/// The byte range of the callable with this id (the module container's range
+/// as the fallback; the module is never expanded, so the fallback is only a
+/// defensive bound).
+fn callable_range(result: &fd_flow::RevisionAnalysisResult, id: &NodeId) -> std::ops::Range<usize> {
+    result
+        .callables
+        .iter()
+        .find(|callable| callable.id == *id)
+        .map(|callable| callable.id.byte_range.clone())
+        .unwrap_or_else(|| result.module.id.byte_range.clone())
 }
