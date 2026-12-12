@@ -442,7 +442,8 @@ fn sending_shutdown_never_blocks_the_caller() {
     );
 
     // A blocked caller is the bug: the command is dropped with a bounded wait,
-    // and `shutdown` still terminates the worker through the stop flag.
+    // and `shutdown` still terminates the worker through the stop flag. The
+    // reported outcome is what a UI would act on, so it is part of the contract.
     let started = Instant::now();
     let accepted = handle.send(EngineCommand::Shutdown);
     let elapsed = started.elapsed();
@@ -451,8 +452,10 @@ fn sending_shutdown_never_blocks_the_caller() {
         "Shutdown must never block the caller, even on a full command queue \
          (took {elapsed:?}); the worker was stalled for {SINK_STALL:?}"
     );
-    // The reported outcome is what a UI would act on.
-    let _ = accepted;
+    assert!(
+        !accepted,
+        "a full command queue must report the dropped Shutdown, not claim success"
+    );
     handle.shutdown();
 }
 
@@ -488,4 +491,61 @@ fn headless_and_session_reads_agree_on_a_target() {
     assert_eq!(headless.target, session.target);
     assert_eq!(session.generation, 1);
     handle.shutdown();
+}
+
+#[test]
+fn headless_snapshot_identity_names_the_pinned_oids_not_the_mutable_revision_names() {
+    let (fixture, c1, c2, c3) = moving_refs_fixture();
+    let context = fixture.context();
+    let range = DiffTarget::Range {
+        from: "left".to_owned(),
+        to: "right".to_owned(),
+    };
+
+    let before = open_snapshot(&context, &range).expect("the headless snapshot must build");
+    assert!(
+        before.identity().contains(&c1),
+        "identity: {}",
+        before.identity()
+    );
+    assert!(
+        before.identity().contains(&c2),
+        "identity: {}",
+        before.identity()
+    );
+
+    // The same names resolve to different OIDs after both endpoints move. A
+    // headless read has no generation to distinguish the two reads, so the
+    // pinned OIDs must be part of the identity.
+    fixture.update_ref("refs/heads/left", &c3);
+    fixture.update_ref("refs/heads/right", &c3);
+    let after = open_snapshot(&context, &range).expect("the headless snapshot must build");
+    assert_ne!(
+        before.identity(),
+        after.identity(),
+        "the same revision names moving to other OIDs must not share identity"
+    );
+    assert!(
+        after.identity().contains(&c3),
+        "identity: {}",
+        after.identity()
+    );
+
+    // A local base commit behaves the same way: the default base is HEAD, so
+    // moving HEAD moves the pinned base the identity names.
+    let local = local_target(None, true);
+    let local_before = open_snapshot(&context, &local).expect("the local snapshot must build");
+    fixture.write("g.ts", b"g\n");
+    let c4 = fixture.commit_all("c4");
+    let local_after = open_snapshot(&context, &local).expect("the local snapshot must build");
+    assert_ne!(
+        local_before.identity(),
+        local_after.identity(),
+        "a moved default base must not share identity across reads"
+    );
+    assert!(
+        local_after.identity().contains(&c4),
+        "identity: {}",
+        local_after.identity()
+    );
 }

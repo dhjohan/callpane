@@ -104,7 +104,8 @@ pub enum SessionManifest {
     Local(crate::local::LocalManifest),
 }
 
-/// Immutable session identity: repository + complete target identity + monotonic generation.
+/// Immutable session identity: repository, complete target identity, the pinned
+/// revision OIDs, and the monotonic generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineSessionSnapshot {
     /// Repository working-directory root.
@@ -118,7 +119,8 @@ pub struct EngineSessionSnapshot {
 }
 
 impl EngineSessionSnapshot {
-    /// A stable identity string including repo path, target identity_key(), and generation.
+    /// A stable identity string including repo path, target identity_key(),
+    /// the exact revision OIDs pinned once, and the generation.
     ///
     /// The repo path is hex-encoded from its lossless `as_encoded_bytes`, so
     /// non-UTF-8 roots cannot collide. Every semantic field of the target
@@ -126,13 +128,32 @@ impl EngineSessionSnapshot {
     /// `include_untracked` true vs false share a label but not an identity),
     /// and the generation is part of the string, so different generations
     /// always yield different identities.
+    ///
+    /// The pinned OIDs are part of the identity because a target names
+    /// revisions, not bytes: `from: "main"` resolved before and after `main`
+    /// moved are two different questions. A persistent cache key needs these
+    /// OIDs (plus worktree fingerprints and configuration, per ADR 0008);
+    /// without them, an identity string would alias different content.
     pub fn identity(&self) -> String {
         format!(
-            "callpane-session:repo={}:target={}:generation={}",
+            "callpane-session:repo={}:target={}:revisions={}:generation={}",
             hex_encode(self.repo_path.as_os_str().as_encoded_bytes()),
             self.target.identity_key(),
+            pinned_revisions_label(&self.manifest),
             self.generation,
         )
+    }
+}
+
+/// The exact OIDs this manifest was built from, losslessly hex-encoded.
+///
+/// A range carries both endpoints; a local manifest carries its base, whose new
+/// side is the worktree (see the worktree fingerprint for staleness, not the
+/// revision string).
+fn pinned_revisions_label(manifest: &SessionManifest) -> String {
+    match manifest {
+        SessionManifest::Range(manifest) => format!("{}..{}", manifest.from, manifest.to),
+        SessionManifest::Local(manifest) => format!("base:{}", manifest.base),
     }
 }
 

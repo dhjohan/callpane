@@ -621,8 +621,19 @@ mod tests {
             &["--no-untracked", "main..HEAD"][..],
         ] {
             assert_eq!(run(&args(list)), 2, "{list:?} must be a usage error");
-            assert_eq!(run(&args(&["list", "--base", "HEAD", "--no-untracked"])), 0);
         }
+    }
+
+    #[test]
+    fn combined_local_flags_carry_both_fields_without_touching_a_repository() {
+        let target = target_of(&["list", "--base", "HEAD~1", "--no-untracked"]);
+        assert_eq!(
+            target,
+            DiffTarget::Local {
+                base_commit: Some("HEAD~1".to_owned()),
+                include_untracked: false,
+            }
+        );
     }
 
     #[test]

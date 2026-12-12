@@ -53,19 +53,28 @@ covered by those attributes.
 
 ## Architecture boundaries
 
-Dependency direction is enforced by tooling (`dependency_direction_matches_the_documented_graph`):
+Dependency direction is enforced by tooling (`dependency_direction_matches_the_documented_graph`,
+which reads `cargo metadata` for members, renamed dependencies, and every dependency kind):
 
 ```
-bin/callpane -> fd-analysis -> { fd-git, fd-flow }
+bin/callpane -> fd-analysis            (manifest workflow: open_snapshot)
+bin/callpane -> fd-git                 (discovery, typed errors, render DTOs)
+bin/callpane -> fd-core
 bin/callpane -> fd-ui -> fd-core
 fd-ui -> fd-core only          (renders immutable snapshots; sends commands)
 fd-git, fd-grammars -> fd-core
 fd-flow -> { fd-core, fd-grammars }
+fd-analysis -> { fd-core, fd-git, fd-flow }
 fd-core: contracts only. No Git, filesystem, parsing, UI, or LSP.
 fd-flow: pure syntax analysis over supplied bytes. No I/O, network, env, or LSP
 (in-process tree-sitter parsing is what "pure" means here).
 fd-git: Git only. No Tree-sitter, no semantic analysis, no UI.
 ```
+
+`bin/callpane` must never depend on `fd-flow`: flow analysis is reached through
+the engine, so there is exactly one analysis path. Its direct `fd-git` edge is
+for repository discovery, typed errors, and manifest DTOs to render; it must
+never build a manifest itself.
 
 - `EngineUiEvent` lives in `fd-analysis`, never `fd-core` (it carries
   `RevisionAnalysisResult`; putting it in `fd-core` would create a cycle).

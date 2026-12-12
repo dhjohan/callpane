@@ -526,6 +526,87 @@ fn snapshot_identity_distinguishes_generation_and_complete_target_identity() {
 }
 
 #[test]
+fn snapshot_identity_names_the_exact_pinned_oids() {
+    let make_manifest = |from: &str, to: &str| {
+        Arc::new(fd_git::manifest::SessionManifest::Range(Manifest {
+            from: oid(from),
+            to: oid(to),
+            entries: Vec::new(),
+            notices: Vec::new(),
+        }))
+    };
+    let range_target = DiffTarget::Range {
+        from: "a".to_owned(),
+        to: "b".to_owned(),
+    };
+    let range = EngineSessionSnapshot {
+        repo_path: PathBuf::from(r"C:\repo"),
+        target: range_target,
+        generation: 1,
+        manifest: make_manifest(
+            "1111111111111111111111111111111111111111",
+            "2222222222222222222222222222222222222222",
+        ),
+    };
+    let moved_range = EngineSessionSnapshot {
+        repo_path: PathBuf::from(r"C:\repo"),
+        target: range.target.clone(),
+        generation: 1,
+        manifest: make_manifest(
+            "3333333333333333333333333333333333333333",
+            "4444444444444444444444444444444444444444",
+        ),
+    };
+    assert_ne!(
+        range.identity(),
+        moved_range.identity(),
+        "the same revision names resolving to different OIDs must not share identity"
+    );
+    assert!(range.identity().contains(
+        "revisions=1111111111111111111111111111111111111111..2222222222222222222222222222222222222222"
+    ));
+
+    let local_target = DiffTarget::Local {
+        base_commit: None,
+        include_untracked: true,
+    };
+    let local = EngineSessionSnapshot {
+        repo_path: PathBuf::from(r"C:\repo"),
+        target: local_target.clone(),
+        generation: 1,
+        manifest: Arc::new(fd_git::manifest::SessionManifest::Local(
+            fd_git::local::LocalManifest {
+                base: oid("1111111111111111111111111111111111111111"),
+                entries: Vec::new(),
+                notices: Vec::new(),
+            },
+        )),
+    };
+    let moved_local = EngineSessionSnapshot {
+        repo_path: PathBuf::from(r"C:\repo"),
+        target: local_target,
+        generation: 1,
+        manifest: Arc::new(fd_git::manifest::SessionManifest::Local(
+            fd_git::local::LocalManifest {
+                base: oid("3333333333333333333333333333333333333333"),
+                entries: Vec::new(),
+                notices: Vec::new(),
+            },
+        )),
+    };
+    assert_ne!(
+        local.identity(),
+        moved_local.identity(),
+        "a moved base commit must not share identity across snapshots"
+    );
+    assert!(
+        local
+            .identity()
+            .contains("revisions=base:1111111111111111111111111111111111111111")
+    );
+}
+
+#[test]
 fn snapshot_identity_distinguishes_repo_paths() {
     let manifest = Arc::new(fd_git::manifest::SessionManifest::Range(Manifest {
         from: oid("1111111111111111111111111111111111111111"),

@@ -5,87 +5,88 @@
 //! always run. Each rule below encodes an error this project already made, or a
 //! boundary that only review used to police; see `docs/guardrails.md`.
 //!
-//! The checks are source- and manifest-level on purpose: an architecture that
-//! can only be checked by reading the code is an architecture that drifts.
+//! Workspace membership and dependency edges come from `cargo metadata`, so a
+//! new crate, a renamed dependency, or a target-specific path dependency cannot
+//! enter the graph quietly. The source scans are textual heuristics and are
+//! documented as such; they are not a Rust parser.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-/// One workspace member and where its production code lives.
-struct Member {
-    /// Cargo package name.
-    package: &'static str,
-    /// `Cargo.toml`, relative to the workspace root.
-    manifest: &'static str,
-    /// Crate root compiled into production code, relative to the workspace root.
-    root: &'static str,
-    /// Directory of production code to scan.
-    source_dir: &'static str,
+/// One workspace package discovered by Cargo, with the paths these rules scan.
+#[derive(Debug, Clone)]
+struct WorkspacePackage {
+    /// Cargo package name (the resolved package, not a `package =` alias).
+    name: String,
+    /// The crate root compiled into production code.
+    root: PathBuf,
+    /// Directory containing production source, scanned for source rules.
+    source_dir: PathBuf,
+    /// Dependency names that resolve to workspace path dependencies.
+    workspace_dependencies: Vec<String>,
 }
 
-const MEMBERS: &[Member] = &[
-    Member {
-        package: "fd-core",
-        manifest: "crates/fd-core/Cargo.toml",
-        root: "crates/fd-core/src/lib.rs",
-        source_dir: "crates/fd-core/src",
-    },
-    Member {
-        package: "fd-git",
-        manifest: "crates/fd-git/Cargo.toml",
-        root: "crates/fd-git/src/lib.rs",
-        source_dir: "crates/fd-git/src",
-    },
-    Member {
-        package: "fd-flow",
-        manifest: "crates/fd-flow/Cargo.toml",
-        root: "crates/fd-flow/src/lib.rs",
-        source_dir: "crates/fd-flow/src",
-    },
-    Member {
-        package: "fd-grammars",
-        manifest: "crates/fd-grammars/Cargo.toml",
-        root: "crates/fd-grammars/src/lib.rs",
-        source_dir: "crates/fd-grammars/src",
-    },
-    Member {
-        package: "fd-analysis",
-        manifest: "crates/fd-analysis/Cargo.toml",
-        root: "crates/fd-analysis/src/lib.rs",
-        source_dir: "crates/fd-analysis/src",
-    },
-    Member {
-        package: "fd-ui",
-        manifest: "crates/fd-ui/Cargo.toml",
-        root: "crates/fd-ui/src/lib.rs",
-        source_dir: "crates/fd-ui/src",
-    },
-    Member {
-        package: "callpane",
-        manifest: "bin/callpane/Cargo.toml",
-        root: "bin/callpane/src/main.rs",
-        source_dir: "bin/callpane/src",
-    },
-];
+/// `cargo metadata` shape used here: workspace membership and per-package
+/// dependency edges. Registry metadata is not needed (`--no-deps`).
+#[derive(Debug, serde::Deserialize)]
+struct CargoMetadata {
+    workspace_root: String,
+    packages: Vec<MetadataPackage>,
+}
 
-/// Direct workspace dependencies each member may declare (production and dev).
+#[derive(Debug, serde::Deserialize)]
+struct MetadataPackage {
+    name: String,
+    manifest_path: String,
+    #[serde(default)]
+    dependencies: Vec<MetadataDependency>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct MetadataDependency {
+    /// The resolved package name. An alias (`package = "fd-flow"`) appears here,
+    /// not in `rename`.
+    name: String,
+    /// Dependency kind: normal, dev, or build. Parsed so the shape documents
+    /// the graph even though every kind is treated as a workspace edge.
+    #[serde(default)]
+    #[allow(dead_code)]
+    kind: Option<String>,
+    /// Absolute path for a workspace path dependency; absent for registry deps.
+    #[serde(default)]
+    path: Option<String>,
+    /// Present for renamed dependencies; ignored because `name` already carries
+    /// the resolved package name.
+    #[serde(default)]
+    #[allow(dead_code)]
+    rename: Option<String>,
+}
+
+/// Direct workspace dependencies each member may declare.
+///
+/// Every dependency kind counts (normal, dev, and build), including
+/// target-specific ones, because all of them place crates on the build graph.
 ///
 /// This is the dependency direction from AGENTS.md, checked by tooling:
 ///
 /// ```text
-/// bin/callpane -> fd-analysis -> { fd-git, fd-flow }
+/// bin/callpane -> fd-analysis                (manifest workflow)
+/// bin/callpane -> fd-git                     (discovery, typed errors, DTOs)
+/// bin/callpane -> fd-core
 /// bin/callpane -> fd-ui -> fd-core
-/// fd-ui -> fd-core only
+/// fd-ui -> fd-core only          (renders immutable snapshots; sends commands)
 /// fd-git, fd-grammars -> fd-core
 /// fd-flow -> { fd-core, fd-grammars }
+/// fd-analysis -> { fd-core, fd-git, fd-flow }
 /// fd-core: no workspace dependency
 /// ```
 ///
 /// `fd-flow` reads its compiled grammars through the `fd-grammars` registry,
 /// which is why it is the one analysis crate with an edge past `fd-core`.
 ///
-/// A member is checked against this table only while it exists, so future
-/// crates are constrained the moment they appear.
+/// The binary may never depend on `fd-flow`: flow analysis is reached through
+/// the engine, never as a second analysis path.
 const ALLOWED_DEPENDENCIES: &[(&str, &[&str])] = &[
     ("fd-core", &[]),
     ("fd-git", &["fd-core"]),
@@ -93,10 +94,7 @@ const ALLOWED_DEPENDENCIES: &[(&str, &[&str])] = &[
     ("fd-grammars", &["fd-core"]),
     ("fd-analysis", &["fd-core", "fd-git", "fd-flow"]),
     ("fd-ui", &["fd-core"]),
-    (
-        "callpane",
-        &["fd-core", "fd-git", "fd-analysis", "fd-flow", "fd-ui"],
-    ),
+    ("callpane", &["fd-core", "fd-git", "fd-analysis", "fd-ui"]),
 ];
 
 /// Production code that must never touch I/O, the environment, or an external
@@ -145,7 +143,16 @@ const HASH_COLLECTIONS: &[&str] = &["HashMap", "HashSet"];
 /// Repository restriction lints every production crate root must deny. They
 /// turn "no panic, no unwrap, no silent discard in src/" from a review rule
 /// into a build failure.
-const REQUIRED_LINTS: &[&str] = &["clippy::unwrap_used", "clippy::expect_used"];
+const REQUIRED_LINTS: &[&str] = &[
+    "clippy::unwrap_used",
+    "clippy::expect_used",
+    "clippy::panic",
+    "clippy::todo",
+    "clippy::unimplemented",
+    "clippy::dbg_macro",
+    "clippy::let_underscore_untyped",
+    "clippy::let_underscore_must_use",
+];
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -155,23 +162,95 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Production code of every member that currently exists.
-fn existing_members() -> Vec<&'static Member> {
-    MEMBERS
+/// Run Cargo metadata for this workspace. Cargo is available under `cargo test`
+/// and the command is read-only; the source scans below must not depend on the
+/// current working directory or on a repository being present.
+fn cargo_metadata() -> CargoMetadata {
+    let output = Command::new(env!("CARGO"))
+        .arg("metadata")
+        .args([
+            "--locked",
+            "--no-deps",
+            "--offline",
+            "--format-version",
+            "1",
+        ])
+        .current_dir(workspace_root())
+        .output()
+        .unwrap_or_else(|error| panic!("run cargo metadata: {error}"));
+    assert!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("parse cargo metadata output: {error}"))
+}
+
+/// The crate root compiled into production code: `src/lib.rs` for libraries,
+/// `src/main.rs` for a binary.
+fn crate_root(package_dir: &Path) -> PathBuf {
+    let library = package_dir.join("src/lib.rs");
+    let binary = package_dir.join("src/main.rs");
+    if library.exists() {
+        library
+    } else if binary.exists() {
+        binary
+    } else {
+        // Absence is a finding; `read_path` reports it with the exact path.
+        binary
+    }
+}
+
+/// Whether a dependency path points inside this workspace.
+fn is_workspace_dependency(path: &str, metadata_root: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let dependency = Path::new(path);
+    let root = Path::new(metadata_root);
+    dependency.starts_with(root) || dependency.starts_with(workspace_root())
+}
+
+/// Every workspace package, discovered by Cargo and sorted for stable output.
+fn workspace_packages(metadata: &CargoMetadata) -> Vec<WorkspacePackage> {
+    let mut packages: Vec<WorkspacePackage> = metadata
+        .packages
         .iter()
-        .filter(|member| workspace_root().join(member.manifest).exists())
-        .collect()
+        .map(|package| {
+            let manifest_path = PathBuf::from(package.manifest_path.as_str());
+            let package_dir = manifest_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(workspace_root);
+            WorkspacePackage {
+                name: package.name.clone(),
+                root: crate_root(&package_dir),
+                source_dir: package_dir.join("src"),
+                workspace_dependencies: package
+                    .dependencies
+                    .iter()
+                    .filter(|dependency| {
+                        dependency.path.as_deref().is_some_and(|path| {
+                            is_workspace_dependency(path, &metadata.workspace_root)
+                        })
+                    })
+                    .map(|dependency| dependency.name.clone())
+                    .collect(),
+            }
+        })
+        .collect();
+    packages.sort_by(|left, right| left.name.cmp(&right.name));
+    packages
 }
 
-/// Read a file, or panic with the path (a missing production file is itself a
-/// finding). Absolute paths are used as given.
-fn read(relative: &str) -> String {
-    let path = workspace_root().join(relative);
-    let bytes = fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-    String::from_utf8_lossy(&bytes).into_owned()
+/// Production code of every member that currently exists.
+fn existing_members(metadata: &CargoMetadata) -> Vec<WorkspacePackage> {
+    workspace_packages(metadata)
 }
 
-/// Read an already-resolved file path.
+/// Read an already-resolved file path. A missing production file is itself a
+/// finding, so the path is named in the failure.
 fn read_path(path: &Path) -> String {
     let bytes = fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
     String::from_utf8_lossy(&bytes).into_owned()
@@ -179,6 +258,11 @@ fn read_path(path: &Path) -> String {
 
 /// Strip `//` line comments and `/* ... */` block comments, so a rule about code
 /// does not fire on documentation that merely names the forbidden symbol.
+///
+/// The scanner is textual, not a Rust parser: it does not understand string
+/// literals. A forbidden symbol inside a string is still a finding, and `//`
+/// inside a string can hide the rest of that line. The checks are therefore
+/// simple heuristics, not proof.
 fn strip_comments(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut rest = source;
@@ -205,10 +289,9 @@ fn strip_comments(source: &str) -> String {
 }
 
 /// Every `.rs` file under a directory, recursively, in sorted order.
-fn rust_files(relative_dir: &str) -> Vec<PathBuf> {
-    let root = workspace_root().join(relative_dir);
+fn rust_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    collect_rust_files(&root, &mut files);
+    collect_rust_files(dir, &mut files);
     files.sort();
     files
 }
@@ -228,63 +311,6 @@ fn collect_rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Direct workspace (path) dependencies declared by a manifest, from both
-/// `[dependencies]` and `[dev-dependencies]`.
-///
-/// Only path dependencies count as workspace edges: a versioned registry
-/// dependency (`tree-sitter = "=0.27.2"`, `[dependencies.foo] version = ...`)
-/// is external, even when its name looks like a crate of ours.
-fn declared_dependencies(manifest: &str) -> Vec<String> {
-    let source = read(manifest);
-    let mut section = String::new();
-    // Set while inside `[dependencies.<name>]`, when that table declares a path.
-    let mut table: Option<(String, bool)> = None;
-    let mut dependencies = Vec::new();
-    for line in source.lines() {
-        let trimmed = line.trim();
-        if let Some(header) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            if let Some((name, has_path)) = table.take()
-                && has_path
-            {
-                dependencies.push(name);
-            }
-            section = header.trim().to_owned();
-            table = section
-                .strip_prefix("dependencies.")
-                .or_else(|| section.strip_prefix("dev-dependencies."))
-                .filter(|name| !name.is_empty())
-                .map(|name| (name.to_owned(), false));
-            continue;
-        }
-        if let Some((_, has_path)) = table.as_mut() {
-            *has_path |= trimmed.contains("path =");
-            continue;
-        }
-        if section != "dependencies" && section != "dev-dependencies" {
-            continue;
-        }
-        // `name = { path = "../crate", ... }`: a workspace edge is a path
-        // dependency, never a versioned registry one.
-        if !trimmed.contains("path =") {
-            continue;
-        }
-        if let Some(name) = trimmed.split('=').next() {
-            let name = name.trim().to_owned();
-            if !name.is_empty() {
-                dependencies.push(name);
-            }
-        }
-    }
-    if let Some((name, has_path)) = table
-        && has_path
-    {
-        dependencies.push(name);
-    }
-    dependencies.sort();
-    dependencies.dedup();
-    dependencies
-}
-
 fn allowed_dependencies(package: &str) -> Option<&'static [&'static str]> {
     ALLOWED_DEPENDENCIES
         .iter()
@@ -294,43 +320,42 @@ fn allowed_dependencies(package: &str) -> Option<&'static [&'static str]> {
 
 #[test]
 fn dependency_direction_matches_the_documented_graph() {
-    for member in existing_members() {
-        let allowed = allowed_dependencies(member.package)
-            .unwrap_or_else(|| panic!("{} is not in ALLOWED_DEPENDENCIES", member.package));
-        for dependency in declared_dependencies(member.manifest) {
+    let metadata = cargo_metadata();
+    for package in existing_members(&metadata) {
+        let allowed = allowed_dependencies(&package.name)
+            .unwrap_or_else(|| panic!("{} is not in ALLOWED_DEPENDENCIES", package.name));
+        for dependency in &package.workspace_dependencies {
             assert!(
                 allowed.contains(&dependency.as_str()),
                 "{} must not depend on {dependency}; the documented graph allows only {allowed:?}",
-                member.package
+                package.name
             );
         }
     }
 
     // Every visible member must be known: a new crate enters the graph with an
-    // explicit rule, not by default.
-    for member in MEMBERS {
-        let manifest = workspace_root().join(member.manifest);
-        if manifest.exists() {
-            assert!(
-                allowed_dependencies(member.package).is_some(),
-                "{} exists but has no ALLOWED_DEPENDENCIES entry",
-                member.package
-            );
-        }
+    // explicit rule discovered by Cargo, not by default.
+    for package in existing_members(&metadata) {
+        assert!(
+            allowed_dependencies(&package.name).is_some(),
+            "{} exists but has no ALLOWED_DEPENDENCIES entry",
+            package.name
+        );
     }
 }
 
 #[test]
 fn production_code_never_iterates_a_hash_collection() {
-    for member in existing_members() {
-        for file in rust_files(member.source_dir) {
+    let metadata = cargo_metadata();
+    for package in existing_members(&metadata) {
+        for file in rust_files(&package.source_dir) {
             let source = strip_comments(&read_path(&file));
             for collection in HASH_COLLECTIONS {
                 assert!(
                     !source.contains(collection),
                     "{}: a hash collection in production code breaks deterministic output; \
                      use BTreeMap/BTreeSet ({} mentions {collection})",
-                    member.package,
+                    package.name,
                     file.display()
                 );
             }
@@ -340,20 +365,21 @@ fn production_code_never_iterates_a_hash_collection() {
 
 #[test]
 fn contract_crates_have_no_io_environment_or_external_process() {
-    for member in existing_members() {
+    let metadata = cargo_metadata();
+    for package in existing_members(&metadata) {
         let Some((_, forbidden)) = NO_IO_MEMBERS
             .iter()
-            .find(|(package, _)| *package == member.package)
+            .find(|(package_name, _)| *package_name == package.name)
         else {
             continue;
         };
-        for file in rust_files(member.source_dir) {
+        for file in rust_files(&package.source_dir) {
             let source = strip_comments(&read_path(&file));
             for forbidden in *forbidden {
                 assert!(
                     !source.contains(forbidden),
                     "{} keeps no I/O, environment, or external process but {} uses {forbidden}",
-                    member.package,
+                    package.name,
                     file.display()
                 );
             }
@@ -363,18 +389,19 @@ fn contract_crates_have_no_io_environment_or_external_process() {
 
 #[test]
 fn analysis_code_never_spawns_an_external_process() {
-    for member in existing_members() {
-        if !NO_PROCESS_MEMBERS.contains(&member.package) {
+    let metadata = cargo_metadata();
+    for package in existing_members(&metadata) {
+        if !NO_PROCESS_MEMBERS.contains(&package.name.as_str()) {
             continue;
         }
-        for file in rust_files(member.source_dir) {
+        for file in rust_files(&package.source_dir) {
             let source = strip_comments(&read_path(&file));
             for forbidden in ["std::process", "Command::new"] {
                 assert!(
                     !source.contains(forbidden),
                     "{}: opening or analyzing a repository must not execute code; \
                      {} uses {forbidden}",
-                    member.package,
+                    package.name,
                     file.display()
                 );
             }
@@ -384,15 +411,16 @@ fn analysis_code_never_spawns_an_external_process() {
 
 #[test]
 fn every_production_crate_root_denies_the_repository_restriction_lints() {
-    for member in existing_members() {
-        let root = read(member.root);
+    let metadata = cargo_metadata();
+    for package in existing_members(&metadata) {
+        let root = read_path(&package.root);
         for lint in REQUIRED_LINTS {
             assert!(
                 root.contains(lint),
                 "{} must deny {lint} in {} (production code may not panic, unwrap, \
                  or discard a result)",
-                member.package,
-                member.root
+                package.name,
+                package.root.display()
             );
         }
     }
