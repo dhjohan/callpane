@@ -39,10 +39,15 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use fd_core::{DiffTarget, Language, RevisionSide};
+use fd_core::{
+    DiffTarget, Language, Notice, NoticeLevel, RevisionSide, RevisionSuppression, SourceRange,
+};
+use fd_flow::{FlowError, RevisionAnalysisInput, RevisionSide as FlowSide};
+use fd_git::diff::TextConversion;
 use fd_git::manifest::{
     ChangeStatus, EngineSessionSnapshot, SessionManifest, language_for_path_bytes,
 };
+use fd_git::ranges::{MAX_MANIFEST_REVISION_BYTES, RangeSet, SideContent, revision_ranges};
 use fd_git::{GitError, RepoContext, WorktreeContent};
 use gix::odb::HeaderExt as _;
 
@@ -74,6 +79,13 @@ pub enum EngineCommand {
         /// Monotonic selection request id within the session.
         request_id: u64,
     },
+    /// Analyze the active session's flow (generation-scoped). Joins the
+    /// replaceable-burst set: within one batch only the latest survives,
+    /// exactly like Open, Reload, and Select.
+    AnalyzeFlow {
+        /// The generation this analysis belongs to.
+        generation: u64,
+    },
     /// Stop the engine. Highest priority: never reordered behind other commands.
     Shutdown,
 }
@@ -85,7 +97,7 @@ pub enum ProgressState {
     Idle,
     /// The engine is reading Git state and building a manifest.
     ReadingGit,
-    /// Flow analysis is running (a later slice; the variant exists now).
+    /// Flow analysis is running over the active session's manifest.
     AnalyzingFlow,
 }
 
@@ -140,9 +152,99 @@ pub enum EngineUiEvent {
         /// Why the load failed.
         reason: String,
     },
+    /// The flow analysis for a generation is ready. Exactly one terminal
+    /// flow event (this or [`EngineUiEvent::FlowFailed`]) is delivered per
+    /// processed `AnalyzeFlow` command.
+    FlowReady {
+        /// The generation this report answers to.
+        generation: u64,
+        /// The immutable report.
+        report: Arc<FileImpactReport>,
+    },
+    /// The flow analysis for a generation failed as a whole; no partial
+    /// report is delivered (ADR 0002).
+    FlowFailed {
+        /// The generation this failure answers to.
+        generation: u64,
+        /// Why the analysis failed as a whole.
+        reason: FlowFailureReason,
+    },
     /// The engine has fully stopped.
     ShutdownComplete,
 }
+
+/// Why a whole flow analysis failed. Per-file problems are notices, never
+/// this: only conditions that make a partial answer a lie reach it
+/// (ADR 0002).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlowFailureReason {
+    /// A budget truncated the analysis; the reason names the budget.
+    Truncated {
+        /// The budget that was hit, in words.
+        reason: String,
+    },
+    /// The engine could not read bytes the analysis needs.
+    Read {
+        /// Canonical Git path bytes of the file whose bytes failed.
+        path: Vec<u8>,
+        /// Why the read failed.
+        reason: String,
+    },
+}
+
+/// One side of one analyzed file: what was analyzed, or why it was not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SideOutcome {
+    /// The side was analyzed.
+    Analyzed {
+        /// Whether the file parsed cleanly or partially.
+        parse_status: fd_flow::ParseStatus,
+        /// The changed seed (callables whose range intersects changed lines,
+        /// plus the module container when module-level lines changed).
+        changed: Vec<fd_flow::NodeId>,
+        /// Impacted callables with their evidence chains.
+        impacted: Vec<crate::flow::Impacted>,
+        /// Boundaries the rail refused to cross, kept visible.
+        boundaries: Vec<crate::flow::ImpactBoundary>,
+    },
+    /// The side was not analyzed, for a stated reason (absent content,
+    /// binary, oversized, unsupported language, unreadable).
+    Skipped {
+        /// Why this side was not analyzed.
+        suppression: RevisionSuppression,
+    },
+}
+
+/// One analyzed file of the active session's manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileImpact {
+    /// Canonical Git path bytes.
+    pub path: Vec<u8>,
+    /// Language classification from fd-core.
+    pub language: Language,
+    /// What happened to the file.
+    pub status: ChangeStatus,
+    /// The old side (absent for an added file).
+    pub old: SideOutcome,
+    /// The new side (absent for a deleted file).
+    pub new: SideOutcome,
+}
+
+/// The immutable result of one flow analysis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileImpactReport {
+    /// The generation this report answers to.
+    pub generation: u64,
+    /// One entry per manifest entry, in manifest order (deterministic).
+    pub files: Vec<FileImpact>,
+    /// Structured notices recorded while analyzing (binary, oversized,
+    /// unsupported language, suppressed ranges, ...). Never hidden in logs.
+    pub notices: Vec<Notice>,
+}
+
+/// The per-file parser byte budget (workspace contract: 1 MB). A side over
+/// it is Skipped(Oversized) with a notice; its bytes are never read.
+pub const MAX_PARSER_FILE_BYTES: usize = 1024 * 1024;
 
 /// Spawn the engine. `event_sink` receives `EngineUiEvent` values; when it is
 /// dropped (the UI disconnects), the engine stops.
@@ -357,8 +459,9 @@ fn run_worker(
     emit(EngineUiEvent::ShutdownComplete, &events);
 }
 
-/// Coalesce only replaceable bursts: the latest Open, the latest Reload, and
-/// the latest Select in a batch. Other commands keep their order.
+/// Coalesce only replaceable bursts: the latest Open, the latest Reload, the
+/// latest Select, and the latest AnalyzeFlow in a batch. Other commands keep
+/// their order.
 fn coalesce(batch: Vec<EngineCommand>) -> Vec<EngineCommand> {
     let mut out: Vec<EngineCommand> = Vec::new();
     for command in batch {
@@ -393,6 +496,16 @@ fn coalesce(batch: Vec<EngineCommand>) -> Vec<EngineCommand> {
                     out.push(command);
                 }
             }
+            EngineCommand::AnalyzeFlow { .. } => {
+                if let Some(existing) = out
+                    .iter_mut()
+                    .find(|c| matches!(c, EngineCommand::AnalyzeFlow { .. }))
+                {
+                    *existing = command;
+                } else {
+                    out.push(command);
+                }
+            }
             EngineCommand::Shutdown => out.push(command),
         }
     }
@@ -418,6 +531,9 @@ fn process_command(
         }
         EngineCommand::Select { path, request_id } => {
             select_path(repo, session, path, request_id, emit, events)
+        }
+        EngineCommand::AnalyzeFlow { generation } => {
+            analyze_flow(repo, session, generation, emit, events)
         }
     }
 }
@@ -706,4 +822,473 @@ fn read_revision_bytes(
         .try_into_blob()
         .map_err(|error| format!("{error:#}"))?;
     Ok(blob.data.clone())
+}
+
+/// Handle `EngineCommand::AnalyzeFlow`: mark the phase, analyze the active
+/// session's manifest, and deliver exactly one terminal flow event
+/// (FlowReady or FlowFailed) for the generation.
+fn analyze_flow(
+    repo: &RepoContext,
+    session: &Session,
+    generation: u64,
+    emit: &mut impl FnMut(EngineUiEvent, &Arc<Mutex<Vec<EngineUiEvent>>>) -> bool,
+    events: &Arc<Mutex<Vec<EngineUiEvent>>>,
+) -> bool {
+    if !emit(
+        EngineUiEvent::ProgressChanged(ProgressState::AnalyzingFlow),
+        events,
+    ) {
+        return false;
+    }
+    match run_flow_analysis(repo, session, generation) {
+        Ok(report) => emit(
+            EngineUiEvent::FlowReady {
+                generation,
+                report: Arc::new(report),
+            },
+            events,
+        ),
+        Err(reason) => emit(EngineUiEvent::FlowFailed { generation, reason }, events),
+    }
+}
+
+/// One manifest entry as the flow analysis sees it. Both manifest flavors
+/// expose the same semantic fields, so the analysis is identical for a
+/// committed range and for local changes.
+struct FlowEntry {
+    path: Vec<u8>,
+    old_path: Option<Vec<u8>>,
+    status: ChangeStatus,
+    language: Language,
+    binary: bool,
+}
+
+impl FlowEntry {
+    fn from_parts(
+        path: &[u8],
+        old_path: Option<&[u8]>,
+        status: ChangeStatus,
+        language: Language,
+        binary: bool,
+    ) -> Self {
+        Self {
+            path: path.to_vec(),
+            old_path: old_path.map(<[u8]>::to_vec),
+            status,
+            language,
+            binary,
+        }
+    }
+}
+
+/// Run the whole flow analysis for the active session: per manifest entry
+/// (in manifest order), both revision sides are read through the session's
+/// pinned OIDs, the changed ranges are computed, and the syntax, resolution,
+/// and impact tiers run per side. Returns the immutable report, or the typed
+/// reason the WHOLE analysis failed -- a budget that would force a partial
+/// answer never produces one (ADR 0002).
+fn run_flow_analysis(
+    repo: &RepoContext,
+    session: &Session,
+    generation: u64,
+) -> Result<FileImpactReport, FlowFailureReason> {
+    let no_session = || FlowFailureReason::Read {
+        path: Vec::new(),
+        reason: "no session is open".to_owned(),
+    };
+    let Some(snapshot) = &session.snapshot else {
+        return Err(no_session());
+    };
+    let Some(pinned) = session.pinned else {
+        return Err(no_session());
+    };
+    let conversion = repo
+        .text_conversion()
+        .map_err(|error| FlowFailureReason::Read {
+            path: Vec::new(),
+            reason: format!("could not read the repository text conversion settings: {error}"),
+        })?;
+    let entries: Vec<FlowEntry> = match &*snapshot.manifest {
+        SessionManifest::Range(manifest) => manifest
+            .entries
+            .iter()
+            .map(|entry| {
+                FlowEntry::from_parts(
+                    &entry.path,
+                    entry.old_path.as_deref(),
+                    entry.status,
+                    entry.language,
+                    entry.binary,
+                )
+            })
+            .collect(),
+        SessionManifest::Local(manifest) => manifest
+            .entries
+            .iter()
+            .map(|entry| {
+                FlowEntry::from_parts(
+                    &entry.path,
+                    entry.old_path.as_deref(),
+                    entry.status,
+                    entry.language,
+                    entry.binary,
+                )
+            })
+            .collect(),
+    };
+    let mut notices = Vec::new();
+    let mut files = Vec::with_capacity(entries.len());
+    let mut total_read: usize = 0;
+    for entry in &entries {
+        let impact = analyze_flow_entry(
+            repo,
+            pinned,
+            &session.target,
+            entry,
+            &conversion,
+            &mut total_read,
+            &mut notices,
+        )?;
+        files.push(impact);
+    }
+    Ok(FileImpactReport {
+        generation,
+        files,
+        notices,
+    })
+}
+
+/// What reading one side produced. `Skipped` carries the suppression; its
+/// notice is emitted once per file when the changed ranges are computed,
+/// because a suppressed side suppresses BOTH sides.
+enum SideRead {
+    /// The side does not exist (added or deleted file).
+    Absent,
+    /// The side exists but was not read: its size exceeds the per-file
+    /// parser budget, so its bytes were never materialized.
+    Skipped(RevisionSuppression),
+    /// Exact bytes, counted against the manifest revision-byte budget.
+    Bytes(Vec<u8>),
+}
+
+impl SideRead {
+    fn content(&self) -> SideContent<'_> {
+        match self {
+            SideRead::Absent => SideContent::Absent,
+            SideRead::Skipped(reason) => SideContent::Suppressed(*reason),
+            SideRead::Bytes(bytes) => SideContent::Present(bytes),
+        }
+    }
+}
+
+/// Analyze one manifest entry: read both sides through the pinned revisions,
+/// compute the changed ranges, and run the analysis tiers per side.
+fn analyze_flow_entry(
+    repo: &RepoContext,
+    pinned: PinnedSides,
+    target: &DiffTarget,
+    entry: &FlowEntry,
+    conversion: &TextConversion,
+    total_read: &mut usize,
+    notices: &mut Vec<Notice>,
+) -> Result<FileImpact, FlowFailureReason> {
+    let label = String::from_utf8_lossy(&entry.path).into_owned();
+    let skipped = |suppression: RevisionSuppression| SideOutcome::Skipped { suppression };
+    if entry.binary {
+        // The manifest already sniffed binary content: no bytes are read.
+        notices.push(Notice {
+            level: NoticeLevel::Info,
+            message: format!("{label}: binary content is not analyzed"),
+        });
+        return Ok(FileImpact {
+            path: entry.path.clone(),
+            language: entry.language,
+            status: entry.status,
+            old: skipped(RevisionSuppression::Binary),
+            new: skipped(RevisionSuppression::Binary),
+        });
+    }
+
+    let old_present = entry.status != ChangeStatus::Added;
+    let new_present = entry.status != ChangeStatus::Deleted;
+    // The old side of a rename is read at the rename source path.
+    let old_path = entry.old_path.as_deref().unwrap_or(&entry.path);
+    let old = if old_present {
+        read_committed_side(repo, pinned.old, old_path, &entry.path, total_read)?
+    } else {
+        SideRead::Absent
+    };
+    let new = if !new_present {
+        SideRead::Absent
+    } else {
+        match target {
+            DiffTarget::Range { .. } => {
+                let Some(new_oid) = pinned.new else {
+                    return Err(FlowFailureReason::Read {
+                        path: entry.path.clone(),
+                        reason: "range session has no pinned new revision".to_owned(),
+                    });
+                };
+                read_committed_side(repo, new_oid, &entry.path, &entry.path, total_read)?
+            }
+            DiffTarget::Local { .. } => {
+                read_worktree_side(repo, &entry.path, &entry.path, total_read)?
+            }
+        }
+    };
+
+    let (old_ranges, new_ranges) = revision_ranges(old.content(), new.content(), conversion);
+    let (old_ranges, new_ranges) = match (old_ranges, new_ranges) {
+        // A suppressed side suppresses BOTH sides: computing `changed` is
+        // impossible, and an empty seed would be a lie.
+        (RangeSet::Suppressed(reason), _) | (_, RangeSet::Suppressed(reason)) => {
+            notices.push(Notice {
+                level: NoticeLevel::Warning,
+                message: format!("{label}: changed ranges are suppressed ({})", reason.code()),
+            });
+            return Ok(FileImpact {
+                path: entry.path.clone(),
+                language: entry.language,
+                status: entry.status,
+                old: skipped(reason),
+                new: skipped(reason),
+            });
+        }
+        (RangeSet::Ranges(old), RangeSet::Ranges(new)) => (old, new),
+    };
+
+    let old_outcome = analyze_side(
+        FlowSide::Old,
+        old_path,
+        entry.language,
+        old,
+        old_ranges,
+        &entry.path,
+        notices,
+    )?;
+    let new_outcome = analyze_side(
+        FlowSide::New,
+        &entry.path,
+        entry.language,
+        new,
+        new_ranges,
+        &entry.path,
+        notices,
+    )?;
+    Ok(FileImpact {
+        path: entry.path.clone(),
+        language: entry.language,
+        status: entry.status,
+        old: old_outcome,
+        new: new_outcome,
+    })
+}
+
+/// Read one side from a pinned committed revision. The blob header is
+/// inspected BEFORE any content is decoded: a blob over the per-file parser
+/// budget is never read, and a blob that would push the analysis past the
+/// manifest revision-byte budget aborts the whole analysis before the read.
+/// No revision name is ever resolved here; `revision` is a pinned OID.
+fn read_committed_side(
+    repo: &RepoContext,
+    revision: gix::ObjectId,
+    path: &[u8],
+    entry_path: &[u8],
+    total_read: &mut usize,
+) -> Result<SideRead, FlowFailureReason> {
+    let read_failed = |reason: String| FlowFailureReason::Read {
+        path: entry_path.to_vec(),
+        reason,
+    };
+    let relative =
+        gix::path::from_byte_slice(path).map_err(|error| read_failed(format!("{error:#}")))?;
+    let repository = repo
+        .open()
+        .map_err(|error| read_failed(error.to_string()))?;
+    let commit = repository
+        .find_commit(revision)
+        .map_err(|error| read_failed(format!("{error:#}")))?;
+    let tree = commit
+        .tree()
+        .map_err(|error| read_failed(format!("{error:#}")))?;
+    let entry = tree
+        .lookup_entry(
+            relative
+                .components()
+                .map(|c| c.as_os_str().as_encoded_bytes()),
+        )
+        .map_err(|error| read_failed(format!("{error:#}")))?;
+    let Some(entry) = entry else {
+        return Err(read_failed(
+            "path does not exist in the pinned revision".to_owned(),
+        ));
+    };
+    if entry.mode().is_tree() {
+        return Err(read_failed(
+            "path is a directory in the pinned revision".to_owned(),
+        ));
+    }
+    let header = repository
+        .objects
+        .header(entry.oid().as_ref())
+        .map_err(|error| read_failed(format!("{error:#}")))?;
+    let size = header.size();
+    if size > MAX_PARSER_FILE_BYTES as u64 {
+        // Over the per-file parser budget: the blob is never decoded.
+        return Ok(SideRead::Skipped(RevisionSuppression::Oversized));
+    }
+    let remaining = MAX_MANIFEST_REVISION_BYTES.saturating_sub(*total_read) as u64;
+    if size > remaining {
+        return Err(FlowFailureReason::Truncated {
+            reason: "manifest revision-byte budget (16 MB) exceeded".to_owned(),
+        });
+    }
+    let object = entry
+        .object()
+        .map_err(|error| read_failed(format!("{error:#}")))?;
+    let blob = object
+        .try_into_blob()
+        .map_err(|error| read_failed(format!("{error:#}")))?;
+    *total_read += blob.data.len();
+    if *total_read > MAX_MANIFEST_REVISION_BYTES {
+        return Err(FlowFailureReason::Truncated {
+            reason: "manifest revision-byte budget (16 MB) exceeded".to_owned(),
+        });
+    }
+    Ok(SideRead::Bytes(blob.data.clone()))
+}
+
+/// Read the local new side from the worktree. `read_worktree_entry` checks
+/// the entry's metadata length against the per-file parser budget BEFORE
+/// reading, so an oversized file yields TooLarge without reading it. A read
+/// failure is a terminal `Read` failure, never a HEAD/index substitution.
+fn read_worktree_side(
+    repo: &RepoContext,
+    path: &[u8],
+    entry_path: &[u8],
+    total_read: &mut usize,
+) -> Result<SideRead, FlowFailureReason> {
+    let relative = gix::path::from_byte_slice(path).map_err(|error| FlowFailureReason::Read {
+        path: entry_path.to_vec(),
+        reason: format!("{error:#}"),
+    })?;
+    match repo.read_worktree_entry(relative, MAX_PARSER_FILE_BYTES) {
+        Err(error) => Err(FlowFailureReason::Read {
+            path: entry_path.to_vec(),
+            reason: error.to_string(),
+        }),
+        Ok(WorktreeContent::Missing) => Ok(SideRead::Absent),
+        Ok(WorktreeContent::TooLarge) => Ok(SideRead::Skipped(RevisionSuppression::Oversized)),
+        Ok(WorktreeContent::File(bytes)) | Ok(WorktreeContent::Symlink(bytes)) => {
+            *total_read += bytes.len();
+            if *total_read > MAX_MANIFEST_REVISION_BYTES {
+                return Err(FlowFailureReason::Truncated {
+                    reason: "manifest revision-byte budget (16 MB) exceeded".to_owned(),
+                });
+            }
+            Ok(SideRead::Bytes(bytes))
+        }
+    }
+}
+
+/// Run the syntax, resolution, and impact tiers for one side. Per-side
+/// problems (unsupported language, invalid UTF-8, sniffed binary) are a
+/// Skipped outcome plus a notice, never a terminal failure; only the impact
+/// walk budget is terminal, because a partial graph would be a lie (ADR
+/// 0002).
+fn analyze_side(
+    side: FlowSide,
+    side_path: &[u8],
+    language: Language,
+    read: SideRead,
+    changed_ranges: Vec<SourceRange>,
+    entry_path: &[u8],
+    notices: &mut Vec<Notice>,
+) -> Result<SideOutcome, FlowFailureReason> {
+    let label = String::from_utf8_lossy(entry_path).into_owned();
+    let (present, bytes, suppression) = match read {
+        // An absent side carries empty bytes and present = false; fd-flow
+        // analyzes it like any other input.
+        SideRead::Absent => (false, Vec::new(), None),
+        // The read step already classified this side; the ranges step
+        // emitted the notice that suppresses both sides.
+        SideRead::Skipped(reason) => {
+            return Ok(SideOutcome::Skipped {
+                suppression: reason,
+            });
+        }
+        SideRead::Bytes(bytes) => {
+            let suppression = if fd_git::diff::is_binary(&bytes) {
+                Some(RevisionSuppression::Binary)
+            } else {
+                None
+            };
+            (true, bytes, suppression)
+        }
+    };
+    let result = match fd_flow::analyze(&RevisionAnalysisInput {
+        side,
+        path: side_path.to_vec(),
+        language,
+        bytes,
+        changed_ranges,
+        present,
+        suppression,
+    }) {
+        Ok(result) => result,
+        Err(FlowError::UnsupportedLanguage) => {
+            notices.push(Notice {
+                level: NoticeLevel::Warning,
+                message: format!(
+                    "{label}: language {} is outside the families supported by flow analysis",
+                    language.grammar_id()
+                ),
+            });
+            return Ok(SideOutcome::Skipped {
+                suppression: RevisionSuppression::UnsupportedTarget,
+            });
+        }
+        Err(FlowError::InvalidUtf8) => {
+            notices.push(Notice {
+                level: NoticeLevel::Warning,
+                message: format!("{label}: bytes are not valid UTF-8; refusing lossy conversion"),
+            });
+            return Ok(SideOutcome::Skipped {
+                suppression: RevisionSuppression::UnsupportedTarget,
+            });
+        }
+        Err(FlowError::Internal(message)) => {
+            notices.push(Notice {
+                level: NoticeLevel::Warning,
+                message: format!("{label}: flow analysis failed internally: {message}"),
+            });
+            return Ok(SideOutcome::Skipped {
+                suppression: RevisionSuppression::UnsupportedTarget,
+            });
+        }
+    };
+    if let Some(suppression) = result.suppression {
+        notices.push(Notice {
+            level: NoticeLevel::Warning,
+            message: format!(
+                "{label}: content sniffed as {} is not parsed",
+                suppression.code()
+            ),
+        });
+        return Ok(SideOutcome::Skipped { suppression });
+    }
+    let resolution = crate::flow::resolve_file(&result);
+    match crate::flow::execution_impact(&result, &resolution) {
+        Ok(report) => Ok(SideOutcome::Analyzed {
+            parse_status: result.parse_status,
+            changed: report.changed,
+            impacted: report.impacted,
+            boundaries: report.boundaries,
+        }),
+        Err(crate::flow::ImpactError::BudgetExhausted { .. }) => {
+            Err(FlowFailureReason::Truncated {
+                reason: "impact walk exceeded MAX_IMPACT_VISITS".to_owned(),
+            })
+        }
+    }
 }
