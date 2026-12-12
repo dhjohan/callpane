@@ -23,8 +23,9 @@ CLI can express is a local target the analysis answers. The CLI reaches manifest
 only through `fd_analysis::open_snapshot`, so there is exactly one analysis path.
 `fd-flow` holds the pure syntax analysis for all six analyzable families, and
 `fd-analysis` resolves its call sites to callables with the exact truth levels
-and reports which callables' execution flow the diff may change. Cross-file
-resolution and the flow worker are next.
+and reports which callables' execution flow the diff may change. The engine's
+`AnalyzeFlow` command runs the whole analysis; cross-file resolution and
+binding/constructor modelling are next.
 
 Dependency direction and the workspace's architectural rules are now enforced by
 tests, not only by review: `crates/fd-core/tests/architecture.rs` (workspace
