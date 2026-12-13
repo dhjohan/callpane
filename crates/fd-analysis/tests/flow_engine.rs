@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::channel;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use fd_analysis::{
     EngineCommand, EngineHandle, EngineUiEvent, FileImpact, FileImpactReport, FlowFailureReason,
@@ -620,6 +620,146 @@ fn flow_without_a_session_fails_with_a_typed_reason() {
         }
     );
     assert!(flow_ready(&events).is_empty());
+    handle.shutdown();
+}
+
+#[test]
+fn a_local_file_changed_after_open_fails_as_stale() {
+    let fixture = Fixture::new();
+    fixture.write("main.ts", "export const a = 1;\n");
+    fixture.commit_all("c1");
+    fixture.write("main.ts", "export const a = 2;\n");
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+
+    // Change the file's length after the manifest and its fingerprint were
+    // captured. Flow must reject the mixed worktree state instead of analyzing
+    // bytes the manifest never described.
+    fixture.write("main.ts", "export const a = 222222;\n");
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_failed(events).is_empty(), 8000);
+    settle();
+    let events = [events, handle.try_recv_events()].concat();
+    assert!(
+        flow_ready(&events).is_empty(),
+        "a stale worktree must never publish a flow report: {events:?}"
+    );
+    let failures = flow_failed(&events);
+    assert_eq!(failures.len(), 1, "exactly one FlowFailed: {events:?}");
+    assert_eq!(
+        failures[0],
+        &FlowFailureReason::Stale {
+            path: b"main.ts".to_vec(),
+        }
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn an_mtime_only_touch_after_open_fails_as_stale() {
+    let fixture = Fixture::new();
+    fixture.write("main.ts", "export const a = 1;\n");
+    fixture.commit_all("c1");
+    // Same length as the committed line, so only the timestamp will move after
+    // the manifest captures this worktree state.
+    fixture.write("main.ts", "export const a = 2;\n");
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+
+    let path = fixture.root().join("main.ts");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open fixture file for timestamp change");
+    file.set_times(fs::FileTimes::new().set_modified(SystemTime::now() + Duration::from_secs(60)))
+        .expect("set fixture modification time");
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_failed(events).is_empty(), 8000);
+    settle();
+    let events = [events, handle.try_recv_events()].concat();
+    assert!(
+        flow_ready(&events).is_empty(),
+        "an mtime-only change must never publish a flow report: {events:?}"
+    );
+    let failures = flow_failed(&events);
+    assert_eq!(failures.len(), 1, "exactly one FlowFailed: {events:?}");
+    assert_eq!(
+        failures[0],
+        &FlowFailureReason::Stale {
+            path: b"main.ts".to_vec(),
+        }
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn a_stale_binary_file_is_not_reported_from_the_old_manifest() {
+    let fixture = Fixture::new();
+    fixture.write("ok.ts", "export const a = 1;\n");
+    fixture.commit_all("c1");
+    let mut binary = b"PK\x03\x04".to_vec();
+    binary.extend([0u8; 64]);
+    fixture.write("blob.ts", &binary);
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+
+    // The manifest classified blob.ts as binary. It changed afterward, so the
+    // binary shortcut must not describe it from the old manifest.
+    binary.push(0);
+    fixture.write("blob.ts", &binary);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_failed(events).is_empty(), 8000);
+    settle();
+    let events = [events, handle.try_recv_events()].concat();
+    assert!(
+        flow_ready(&events).is_empty(),
+        "a stale binary side must never publish a flow report: {events:?}"
+    );
+    let failures = flow_failed(&events);
+    assert_eq!(failures.len(), 1, "exactly one FlowFailed: {events:?}");
+    assert_eq!(
+        failures[0],
+        &FlowFailureReason::Stale {
+            path: b"blob.ts".to_vec(),
+        }
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn a_deleted_local_file_that_reappears_after_open_fails_as_stale() {
+    let fixture = Fixture::new();
+    fixture.write("gone.ts", "export const gone = 1;\n");
+    fixture.write("keep.ts", "export const keep = 1;\n");
+    fixture.commit_all("c1");
+    git(fixture.root(), &["rm", "-q", "gone.ts"]);
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+
+    // The manifest captured absence. Re-creating the file means the local
+    // question changed and the deleted side cannot be analyzed from the old
+    // manifest alone.
+    fixture.write("gone.ts", "export const gone = 22;\n");
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_failed(events).is_empty(), 8000);
+    settle();
+    let events = [events, handle.try_recv_events()].concat();
+    assert!(
+        flow_ready(&events).is_empty(),
+        "a reappeared deleted file must never publish a flow report: {events:?}"
+    );
+    let failures = flow_failed(&events);
+    assert_eq!(failures.len(), 1, "exactly one FlowFailed: {events:?}");
+    assert_eq!(
+        failures[0],
+        &FlowFailureReason::Stale {
+            path: b"gone.ts".to_vec(),
+        }
+    );
     handle.shutdown();
 }
 

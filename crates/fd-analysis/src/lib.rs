@@ -37,7 +37,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fd_core::{
     DiffTarget, Language, Notice, NoticeLevel, RevisionSide, RevisionSuppression, SourceRange,
@@ -47,7 +47,9 @@ use fd_git::diff::TextConversion;
 use fd_git::manifest::{
     ChangeStatus, EngineSessionSnapshot, SessionManifest, language_for_path_bytes,
 };
-use fd_git::ranges::{MAX_MANIFEST_REVISION_BYTES, RangeSet, SideContent, revision_ranges};
+use fd_git::ranges::{
+    MAX_MANIFEST_REVISION_BYTES, RangeSet, SideContent, WorktreeFingerprint, revision_ranges,
+};
 use fd_git::{GitError, RepoContext, WorktreeContent};
 use gix::odb::HeaderExt as _;
 
@@ -190,6 +192,13 @@ pub enum FlowFailureReason {
         /// Why the read failed.
         reason: String,
     },
+    /// The local worktree changed after the manifest captured its fingerprint.
+    /// The analysis must be reopened instead of combining the old manifest
+    /// with bytes from a different worktree state.
+    Stale {
+        /// Canonical Git path bytes of the stale file.
+        path: Vec<u8>,
+    },
 }
 
 /// One side of one analyzed file: what was analyzed, or why it was not.
@@ -245,6 +254,12 @@ pub struct FileImpactReport {
 /// The per-file parser byte budget (workspace contract: 1 MB). A side over
 /// it is Skipped(Oversized) with a notice; its bytes are never read.
 pub const MAX_PARSER_FILE_BYTES: usize = 1024 * 1024;
+
+/// Internal wall-clock bound for one flow-analysis command. This is an engine
+/// option, not a user-facing tuning knob (ADR 0002). Checks are cooperative:
+/// one bounded parser or impact-walk unit may finish after the deadline, but
+/// no further file or side is started once it has expired.
+const ANALYZE_FLOW_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Spawn the engine. `event_sink` receives `EngineUiEvent` values; when it is
 /// dropped (the UI disconnects), the engine stops.
@@ -861,6 +876,9 @@ struct FlowEntry {
     status: ChangeStatus,
     language: Language,
     binary: bool,
+    /// The local worktree state captured by the manifest. Committed ranges
+    /// have no worktree side to revalidate.
+    worktree_fingerprint: Option<WorktreeFingerprint>,
 }
 
 impl FlowEntry {
@@ -870,6 +888,7 @@ impl FlowEntry {
         status: ChangeStatus,
         language: Language,
         binary: bool,
+        worktree_fingerprint: Option<WorktreeFingerprint>,
     ) -> Self {
         Self {
             path: path.to_vec(),
@@ -877,20 +896,73 @@ impl FlowEntry {
             status,
             language,
             binary,
+            worktree_fingerprint,
         }
     }
+}
+
+/// A cooperative deadline checked only where abandoning the analysis cannot
+/// publish a partial result. The parser and impact walk remain bounded work
+/// units rather than being interrupted internally.
+struct AnalysisDeadline {
+    started: Instant,
+    limit: Duration,
+}
+
+impl AnalysisDeadline {
+    fn new(limit: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            limit,
+        }
+    }
+}
+
+/// The cooperative clock interface. Production uses [`AnalysisDeadline`];
+/// the unit tests use a counted clock so they can prove every check point
+/// without sleeping.
+trait AnalysisClock {
+    fn check(&self) -> Result<(), FlowFailureReason>;
+}
+
+impl AnalysisClock for AnalysisDeadline {
+    fn check(&self) -> Result<(), FlowFailureReason> {
+        if self.started.elapsed() >= self.limit {
+            return Err(FlowFailureReason::Truncated {
+                reason: "analysis deadline exceeded".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Run the whole flow analysis for the active session using the engine's
+/// internal deadline. The separate deadline-aware function is the deterministic
+/// test seam; it drives this same analysis path without a public time knob.
+fn run_flow_analysis(
+    repo: &RepoContext,
+    session: &Session,
+    generation: u64,
+) -> Result<FileImpactReport, FlowFailureReason> {
+    run_flow_analysis_with_deadline(
+        repo,
+        session,
+        generation,
+        &AnalysisDeadline::new(ANALYZE_FLOW_DEADLINE),
+    )
 }
 
 /// Run the whole flow analysis for the active session: per manifest entry
 /// (in manifest order), both revision sides are read through the session's
 /// pinned OIDs, the changed ranges are computed, and the syntax, resolution,
 /// and impact tiers run per side. Returns the immutable report, or the typed
-/// reason the WHOLE analysis failed -- a budget that would force a partial
-/// answer never produces one (ADR 0002).
-fn run_flow_analysis(
+/// reason the WHOLE analysis failed -- a budget or deadline that would force a
+/// partial answer never produces one (ADR 0002).
+fn run_flow_analysis_with_deadline(
     repo: &RepoContext,
     session: &Session,
     generation: u64,
+    deadline: &dyn AnalysisClock,
 ) -> Result<FileImpactReport, FlowFailureReason> {
     let no_session = || FlowFailureReason::Read {
         path: Vec::new(),
@@ -919,6 +991,7 @@ fn run_flow_analysis(
                     entry.status,
                     entry.language,
                     entry.binary,
+                    None,
                 )
             })
             .collect(),
@@ -932,30 +1005,44 @@ fn run_flow_analysis(
                     entry.status,
                     entry.language,
                     entry.binary,
+                    Some(entry.fingerprint.clone()),
                 )
             })
             .collect(),
     };
-    let mut notices = Vec::new();
+    deadline.check()?;
+    let mut state = FlowAnalysisState {
+        deadline,
+        total_read: 0,
+        notices: Vec::new(),
+    };
     let mut files = Vec::with_capacity(entries.len());
-    let mut total_read: usize = 0;
     for entry in &entries {
+        state.deadline.check()?;
         let impact = analyze_flow_entry(
             repo,
             pinned,
             &session.target,
             entry,
             &conversion,
-            &mut total_read,
-            &mut notices,
+            &mut state,
         )?;
+        state.deadline.check()?;
         files.push(impact);
     }
     Ok(FileImpactReport {
         generation,
         files,
-        notices,
+        notices: state.notices,
     })
+}
+
+/// Mutable state shared by one flow analysis, grouped so per-entry helpers do
+/// not grow a parameter per counter or output list.
+struct FlowAnalysisState<'a> {
+    deadline: &'a dyn AnalysisClock,
+    total_read: usize,
+    notices: Vec<Notice>,
 }
 
 /// What reading one side produced. `Skipped` carries the suppression; its
@@ -989,14 +1076,21 @@ fn analyze_flow_entry(
     target: &DiffTarget,
     entry: &FlowEntry,
     conversion: &TextConversion,
-    total_read: &mut usize,
-    notices: &mut Vec<Notice>,
+    state: &mut FlowAnalysisState<'_>,
 ) -> Result<FileImpact, FlowFailureReason> {
     let label = String::from_utf8_lossy(&entry.path).into_owned();
     let skipped = |suppression: RevisionSuppression| SideOutcome::Skipped { suppression };
+    let old_present = entry.status != ChangeStatus::Added;
+    let new_present = entry.status != ChangeStatus::Deleted;
+    // Every local entry is validated before ANY manifest-based shortcut
+    // (including the binary skip) can describe it. The fingerprint captures
+    // absence too, so a deleted file that reappeared is stale as well.
+    if matches!(target, DiffTarget::Local { .. }) {
+        ensure_worktree_fresh(repo, entry)?;
+    }
     if entry.binary {
         // The manifest already sniffed binary content: no bytes are read.
-        notices.push(Notice {
+        state.notices.push(Notice {
             level: NoticeLevel::Info,
             message: format!("{label}: binary content is not analyzed"),
         });
@@ -1009,12 +1103,16 @@ fn analyze_flow_entry(
         });
     }
 
-    let old_present = entry.status != ChangeStatus::Added;
-    let new_present = entry.status != ChangeStatus::Deleted;
     // The old side of a rename is read at the rename source path.
     let old_path = entry.old_path.as_deref().unwrap_or(&entry.path);
     let old = if old_present {
-        read_committed_side(repo, pinned.old, old_path, &entry.path, total_read)?
+        read_committed_side(
+            repo,
+            pinned.old,
+            old_path,
+            &entry.path,
+            &mut state.total_read,
+        )?
     } else {
         SideRead::Absent
     };
@@ -1029,10 +1127,16 @@ fn analyze_flow_entry(
                         reason: "range session has no pinned new revision".to_owned(),
                     });
                 };
-                read_committed_side(repo, new_oid, &entry.path, &entry.path, total_read)?
+                read_committed_side(
+                    repo,
+                    new_oid,
+                    &entry.path,
+                    &entry.path,
+                    &mut state.total_read,
+                )?
             }
             DiffTarget::Local { .. } => {
-                read_worktree_side(repo, &entry.path, &entry.path, total_read)?
+                read_worktree_side(repo, &entry.path, &entry.path, &mut state.total_read)?
             }
         }
     };
@@ -1042,7 +1146,7 @@ fn analyze_flow_entry(
         // A suppressed side suppresses BOTH sides: computing `changed` is
         // impossible, and an empty seed would be a lie.
         (RangeSet::Suppressed(reason), _) | (_, RangeSet::Suppressed(reason)) => {
-            notices.push(Notice {
+            state.notices.push(Notice {
                 level: NoticeLevel::Warning,
                 message: format!("{label}: changed ranges are suppressed ({})", reason.code()),
             });
@@ -1064,8 +1168,9 @@ fn analyze_flow_entry(
         old,
         old_ranges,
         &entry.path,
-        notices,
+        &mut state.notices,
     )?;
+    state.deadline.check()?;
     let new_outcome = analyze_side(
         FlowSide::New,
         &entry.path,
@@ -1073,8 +1178,9 @@ fn analyze_flow_entry(
         new,
         new_ranges,
         &entry.path,
-        notices,
+        &mut state.notices,
     )?;
+    state.deadline.check()?;
     Ok(FileImpact {
         path: entry.path.clone(),
         language: entry.language,
@@ -1158,10 +1264,43 @@ fn read_committed_side(
     Ok(SideRead::Bytes(blob.data.clone()))
 }
 
-/// Read the local new side from the worktree. `read_worktree_entry` checks
-/// the entry's metadata length against the per-file parser budget BEFORE
-/// reading, so an oversized file yields TooLarge without reading it. A read
-/// failure is a terminal `Read` failure, never a HEAD/index substitution.
+/// Revalidate the worktree state captured by the manifest before any local
+/// side is described. The check runs even for manifest-binary entries, because
+/// a binary manifest entry that changed afterward is still a different question.
+fn ensure_worktree_fresh(repo: &RepoContext, entry: &FlowEntry) -> Result<(), FlowFailureReason> {
+    let Some(expected) = entry.worktree_fingerprint.as_ref() else {
+        // Local entries always carry a fingerprint today. Fail closed if a
+        // future manifest path omits one rather than silently skipping the
+        // freshness guard.
+        return Err(FlowFailureReason::Read {
+            path: entry.path.clone(),
+            reason: "local flow entry has no worktree fingerprint".to_owned(),
+        });
+    };
+    let relative =
+        gix::path::from_byte_slice(&entry.path).map_err(|error| FlowFailureReason::Read {
+            path: entry.path.clone(),
+            reason: format!("{error:#}"),
+        })?;
+    let current = repo
+        .fingerprint(relative)
+        .map_err(|error| FlowFailureReason::Read {
+            path: entry.path.clone(),
+            reason: error.to_string(),
+        })?;
+    if expected.is_stale(&current) {
+        return Err(FlowFailureReason::Stale {
+            path: entry.path.clone(),
+        });
+    }
+    Ok(())
+}
+
+/// Read the local new side from the worktree. The caller has already
+/// revalidated the manifest fingerprint. `read_worktree_entry` checks the
+/// entry's metadata length against the per-file parser budget BEFORE reading,
+/// so an oversized file yields TooLarge without reading it. A read failure is a
+/// terminal `Read` failure, never a HEAD/index substitution.
 fn read_worktree_side(
     repo: &RepoContext,
     path: &[u8],
@@ -1290,5 +1429,205 @@ fn analyze_side(
                 reason: "impact walk exceeded MAX_IMPACT_VISITS".to_owned(),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::{
+        AnalysisClock, AnalysisDeadline, FlowFailureReason, PinnedSides, Session,
+        run_flow_analysis_with_deadline,
+    };
+    use fd_core::{DiffTarget, Language};
+    use fd_git::RepoContext;
+    use fd_git::local::{LocalFileChange, LocalManifest};
+    use fd_git::manifest::{ChangeStatus, EngineSessionSnapshot, SessionManifest};
+    use std::cell::Cell;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn synthetic_session(
+        repo: &RepoContext,
+        target: DiffTarget,
+        base: gix::ObjectId,
+        manifest: LocalManifest,
+    ) -> Session {
+        let snapshot = Arc::new(EngineSessionSnapshot {
+            repo_path: repo.path().to_path_buf(),
+            target: target.clone(),
+            generation: 0,
+            manifest: Arc::new(SessionManifest::Local(manifest)),
+        });
+        Session {
+            generation: 0,
+            target,
+            snapshot: Some(snapshot),
+            pinned: Some(PinnedSides {
+                old: base,
+                new: None,
+            }),
+            accepted_request: 0,
+            selected_path: None,
+        }
+    }
+
+    fn null_base() -> gix::ObjectId {
+        gix::ObjectId::from_hex(b"0000000000000000000000000000000000000000")
+            .expect("parse null object id")
+    }
+
+    fn local_target() -> DiffTarget {
+        DiffTarget::Local {
+            base_commit: None,
+            include_untracked: true,
+        }
+    }
+
+    fn added_entry(repo: &RepoContext, name: &str) -> LocalFileChange {
+        std::fs::write(repo.path().join(name), "export const a = 1;\n")
+            .expect("write fixture file");
+        let path = name.as_bytes().to_vec();
+        let fingerprint = repo
+            .fingerprint(Path::new(name))
+            .expect("fingerprint fixture file");
+        LocalFileChange {
+            path,
+            old_path: None,
+            staged_status: None,
+            worktree_status: Some(ChangeStatus::Added),
+            status: ChangeStatus::Added,
+            language: Language::TypeScript,
+            binary: false,
+            fingerprint,
+        }
+    }
+
+    #[test]
+    fn an_expired_deadline_stops_flow_analysis_before_publishing_a_report() {
+        let temp = tempfile::tempdir().expect("create fixture directory");
+        gix::init(temp.path()).expect("initialize repository");
+        let repo = RepoContext::discover(temp.path()).expect("discover fixture repository");
+        let base = null_base();
+        let session = synthetic_session(
+            &repo,
+            local_target(),
+            base,
+            LocalManifest {
+                base,
+                entries: Vec::new(),
+                notices: Vec::new(),
+            },
+        );
+
+        let failure = run_flow_analysis_with_deadline(
+            &repo,
+            &session,
+            0,
+            &AnalysisDeadline::new(Duration::ZERO),
+        )
+        .expect_err("an expired deadline must fail before a report is produced");
+        assert_eq!(
+            failure,
+            FlowFailureReason::Truncated {
+                reason: "analysis deadline exceeded".to_owned(),
+            }
+        );
+    }
+
+    struct FailAtCheck {
+        checks: Cell<usize>,
+        fail_at: usize,
+    }
+
+    impl AnalysisClock for FailAtCheck {
+        fn check(&self) -> Result<(), FlowFailureReason> {
+            let checks = self.checks.get() + 1;
+            self.checks.set(checks);
+            if checks >= self.fail_at {
+                return Err(FlowFailureReason::Truncated {
+                    reason: "analysis deadline exceeded".to_owned(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn deadline_is_checked_after_a_completed_side() {
+        let temp = tempfile::tempdir().expect("create fixture directory");
+        gix::init(temp.path()).expect("initialize repository");
+        let repo = RepoContext::discover(temp.path()).expect("discover fixture repository");
+        let base = null_base();
+        let session = synthetic_session(
+            &repo,
+            local_target(),
+            base,
+            LocalManifest {
+                base,
+                entries: vec![added_entry(&repo, "main.ts")],
+                notices: Vec::new(),
+            },
+        );
+        let clock = FailAtCheck {
+            checks: Cell::new(0),
+            fail_at: 3,
+        };
+
+        let failure = run_flow_analysis_with_deadline(&repo, &session, 0, &clock)
+            .expect_err("the post-side deadline check must stop the analysis");
+        assert_eq!(
+            failure,
+            FlowFailureReason::Truncated {
+                reason: "analysis deadline exceeded".to_owned(),
+            }
+        );
+        assert_eq!(
+            clock.checks.get(),
+            3,
+            "checks must run before the entry, then after the completed old side"
+        );
+    }
+
+    #[test]
+    fn deadline_is_checked_before_the_next_manifest_entry() {
+        let temp = tempfile::tempdir().expect("create fixture directory");
+        gix::init(temp.path()).expect("initialize repository");
+        let repo = RepoContext::discover(temp.path()).expect("discover fixture repository");
+        let base = null_base();
+        let entries = vec![added_entry(&repo, "a.ts"), added_entry(&repo, "b.ts")];
+        // Remove the second file after its fingerprint is captured. If the
+        // deadline check before that entry were removed, starting it would
+        // produce Stale instead of Truncated, so this test distinguishes
+        // "the check fired" from "the second entry never started".
+        std::fs::remove_file(repo.path().join("b.ts")).expect("remove second fixture file");
+        let session = synthetic_session(
+            &repo,
+            local_target(),
+            base,
+            LocalManifest {
+                base,
+                entries,
+                notices: Vec::new(),
+            },
+        );
+        let clock = FailAtCheck {
+            checks: Cell::new(0),
+            fail_at: 6,
+        };
+
+        let failure = run_flow_analysis_with_deadline(&repo, &session, 0, &clock)
+            .expect_err("the next-entry deadline check must stop the analysis");
+        assert_eq!(
+            failure,
+            FlowFailureReason::Truncated {
+                reason: "analysis deadline exceeded".to_owned(),
+            }
+        );
+        assert_eq!(
+            clock.checks.get(),
+            6,
+            "the second entry must not start once the first entry's checks have expired"
+        );
     }
 }
