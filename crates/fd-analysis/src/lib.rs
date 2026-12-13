@@ -1585,7 +1585,7 @@ mod deadline_tests {
         assert_eq!(
             clock.checks.get(),
             3,
-            "checks must run before the entry, then after the completed old side"
+            "at least one deadline checkpoint must run after the entry starts"
         );
     }
 
