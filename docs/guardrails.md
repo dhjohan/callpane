@@ -66,6 +66,8 @@ not proof; do not treat a green run as a parse.
 | A selection whose path left the manifest was dropped silently on reload | the UI kept a view for a file the active manifest no longer contains | `a_selection_that_leaves_the_manifest_is_reported_not_silently_dropped` |
 | The guardrail tables banned exactly what `fd-flow` is: `fd-grammars` as its only non-core edge and `tree_sitter` in its source | the tables were written before the crate existed, from the words of the graph instead of the crate's job | `dependency_direction_matches_the_documented_graph` allows `fd-flow -> fd-grammars`, and the no-I/O table is per-member: `fd-core` stays contracts-only (no parser, no Git) while `fd-flow` bans real I/O only — in-process parsing over supplied bytes is what "pure" means |
 | A delegated implementation arrived with double-encoded UTF-8: em-dashes and a union sign in comments rendered as Windows-1252 garbage that compiled, linted, and read as nonsense | the delegating toolchain wrote UTF-8 bytes through a Windows-1252 codec; the corruption is invisible in a normal review because it only shows in a byte-level scan | `rust_files_carry_no_double_encoded_utf8` bans the CP1252 rendering pair (a lead byte followed by a continuation character) in every `.rs` file in the working tree under `crates/` and `bin/`; deliberate non-ASCII stays allowed because the detection needs the pair, and a planted mojibake file fails the test (verified) |
+| Local flow analysis could read worktree bytes that changed after the manifest captured its fingerprint, mixing two different questions in one report | `FlowEntry` dropped `LocalFileChange::fingerprint`, so the worktree read side had no expected state to compare against | `FlowFailureReason::Stale`; local entries carry their manifest fingerprint into analysis, freshness is checked before any manifest shortcut (including binary and deleted entries), and `a_local_file_changed_after_open_fails_as_stale`, `an_mtime_only_touch_after_open_fails_as_stale`, `a_stale_binary_file_is_not_reported_from_the_old_manifest`, and `a_deleted_local_file_that_reappears_after_open_fails_as_stale` require terminal stale failures with no `FlowReady` |
+| Flow analysis had byte and visit budgets but no wall-clock bound, so a pathological but size-bounded input could run indefinitely | the engine had no clock for the analysis command | private cooperative 30-second deadline checked between files and sides; `an_expired_deadline_stops_flow_analysis_before_publishing_a_report`, `deadline_is_checked_after_a_completed_side`, and `deadline_is_checked_before_the_next_manifest_entry` drive the same analysis path through an injected clock and require terminal truncation, never a report |
 
 ## Rules
 
@@ -99,3 +101,7 @@ not proof; do not treat a green run as a parse.
   while other UTF-8 lead bytes (CJK, emoji) and C3 continuations in 0xA0..=0xBF
   are deliberately not detected. A passing build means no pair, not full
   Unicode coverage.
+- Wall-clock cancellation is cooperative. The flow deadline is checked only
+  between bounded work units (manifest entries and sides); Tree-sitter and one
+  impact-walk step are never interrupted. A deadline expiry is a terminal
+  failure carrying the reason, never a partial report.

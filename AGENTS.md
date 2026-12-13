@@ -24,8 +24,12 @@ only through `fd_analysis::open_snapshot`, so there is exactly one analysis path
 `fd-flow` holds the pure syntax analysis for all six analyzable families, and
 `fd-analysis` resolves its call sites to callables with the exact truth levels
 and reports which callables' execution flow the diff may change. The engine's
-`AnalyzeFlow` command runs the whole analysis; cross-file resolution and
-binding/constructor modelling are next.
+`AnalyzeFlow` command runs the whole analysis under a private cooperative
+30-second flow deadline; local worktree entries are re-fingerprinted before
+analysis so a file whose presence, length, or mtime changed after `Open` fails
+as stale rather than being mixed with the old manifest. Content hashing lands
+with the cache slice. Cross-file resolution and binding/constructor modelling
+are next.
 
 Dependency direction and the workspace's architectural rules are now enforced by
 tests, not only by review: `crates/fd-core/tests/architecture.rs` (workspace
@@ -101,7 +105,10 @@ never build a manifest itself.
 5. Invalid UTF-8 is never lossy-converted before diffing or parsing (it changes
    byte offsets). Display lossiness carries an explicit notice.
 6. Budgets are contract, not tuning knobs: worktree/diff 4 MB, total revision bytes
-   16 MB, parser file 1 MB, parser request 16 MB, recursion depth 2048.
+   16 MB, parser file 1 MB, parser request 16 MB, recursion depth 2048, and a
+   private 30-second cooperative flow-analysis deadline. Deadline checks run
+   only between bounded work units (files and sides), never inside Tree-sitter
+   or an individual impact-walk step.
 7. Serialized enums are camelCase, including notice levels; golden JSON locks this.
 
 ## Hard prohibitions (Don't / Instead / Because)
@@ -137,6 +144,9 @@ never build a manifest itself.
   can only report what the event type says.
 - Don't follow symlinks or substitute HEAD/index bytes after a worktree read failure /
   Instead report the outcome / Because silently showing other bytes is a correctness lie.
+- Don't analyze a local side whose worktree fingerprint no longer matches the
+  manifest / Instead fail with `FlowFailureReason::Stale` and require a reopen /
+  Because combining a manifest with different worktree bytes is a correctness lie.
 - Don't publish partial analysis results when a budget or wall-clock deadline expires /
   Instead emit a terminal `FlowFailed` carrying the truncation reason / Because a
   partial graph presented as a complete answer is a correctness lie.
