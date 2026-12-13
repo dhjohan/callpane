@@ -27,7 +27,12 @@ and reports which callables' execution flow the diff may change. The engine's
 `AnalyzeFlow` command runs the whole analysis under a private cooperative
 30-second flow deadline; local worktree entries are re-fingerprinted before
 analysis so a file whose presence, length, or mtime changed after `Open` fails
-as stale rather than being mixed with the old manifest. Content hashing lands
+as stale rather than being mixed with the old manifest. Each analyzed side also
+carries a code-free projection (`SideProjection`; ADR 0009): the nodes referenced
+by the raw `changed`/`impacted`/`boundaries` evidence, sorted in `NodeId` order,
+with evidence expressed as per-side indices; raw evidence stays authoritative.
+`FileImpact::old_path` preserves rename sources, and an absent side is analyzed
+with `present: false`, never reported as skipped. Content hashing lands
 with the cache slice. Cross-file resolution and binding/constructor modelling
 are next.
 

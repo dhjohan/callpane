@@ -32,6 +32,7 @@
 )]
 
 pub mod flow;
+pub mod projection;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -208,6 +209,8 @@ pub enum SideOutcome {
     Analyzed {
         /// Whether the file parsed cleanly or partially.
         parse_status: fd_flow::ParseStatus,
+        /// Whether this side exists in the source tree.
+        present: bool,
         /// The changed seed (callables whose range intersects changed lines,
         /// plus the module container when module-level lines changed).
         changed: Vec<fd_flow::NodeId>,
@@ -215,6 +218,8 @@ pub enum SideOutcome {
         impacted: Vec<crate::flow::Impacted>,
         /// Boundaries the rail refused to cross, kept visible.
         boundaries: Vec<crate::flow::ImpactBoundary>,
+        /// Code-free evidence and node metadata for headless consumers.
+        projection: crate::projection::SideProjection,
     },
     /// The side was not analyzed, for a stated reason (absent content,
     /// binary, oversized, unsupported language, unreadable).
@@ -233,6 +238,8 @@ pub struct FileImpact {
     pub language: Language,
     /// What happened to the file.
     pub status: ChangeStatus,
+    /// Old path for renames; byte identity is preserved from the manifest.
+    pub old_path: Option<Vec<u8>>,
     /// The old side (absent for an added file).
     pub old: SideOutcome,
     /// The new side (absent for a deleted file).
@@ -1078,7 +1085,7 @@ fn analyze_flow_entry(
     conversion: &TextConversion,
     state: &mut FlowAnalysisState<'_>,
 ) -> Result<FileImpact, FlowFailureReason> {
-    let label = String::from_utf8_lossy(&entry.path).into_owned();
+    let label = crate::projection::display_path(&entry.path);
     let skipped = |suppression: RevisionSuppression| SideOutcome::Skipped { suppression };
     let old_present = entry.status != ChangeStatus::Added;
     let new_present = entry.status != ChangeStatus::Deleted;
@@ -1098,6 +1105,7 @@ fn analyze_flow_entry(
             path: entry.path.clone(),
             language: entry.language,
             status: entry.status,
+            old_path: entry.old_path.clone(),
             old: skipped(RevisionSuppression::Binary),
             new: skipped(RevisionSuppression::Binary),
         });
@@ -1154,6 +1162,7 @@ fn analyze_flow_entry(
                 path: entry.path.clone(),
                 language: entry.language,
                 status: entry.status,
+                old_path: entry.old_path.clone(),
                 old: skipped(reason),
                 new: skipped(reason),
             });
@@ -1185,6 +1194,7 @@ fn analyze_flow_entry(
         path: entry.path.clone(),
         language: entry.language,
         status: entry.status,
+        old_path: entry.old_path.clone(),
         old: old_outcome,
         new: new_outcome,
     })
@@ -1344,7 +1354,7 @@ fn analyze_side(
     entry_path: &[u8],
     notices: &mut Vec<Notice>,
 ) -> Result<SideOutcome, FlowFailureReason> {
-    let label = String::from_utf8_lossy(entry_path).into_owned();
+    let label = crate::projection::display_path(entry_path);
     let (present, bytes, suppression) = match read {
         // An absent side carries empty bytes and present = false; fd-flow
         // analyzes it like any other input.
@@ -1416,14 +1426,41 @@ fn analyze_side(
         });
         return Ok(SideOutcome::Skipped { suppression });
     }
+    if result.parse_status == fd_flow::ParseStatus::PartialParse {
+        let side_label = match side {
+            FlowSide::Old => "old",
+            FlowSide::New => "new",
+        };
+        notices.push(Notice {
+            level: NoticeLevel::Warning,
+            message: format!(
+                "{label} ({side_label}): parsed partially; nodes in error subtrees or beyond the extraction depth limit are omitted"
+            ),
+        });
+    }
     let resolution = crate::flow::resolve_file(&result);
     match crate::flow::execution_impact(&result, &resolution) {
-        Ok(report) => Ok(SideOutcome::Analyzed {
-            parse_status: result.parse_status,
-            changed: report.changed,
-            impacted: report.impacted,
-            boundaries: report.boundaries,
-        }),
+        Ok(report) => {
+            // The projection is built from the same result and report the
+            // raw fields carry, so the headless wire can share node metadata
+            // without re-parsing and without re-deriving evidence. Indices
+            // are local to one file side; the raw NodeIds stay authoritative.
+            let projection = crate::projection::project_side(
+                &result,
+                entry_path,
+                &report.changed,
+                &report.impacted,
+                &report.boundaries,
+            )?;
+            Ok(SideOutcome::Analyzed {
+                parse_status: result.parse_status,
+                present,
+                changed: report.changed,
+                impacted: report.impacted,
+                boundaries: report.boundaries,
+                projection,
+            })
+        }
         Err(crate::flow::ImpactError::BudgetExhausted { .. }) => {
             Err(FlowFailureReason::Truncated {
                 reason: "impact walk exceeded MAX_IMPACT_VISITS".to_owned(),
