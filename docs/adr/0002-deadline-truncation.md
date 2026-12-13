@@ -14,11 +14,11 @@ that looks complete would silently lie about what was analyzed.
 
 ## Decision
 
-Analysis requests carry a wall-clock deadline in addition to the byte budgets.
-The flow worker checks the deadline at safe boundaries between manifest entries
-and between completed file sides. On expiry the outcome is a terminal
-`FlowFailed` carrying the truncation reason, never a partial graph presented as
-ready.
+The flow worker imposes a wall-clock deadline on an `AnalyzeFlow` request in
+addition to the byte budgets. It checks the deadline at safe boundaries
+between manifest entries and between completed file sides. On expiry the
+outcome is a terminal `FlowFailed` carrying the truncation reason, never a
+partial graph presented as ready.
 
 - Whole-analysis expiry is *data*: a terminal `FlowFailureReason::Truncated`
   names the deadline. Per-file suppression may use
