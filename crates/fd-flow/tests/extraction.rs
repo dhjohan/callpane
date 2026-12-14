@@ -278,17 +278,34 @@ fn per_node_partial_status_comes_from_has_error_on_the_node_itself() {
 }
 
 #[test]
-fn depth_limited_input_is_marked_partial() {
+fn depth_limited_input_is_marked_partial_without_a_parse_error() {
     // 100 nested arrays parse cleanly well below the 2048 extractor limit.
     let shallow = format!("{}1{}", "[".repeat(100), "]".repeat(100));
     let result = analyze(&input(RevisionSide::New, "src/a.js", &shallow)).unwrap();
     assert_eq!(result.parse_status, ParseStatus::Clean);
-    // 3000 nested arrays parse cleanly (no ERROR) but exceed the extractor
-    // recursion depth limit, so the result is marked partial.
+    assert!(!result.module.partial);
+    // 3000 nested arrays parse cleanly (the root has no ERROR node) but exceed
+    // the extractor recursion depth limit, so the result is marked partial by
+    // depth alone. module.partial comes from root.has_error(), so it stays
+    // false here -- which is exactly what distinguishes depth limiting from a
+    // genuine parse error below.
     let deep = format!("{}1{}", "[".repeat(3000), "]".repeat(3000));
     let result = analyze(&input(RevisionSide::New, "src/a.js", &deep)).unwrap();
     assert_eq!(result.parse_status, ParseStatus::PartialParse);
+    assert!(
+        !result.module.partial,
+        "the deep input parses cleanly; partial must come from the depth limit, not an ERROR node"
+    );
     assert_eq!(result.module.id.kind, NodeKind::Module);
+    // A genuine syntax error is distinguishable: partial parse AND a partial
+    // module (the root carries an ERROR node).
+    let broken = "const x = ;\n";
+    let result = analyze(&input(RevisionSide::New, "src/a.js", broken)).unwrap();
+    assert_eq!(result.parse_status, ParseStatus::PartialParse);
+    assert!(
+        result.module.partial,
+        "a parse error must mark the module partial"
+    );
 }
 
 #[test]
