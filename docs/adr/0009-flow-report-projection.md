@@ -111,9 +111,12 @@ pub enum HeadlessFlowError {
   `Flow`; everything unexpected, stale, duplicated, missing, or unsupported
   maps to `Engine`. A failed enqueue maps to `Engine`; a timeout maps to
   `Engine`.
-- One private 120-second wait constant covers the headless path; it is an
-  engine option, not a CLI or environment knob. A private helper accepting
-  `Duration` makes the zero-duration timeout test deterministic.
+- One private 120-second wait constant covers the headless path, applied per
+  phase (the open wait and the analysis wait each get the full 120 seconds;
+  real work is bounded well below it by the engine's internal 30-second flow
+  deadline); it is an engine option, not a CLI or environment knob. A private
+  helper accepting `Duration` makes the zero-duration timeout test
+  deterministic.
 - The worker is shut down and joined on every return path. A failure returns
   no snapshot and no partial report.
 - `Display` and `Error` are implemented for `FlowFailureReason` and

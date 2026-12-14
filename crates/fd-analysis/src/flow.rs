@@ -88,7 +88,9 @@ pub enum UnresolvedReason {
     NoCandidateInFile,
     /// The callee node has no name (an arrow, closure, lambda, or anonymous
     /// function expression): it can only be called through a binding the
-    /// syntax tier does not track.
+    /// syntax tier does not track. An unsupported call shape with no
+    /// statically known callee lands here too, because it is equally
+    /// unreachable by name at this tier (see `resolve_site`).
     AnonymousCallee,
     /// The call shape is a boundary (computed access or an unsupported shape).
     BoundaryShape,
