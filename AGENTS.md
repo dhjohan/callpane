@@ -27,7 +27,10 @@ and reports which callables' execution flow the diff may change. The engine's
 `AnalyzeFlow` command runs the whole analysis under a private cooperative
 30-second flow deadline; local worktree entries are re-fingerprinted before
 analysis so a file whose presence, length, or mtime changed after `Open` fails
-as stale rather than being mixed with the old manifest. Each analyzed side also
+as stale rather than being mixed with the old manifest, and the local manifest
+brackets each worktree read with agreeing before/after fingerprints (bounded
+retries, then a typed build error) so an entry changing mid-build fails closed
+instead of pairing old metadata with new bytes. Each analyzed side also
 carries a code-free projection (`SideProjection`; ADR 0009): the nodes referenced
 by the raw `changed`/`impacted`/`boundaries` evidence, sorted in `NodeId` order,
 with evidence expressed as per-side indices; raw evidence stays authoritative.

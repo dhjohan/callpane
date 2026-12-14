@@ -27,6 +27,11 @@
 //! merge keeps the new path's per-side statuses and drops the old path's own
 //! entry.
 //!
+//! Every worktree read is bracketed by before/after fingerprint captures that
+//! must agree (bounded retries, then a typed build error), so an entry whose
+//! presence, length, or mtime changes mid-build fails closed instead of
+//! pairing old metadata with new bytes.
+//!
 //! Binary detection sniffs at most the first 8000 bytes: of the worktree file
 //! when present (files beyond the worktree budget are prefix-read for the
 //! sniff only, with a structured notice, and their content hash is left
@@ -76,7 +81,8 @@ pub struct LocalFileChange {
     pub language: fd_core::Language,
     /// Whether either side's content looks binary (bounded sniff).
     pub binary: bool,
-    /// The worktree fingerprint captured at manifest-build time.
+    /// The worktree fingerprint bracketing the content read at manifest-build
+    /// time: the read ran between two agreeing before/after captures.
     pub fingerprint: crate::ranges::WorktreeFingerprint,
 }
 
@@ -105,6 +111,7 @@ struct IndexEntry {
 }
 
 /// The worktree side of one path.
+#[derive(Debug)]
 enum WorktreeState {
     /// The path does not exist as a file or symlink in the worktree.
     Absent,
@@ -207,7 +214,14 @@ impl RepoContext {
                         "canonical path is not representable as a worktree path on this platform: {error:#}"
                     ),
                 })?;
-            let worktree = self.inspect_worktree(&repository, relative, &mut notices)?;
+            // The worktree read is bracketed by two fingerprint captures that
+            // must agree, so an entry that changes while it is being read
+            // fails the build closed instead of pairing old metadata with new
+            // bytes (see read_worktree_entry_bracketed).
+            let (worktree, fingerprint) =
+                self.read_worktree_entry_bracketed(&repository, relative, &mut notices, |path| {
+                    self.fingerprint(path)
+                })?;
 
             let head_side: Side = head.map(|head| (head.mode.kind(), Some(head.id)));
             let index_side: Side = stage0.map(|entry| {
@@ -256,7 +270,6 @@ impl RepoContext {
                 },
             };
             let language = language_for_path_bytes(&path);
-            let fingerprint = self.fingerprint(relative)?;
             worktree_blobs.insert(path.clone(), worktree_blob);
             entries.insert(
                 path.clone(),
@@ -391,6 +404,47 @@ impl RepoContext {
                 })
             }
         }
+    }
+
+    /// Read one worktree entry bracketed by two fingerprint captures that must
+    /// agree: the fingerprint is taken immediately before AND after the
+    /// content read, and a disagreement means the entry changed while it was
+    /// being read. The read is retried a bounded number of times; an entry
+    /// that keeps changing fails the manifest build closed with a typed error
+    /// instead of mixing two worktree states into one entry.
+    ///
+    /// The returned fingerprint is the post-read one, and the content read
+    /// happened between two agreeing captures, so the entry's metadata and
+    /// its fingerprint provably describe the same worktree state. The
+    /// `fingerprint` closure is the deterministic test seam: production
+    /// passes [`RepoContext::fingerprint`], tests pass synthetic pairs.
+    fn read_worktree_entry_bracketed(
+        &self,
+        repository: &gix::Repository,
+        relative: &Path,
+        notices: &mut Vec<Notice>,
+        fingerprint: impl Fn(&Path) -> Result<crate::ranges::WorktreeFingerprint, GitError>,
+    ) -> Result<(WorktreeState, crate::ranges::WorktreeFingerprint), GitError> {
+        /// Bounded retries: fail closed rather than mix states.
+        const MAX_READ_ATTEMPTS: usize = 3;
+        for _ in 0..MAX_READ_ATTEMPTS {
+            let notice_mark = notices.len();
+            let before = fingerprint(relative)?;
+            let state = self.inspect_worktree(repository, relative, notices)?;
+            let after = fingerprint(relative)?;
+            if !before.is_stale(&after) {
+                return Ok((state, after));
+            }
+            // The attempt's notices described a state that no longer holds;
+            // drop them so a retry does not record the same fallback twice.
+            notices.truncate(notice_mark);
+        }
+        Err(GitError::Git {
+            source: format!(
+                "worktree entry {} changed on every attempt while the manifest was being built",
+                relative.display()
+            ),
+        })
     }
 }
 
@@ -527,5 +581,116 @@ fn compare(old: Side, new: Side) -> Option<ChangeStatus> {
                 Some(ChangeStatus::Modified)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod bracket_tests {
+    use super::*;
+    use crate::ranges::WorktreeFingerprint;
+    use std::cell::Cell;
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+
+    /// A one-file fixture repository built with gix alone: fd-git production
+    /// code must never spawn a process, and the architecture guardrail scans
+    /// this file for `std::process`, so even a test fixture cannot use the
+    /// Git CLI here.
+    fn fixture_repo() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().expect("create fixture directory");
+        let root = temp.path().to_path_buf();
+        let _repository = gix::init(&root).expect("init fixture repository");
+        std::fs::write(root.join("main.ts"), "export const a = 1;\n").expect("write fixture file");
+        (temp, root)
+    }
+
+    fn fingerprint_of(length: u64) -> WorktreeFingerprint {
+        WorktreeFingerprint {
+            path: PathBuf::from("main.ts"),
+            present: true,
+            length,
+            modified: Some(SystemTime::UNIX_EPOCH),
+            content_hash: None,
+        }
+    }
+
+    fn bracketed(
+        context: &RepoContext,
+        repository: &gix::Repository,
+        fingerprint: impl Fn(&Path) -> Result<WorktreeFingerprint, GitError>,
+    ) -> (
+        Result<(WorktreeState, WorktreeFingerprint), GitError>,
+        usize,
+    ) {
+        let mut notices = Vec::new();
+        let calls = Cell::new(0);
+        let result = context.read_worktree_entry_bracketed(
+            repository,
+            Path::new("main.ts"),
+            &mut notices,
+            |path| {
+                calls.set(calls.get() + 1);
+                fingerprint(path)
+            },
+        );
+        (result, calls.get())
+    }
+
+    #[test]
+    fn an_agreeing_bracket_returns_the_entry_and_the_post_read_fingerprint() {
+        let (_temp, root) = fixture_repo();
+        let context = RepoContext::discover(&root).expect("discover fixture repository");
+        let repository = context.open().expect("open fixture repository");
+        let stable = fingerprint_of(20);
+        let (result, calls) = bracketed(&context, &repository, |_path| Ok(stable.clone()));
+        let (state, fingerprint) = result.expect("agreeing fingerprints must succeed");
+        assert!(
+            matches!(state, WorktreeState::Present { .. }),
+            "the fixture file must read as present: {state:?}"
+        );
+        assert_eq!(fingerprint, stable);
+        assert_eq!(calls, 2, "exactly one bracket: one before, one after");
+    }
+
+    #[test]
+    fn a_persistently_changing_entry_fails_closed_after_bounded_attempts() {
+        let (_temp, root) = fixture_repo();
+        let context = RepoContext::discover(&root).expect("discover fixture repository");
+        let repository = context.open().expect("open fixture repository");
+        // Alternate the fingerprint on every call, so before != after on every
+        // attempt: the entry is treated as changing throughout the build.
+        let alternating = Cell::new(0);
+        let (result, calls) = bracketed(&context, &repository, |_path| {
+            let n = alternating.get() + 1;
+            alternating.set(n);
+            Ok(fingerprint_of(if n % 2 == 1 { 20 } else { 21 }))
+        });
+        let error = result.expect_err("a persistently changing entry must fail closed");
+        match error {
+            GitError::Git { source } => assert!(
+                source.contains("changed on every attempt"),
+                "the error must say the entry kept changing: {source}"
+            ),
+            other => panic!("expected a typed Git error, got {other:?}"),
+        }
+        assert_eq!(calls, 6, "three attempts, two fingerprint captures each");
+    }
+
+    #[test]
+    fn a_transient_change_is_retried_and_then_succeeds() {
+        let (_temp, root) = fixture_repo();
+        let context = RepoContext::discover(&root).expect("discover fixture repository");
+        let repository = context.open().expect("open fixture repository");
+        // Attempt 1 disagrees (calls 1,2 differ); attempt 2 agrees (3,4).
+        let counter = Cell::new(0);
+        let (result, calls) = bracketed(&context, &repository, |_path| {
+            let n = counter.get() + 1;
+            counter.set(n);
+            Ok(fingerprint_of(if n == 2 { 21 } else { 20 }))
+        });
+        let (state, fingerprint) = result.expect("the retry must succeed once the entry settles");
+        assert!(matches!(state, WorktreeState::Present { .. }));
+        assert_eq!(fingerprint, fingerprint_of(20));
+        assert_eq!(calls, 4, "two attempts, two fingerprint captures each");
     }
 }
