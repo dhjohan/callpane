@@ -444,3 +444,42 @@ fn oversized_worktree_file_yields_a_notice_and_never_an_identical_content_claim(
             && notice.message.contains("content hash is unavailable")
     }));
 }
+
+#[test]
+fn manifest_fingerprints_bracket_their_content_read_and_stay_fresh_after_build() {
+    // The local manifest brackets every worktree read with before/after
+    // fingerprints that must agree, so an entry's stored fingerprint provably
+    // describes the same state its content was read from. On a stable tree
+    // that means no entry is stale against a fingerprint taken right after
+    // the build.
+    let fixture = Fixture::new();
+    fixture.write("keep.rs", b"k\n");
+    fixture.write("del.rs", b"d\n");
+    fixture.write("mod.rs", b"m1\n");
+    fixture.commit_all("base");
+
+    fs::remove_file(fixture.root().join("del.rs")).expect("remove fixture file");
+    fixture.write("mod.rs", b"m2\n");
+    fixture.write("new.rs", b"n\n");
+
+    let context = fixture.context();
+    let manifest = context
+        .local_manifest(None, true)
+        .expect("local manifest must build on a stable tree");
+    assert_eq!(manifest.entries.len(), 3, "deleted + modified + added");
+
+    for entry in &manifest.entries {
+        let relative =
+            Path::new(std::str::from_utf8(&entry.path).expect("fixture paths are UTF-8"));
+        let fresh = context
+            .fingerprint(relative)
+            .expect("fingerprint fixture entry");
+        assert!(
+            !entry.fingerprint.is_stale(&fresh),
+            "entry {} must be fresh immediately after the build: stored {:?}, fresh {:?}",
+            String::from_utf8_lossy(&entry.path),
+            entry.fingerprint,
+            fresh
+        );
+    }
+}
