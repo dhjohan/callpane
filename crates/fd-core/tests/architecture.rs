@@ -101,10 +101,10 @@ const ALLOWED_DEPENDENCIES: &[(&str, &[&str])] = &[
 /// process, with what each member may not even name.
 ///
 /// `fd-core` holds contracts only, so it may not name `gix::` or `tree_sitter`
-/// either. `fd-flow` is pure *syntax* analysis over supplied bytes: parsing
-/// those bytes in-process with tree-sitter is exactly what "pure" means here
-/// (no I/O, network, environment, or external process), so only real I/O is
-/// forbidden there.
+/// either. `fd-flow` and `fd-grammars` are pure *syntax* tiers over supplied
+/// bytes or registry lookups: parsing those bytes in-process with tree-sitter
+/// is exactly what "pure" means here (no I/O, network, environment, or
+/// external process), so only real I/O is forbidden there.
 const NO_IO_MEMBERS: &[(&str, &[&str])] = &[
     (
         "fd-core",
@@ -130,11 +130,22 @@ const NO_IO_MEMBERS: &[(&str, &[&str])] = &[
             "Command::new",
         ],
     ),
+    (
+        "fd-grammars",
+        &[
+            "std::fs",
+            "std::io",
+            "std::net",
+            "std::process",
+            "std::env",
+            "Command::new",
+        ],
+    ),
 ];
 
 /// Crates whose production code must never spawn an external process. Opening
 /// an untrusted repository must not execute code (ADR 0001).
-const NO_PROCESS_MEMBERS: &[&str] = &["fd-core", "fd-git", "fd-flow", "fd-analysis"];
+const NO_PROCESS_MEMBERS: &[&str] = &["fd-core", "fd-git", "fd-flow", "fd-grammars", "fd-analysis"];
 
 /// Ban on hash collections in production code: every iteration order that
 /// reaches output, layout, or statistics must be sorted.
