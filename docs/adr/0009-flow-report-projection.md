@@ -29,9 +29,12 @@ widen the contract recorded here without a new ADR.
 ### Engine projection (S10b2)
 
 - `SideOutcome::Analyzed` gains `present: bool` and `projection: SideProjection`.
-  An absent side (added or deleted file) is analyzed with `present: false`,
-  never reported as `Skipped`. Skipped stays reserved for "not analyzed, for a
-  stated reason".
+  An absent side (added or deleted file) is analyzed with `present: false`.
+  Absence is never a suppression reason: a side is `Skipped` only for a stated
+  reason (binary, oversized, unsupported language, an internal analysis
+  failure, or a diff or line-anchoring budget exceeded) - a reason that can
+  also apply to a side that happens to be absent, so an added binary file's
+  missing old side is `Skipped`, not analyzed.
 - `SideProjection { parse_status, nodes, changed, impacted, boundaries }`:
   - `nodes` is flat, role-agnostic, and sorted by the existing `NodeId` order
     (side, path, kind, byte range, ordinal). Kind rank is module < callable <
@@ -51,7 +54,13 @@ widen the contract recorded here without a new ADR.
   reason }` mirror the raw shapes with indices in place of `NodeId`s.
 - `FileImpact` carries `old_path: Option<Vec<u8>>` so renames preserve the old
   path. Old-side projected nodes use the rename-source path because their byte
-  ranges apply to those bytes.
+  ranges apply to those bytes. Rename detection is the exact-blob rule in both
+  manifests, so a renamed entry's two sides are byte-identical: a pure rename
+  of analyzable content discloses no execution-flow change, and both of its
+  projections are empty (a stated suppression can instead leave both sides
+  `Skipped`, with no projection to be empty). Consumers that need path
+  propagation read the node's own path: `project_side` carries it, and the
+  partial-parse warning names the parsed side's path.
 - The projection is built from the same result object and the same impact
   report the raw fields carry, in one pass. A referenced id missing from that
   same result is a terminal `FlowFailureReason::Read` (defensive; unreachable
@@ -61,9 +70,11 @@ widen the contract recorded here without a new ADR.
   reorder `nodes`.
 - An analyzed side with a partial parse emits exactly one warning:
   `{path} ({side}): parsed partially; nodes in error subtrees or beyond the
-  extraction depth limit are omitted`. `{path}` is the path of the side that
-  was actually parsed (the rename source for an old side). A skipped side
-  receives no partial notice.
+  extraction depth limit are omitted`. In THIS notice `{path}` is the path of
+  the side that was actually parsed (the rename source for an old side) and
+  `{side}` is `old` or `new`; every other engine flow notice names the manifest
+  entry path and carries no side marker. A skipped side receives no partial
+  notice.
 - Engine flow notices render paths through one lossless helper: valid UTF-8 is
   unchanged; invalid UTF-8 is explicitly marked and carries its exact
   lowercase-hex bytes. Nothing is silently lossy.
