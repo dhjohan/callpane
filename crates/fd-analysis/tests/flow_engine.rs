@@ -1217,29 +1217,71 @@ fn absent_sides_are_analyzed_with_present_false() {
     let report = flow_ready(&events)[0];
 
     let added = file_report(report, b"added.ts");
-    assert!(matches!(
-        &added.old,
-        SideOutcome::Analyzed { present: false, .. }
-    ));
+    let SideOutcome::Analyzed {
+        present: added_old_present,
+        changed: added_old_changed,
+        impacted: added_old_impacted,
+        boundaries: added_old_boundaries,
+        projection: added_old_projection,
+        ..
+    } = &added.old
+    else {
+        panic!("an added file's old side must be analyzed: {added:?}");
+    };
+    assert!(
+        !added_old_present,
+        "the added file's old side is absent: {added:?}"
+    );
+    assert!(
+        added_old_changed.is_empty()
+            && added_old_impacted.is_empty()
+            && added_old_boundaries.is_empty(),
+        "an absent side carries no evidence at all: {added:?}"
+    );
+    assert!(
+        added_old_projection.nodes.is_empty(),
+        "an absent side projects no nodes: {added:?}"
+    );
     assert!(matches!(
         &added.new,
         SideOutcome::Analyzed { present: true, .. }
     ));
 
     let gone = file_report(report, b"gone.ts");
+    let SideOutcome::Analyzed {
+        present: gone_new_present,
+        changed: gone_new_changed,
+        impacted: gone_new_impacted,
+        boundaries: gone_new_boundaries,
+        projection: gone_new_projection,
+        ..
+    } = &gone.new
+    else {
+        panic!("a deleted file's new side must be analyzed: {gone:?}");
+    };
+    assert!(
+        !gone_new_present,
+        "the deleted file's new side is absent: {gone:?}"
+    );
+    assert!(
+        gone_new_changed.is_empty()
+            && gone_new_impacted.is_empty()
+            && gone_new_boundaries.is_empty(),
+        "an absent side carries no evidence at all: {gone:?}"
+    );
+    assert!(
+        gone_new_projection.nodes.is_empty(),
+        "an absent side projects no nodes: {gone:?}"
+    );
     assert!(matches!(
         &gone.old,
         SideOutcome::Analyzed { present: true, .. }
-    ));
-    assert!(matches!(
-        &gone.new,
-        SideOutcome::Analyzed { present: false, .. }
     ));
     handle.shutdown();
 }
 
 #[test]
-fn a_rename_carries_old_path_and_side_specific_node_paths() {
+fn an_exact_blob_rename_carries_old_path_and_no_flow_evidence() {
     let fixture = Fixture::new();
     fixture.write("old_name.ts", "export const keep = 1;\n");
     let from = fixture.commit_all("c1");
@@ -1264,20 +1306,192 @@ fn a_rename_carries_old_path_and_side_specific_node_paths() {
     assert_eq!(file.status, ChangeStatus::Renamed);
     assert_eq!(file.old_path.as_deref(), Some(b"old_name.ts".as_slice()));
 
-    for (outcome, expected_path) in [
-        (&file.old, b"old_name.ts".as_slice()),
-        (&file.new, b"new_name.ts".as_slice()),
-    ] {
-        let SideOutcome::Analyzed { projection, .. } = outcome else {
-            panic!("both sides of a rename must be analyzed: {outcome:?}");
+    // Rename detection is the exact-blob rule, so both sides hold identical
+    // bytes: the changed ranges are empty, the seed is empty, and the
+    // projection is empty on both sides. Pinning that is load-bearing - a
+    // pure rename discloses no execution-flow change, and a projection with a
+    // wrong side path could not be caught by iterating these empty tables.
+    // The rename-source path on non-empty evidence is covered by
+    // `projection_tests::a_renamed_old_side_projects_the_rename_source_path_and_node_order`
+    // and, end to end, by
+    // `a_partially_parsed_rename_names_the_rename_source_on_the_old_side`.
+    for (outcome, side) in [(&file.old, "old"), (&file.new, "new")] {
+        let SideOutcome::Analyzed {
+            changed,
+            impacted,
+            boundaries,
+            projection,
+            ..
+        } = outcome
+        else {
+            panic!("both sides of a rename must be analyzed: {file:?}");
         };
-        for node in &projection.nodes {
-            assert_eq!(
-                node.path, expected_path,
-                "a projected node must carry its own side's path: {node:?}"
-            );
-        }
+        assert!(changed.is_empty(), "{side} side changed nothing: {file:?}");
+        assert!(
+            impacted.is_empty(),
+            "{side} side impacted nothing: {file:?}"
+        );
+        assert!(
+            boundaries.is_empty(),
+            "{side} side had no boundaries: {file:?}"
+        );
+        assert!(
+            projection.nodes.is_empty(),
+            "{side} side projected no nodes: {file:?}"
+        );
     }
+    handle.shutdown();
+}
+
+#[test]
+fn a_local_rename_carries_old_path_and_analyzes_both_sides() {
+    // Local rename detection is the exact-blob rule too: the new path's
+    // worktree blob must equal the BASE's blob at the deleted path. So a
+    // rename entry's two sides are always byte-identical, and the analysis
+    // therefore finds nothing to report - documented here so the empty
+    // evidence below reads as the invariant it is, not an accident.
+    let fixture = Fixture::new();
+    fixture.write("a.ts", "function f() {\n  return 1;\n}\n");
+    let base = fixture.commit_all("c1");
+    git(fixture.root(), &["mv", "a.ts", "b.ts"]);
+
+    let handle = spawn(fixture.root());
+    handle.send(EngineCommand::Open {
+        target: DiffTarget::Local {
+            base_commit: Some(base),
+            include_untracked: true,
+        },
+        generation: 1,
+    });
+    let events = drain_until(&handle, is_opened, 4000);
+    assert!(
+        is_opened(&events),
+        "the local session must open: {events:?}"
+    );
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    let file = file_report(report, b"b.ts");
+    assert_eq!(file.status, ChangeStatus::Renamed);
+    assert_eq!(
+        file.old_path.as_deref(),
+        Some(b"a.ts".as_slice()),
+        "the rename source survives into the analysis: {file:?}"
+    );
+
+    for (outcome, side) in [(&file.old, "old"), (&file.new, "new")] {
+        let SideOutcome::Analyzed {
+            present,
+            changed,
+            impacted,
+            boundaries,
+            projection,
+            ..
+        } = outcome
+        else {
+            panic!("both sides of a rename must be analyzed: {file:?}");
+        };
+        assert!(present, "{side} side is present: {file:?}");
+        assert!(changed.is_empty(), "{side} side changed nothing: {file:?}");
+        assert!(
+            impacted.is_empty(),
+            "{side} side impacted nothing: {file:?}"
+        );
+        assert!(
+            boundaries.is_empty(),
+            "{side} side had no boundaries: {file:?}"
+        );
+        assert!(
+            projection.nodes.is_empty(),
+            "{side} side projected no nodes: {file:?}"
+        );
+    }
+    handle.shutdown();
+}
+
+#[test]
+fn a_partially_parsed_rename_names_the_rename_source_on_the_old_side() {
+    // A rename of content that does not parse is the one end-to-end shape
+    // where a rename carries analyzable output: the exact-blob rule keeps
+    // both sides identical (so the seed and the projections stay empty), but
+    // BOTH sides parse partially, and each side's warning must name the bytes
+    // that side actually parsed - the rename source on the old side and the
+    // new path on the new side. That makes it the only end-to-end observable
+    // of an old side's rename-source path, since an exact-blob rename can
+    // never have non-empty projections.
+    let fixture = Fixture::new();
+    fixture.write("broken.ts", "const broken = ;\n");
+    let from = fixture.commit_all("c1");
+    git(fixture.root(), &["mv", "broken.ts", "gone.ts"]);
+    let to = fixture.commit_all("c2");
+
+    let handle = spawn(fixture.root());
+    handle.send(EngineCommand::Open {
+        target: DiffTarget::Range { from, to },
+        generation: 1,
+    });
+    let events = drain_until(&handle, is_opened, 4000);
+    assert!(
+        is_opened(&events),
+        "the range session must open: {events:?}"
+    );
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    let file = file_report(report, b"gone.ts");
+    assert_eq!(file.status, ChangeStatus::Renamed);
+    assert_eq!(file.old_path.as_deref(), Some(b"broken.ts".as_slice()));
+
+    for (outcome, side) in [(&file.old, "old"), (&file.new, "new")] {
+        let SideOutcome::Analyzed {
+            parse_status,
+            changed,
+            impacted,
+            boundaries,
+            projection,
+            ..
+        } = outcome
+        else {
+            panic!("a renamed broken file must still be analyzed: {file:?}");
+        };
+        assert_eq!(*parse_status, fd_flow::ParseStatus::PartialParse, "{side}");
+        assert_eq!(projection.parse_status, "partialParse", "{side}");
+        assert!(changed.is_empty(), "{side} side changed nothing: {file:?}");
+        assert!(
+            impacted.is_empty(),
+            "{side} side impacted nothing: {file:?}"
+        );
+        assert!(
+            boundaries.is_empty(),
+            "{side} side had no boundaries: {file:?}"
+        );
+        assert!(
+            projection.nodes.is_empty(),
+            "{side} side projected no nodes: {file:?}"
+        );
+    }
+
+    let partial_notices: Vec<&str> = report
+        .notices
+        .iter()
+        .filter(|notice| notice.message.contains("parsed partially"))
+        .map(|notice| notice.message.as_str())
+        .collect();
+    assert_eq!(
+        partial_notices.len(),
+        2,
+        "one warning per analyzed side: {report:?}"
+    );
+    assert_eq!(
+        partial_notices[0],
+        "broken.ts (old): parsed partially; nodes in error subtrees or beyond the extraction depth limit are omitted"
+    );
+    assert_eq!(
+        partial_notices[1],
+        "gone.ts (new): parsed partially; nodes in error subtrees or beyond the extraction depth limit are omitted"
+    );
     handle.shutdown();
 }
 
@@ -1325,13 +1539,62 @@ fn a_partial_parse_emits_one_warning_and_still_analyzes() {
         "exactly one partial-parse notice: {report:?}"
     );
     assert_eq!(partial_notices[0].level, NoticeLevel::Warning);
-    assert!(
-        partial_notices[0].message.contains("broken.ts"),
-        "the notice names the file: {partial_notices:?}"
+    // The contract pins an exact string, not a substring.
+    assert_eq!(
+        partial_notices[0].message,
+        "broken.ts (new): parsed partially; nodes in error subtrees or beyond the extraction depth limit are omitted",
+        "the notice text must match the contract verbatim: {partial_notices:?}"
     );
-    assert!(
-        partial_notices[0].message.contains("(new)"),
-        "the notice names the side: {partial_notices:?}"
+    handle.shutdown();
+}
+
+#[test]
+fn partially_parsed_old_and_new_sides_each_emit_one_exact_warning() {
+    let fixture = Fixture::new();
+    // The committed content is itself broken, so BOTH sides of the diff
+    // recover from ERROR nodes and both must disclose it, each with its own
+    // side marker.
+    fixture.write("broken.ts", "const broken = ;\n");
+    fixture.commit_all("c1");
+    fixture.write("broken.ts", "const broken2 = ;\n");
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    let file = file_report(report, b"broken.ts");
+    for (outcome, side) in [(&file.old, "old"), (&file.new, "new")] {
+        let SideOutcome::Analyzed {
+            parse_status,
+            projection,
+            ..
+        } = outcome
+        else {
+            panic!("a partially parsed side must still be analyzed: {file:?}");
+        };
+        assert_eq!(*parse_status, fd_flow::ParseStatus::PartialParse, "{side}");
+        assert_eq!(projection.parse_status, "partialParse", "{side}");
+    }
+
+    let partial_notices: Vec<&str> = report
+        .notices
+        .iter()
+        .filter(|notice| notice.message.contains("parsed partially"))
+        .map(|notice| notice.message.as_str())
+        .collect();
+    assert_eq!(
+        partial_notices.len(),
+        2,
+        "one warning per analyzed side, never one per file: {report:?}"
+    );
+    assert_eq!(
+        partial_notices[0],
+        "broken.ts (old): parsed partially; nodes in error subtrees or beyond the extraction depth limit are omitted"
+    );
+    assert_eq!(
+        partial_notices[1],
+        "broken.ts (new): parsed partially; nodes in error subtrees or beyond the extraction depth limit are omitted"
     );
     handle.shutdown();
 }

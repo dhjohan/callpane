@@ -222,8 +222,8 @@ pub enum SideOutcome {
         projection: crate::projection::SideProjection,
     },
     /// The side was not analyzed, for a stated reason (binary, oversized,
-    /// unsupported language, or an internal analysis failure). Absent sides
-    /// are analyzed with `present: false`, never reported here.
+    /// unsupported language, or an internal analysis failure). Absence alone is
+    /// never a reason here: an absent side is analyzed with `present: false`.
     Skipped {
         /// Why this side was not analyzed.
         suppression: RevisionSuppression,
@@ -1378,6 +1378,12 @@ fn analyze_side(
     };
     let result = match fd_flow::analyze(&RevisionAnalysisInput {
         side,
+        // The input path is the path of the bytes being parsed (the rename
+        // source for an old side), because fd-flow stamps it into every node
+        // id the projection later carries. Its only observable consequence is
+        // a projected node path, and an exact-blob rename's projections are
+        // always empty, so that link is pinned by the unit contract in
+        // `projection_tests` rather than end to end.
         path: side_path.to_vec(),
         language,
         bytes,

@@ -78,7 +78,7 @@ pub struct ProjectedNode {
 }
 
 /// Parse status label used by the headless wire.
-pub(crate) fn parse_status_label(status: ParseStatus) -> &'static str {
+fn parse_status_label(status: ParseStatus) -> &'static str {
     match status {
         ParseStatus::Clean => "clean",
         ParseStatus::PartialParse => "partialParse",
@@ -86,7 +86,7 @@ pub(crate) fn parse_status_label(status: ParseStatus) -> &'static str {
 }
 
 /// Truth-level label used by the headless wire.
-pub(crate) fn truth_level_label(level: TruthLevel) -> &'static str {
+fn truth_level_label(level: TruthLevel) -> &'static str {
     match level {
         TruthLevel::PossibleCall => "possibleCall",
         TruthLevel::Ambiguous => "ambiguous",
@@ -95,7 +95,7 @@ pub(crate) fn truth_level_label(level: TruthLevel) -> &'static str {
 }
 
 /// Unresolved-reason label used by the headless wire.
-pub(crate) fn unresolved_reason_label(reason: UnresolvedReason) -> &'static str {
+fn unresolved_reason_label(reason: UnresolvedReason) -> &'static str {
     match reason {
         UnresolvedReason::NoCandidateInFile => "noCandidateInFile",
         UnresolvedReason::AnonymousCallee => "anonymousCallee",
@@ -274,19 +274,18 @@ pub(crate) fn project_side(
     if candidates.len() != referenced.len() {
         return Err(failure(
             failure_path,
-            "could not account for every referenced node",
+            "found a different number of nodes than the referenced set holds",
         ));
     }
 
-    let nodes = candidates
-        .iter()
-        .map(|(_, node)| node.clone())
-        .collect::<Vec<_>>();
-    let index: BTreeMap<NodeId, usize> = candidates
-        .into_iter()
-        .enumerate()
-        .map(|(index, (id, _))| (id, index))
-        .collect();
+    // One pass builds both the node table and the id -> position map, so no
+    // node is cloned twice.
+    let mut nodes = Vec::with_capacity(candidates.len());
+    let mut index = BTreeMap::new();
+    for (position, (id, node)) in candidates.into_iter().enumerate() {
+        index.insert(id, position);
+        nodes.push(node);
+    }
 
     let changed = changed
         .iter()
@@ -324,4 +323,189 @@ pub(crate) fn project_side(
         impacted,
         boundaries,
     })
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::display_path;
+
+    #[test]
+    fn a_valid_utf8_path_is_rendered_unchanged() {
+        assert_eq!(
+            display_path(b"crates/fd-analysis/src/lib.rs"),
+            "crates/fd-analysis/src/lib.rs"
+        );
+    }
+
+    #[test]
+    fn an_invalid_utf8_path_is_marked_and_hex_encoded() {
+        // 0xff is never valid UTF-8. The message must mark the loss and carry the
+        // exact lowercase hex of every byte so nothing is silently replaced
+        // (invariant 5). The full string is pinned, not a substring.
+        let rendered = display_path(b"brok\xffen");
+        assert_eq!(rendered, "brok\u{FFFD}en (non-UTF-8; hex: 62726f6bff656e)");
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::{SideProjection, project_side};
+    use crate::flow::{ImpactBoundary, Impacted, TruthLevel, UnresolvedReason};
+    use fd_core::RevisionSide;
+    use fd_flow::{
+        CallKind, CallSite, Callable, CallableKind, NodeId, NodeKind, ParseStatus,
+        RevisionAnalysisResult, RevisionSide as FlowSide,
+    };
+
+    fn node_id(
+        side: FlowSide,
+        path: &[u8],
+        kind: NodeKind,
+        start: usize,
+        end: usize,
+        ordinal: u32,
+    ) -> NodeId {
+        NodeId {
+            side,
+            path: path.to_vec(),
+            kind,
+            byte_range: start..end,
+            ordinal,
+        }
+    }
+
+    /// One analyzed side with the rename-source path `a.ts` on the OLD side,
+    /// carrying every node role the projection can hold: the changed module
+    /// container, two changed callables whose VECTOR order is not NodeId order
+    /// (the closure is listed first), a call site in an impact chain, and one
+    /// unresolved boundary site.
+    fn old_side_result() -> RevisionAnalysisResult {
+        RevisionAnalysisResult {
+            parse_status: ParseStatus::PartialParse,
+            module: Callable {
+                id: node_id(FlowSide::Old, b"a.ts", NodeKind::Module, 0, 40, 0),
+                kind: CallableKind::Function,
+                name: None,
+                changed: true,
+                partial: true,
+            },
+            callables: vec![
+                Callable {
+                    id: node_id(
+                        FlowSide::Old,
+                        b"a.ts",
+                        NodeKind::Callable(CallableKind::Closure),
+                        20,
+                        36,
+                        0,
+                    ),
+                    kind: CallableKind::Closure,
+                    name: Some("z".to_owned()),
+                    changed: true,
+                    partial: false,
+                },
+                Callable {
+                    id: node_id(
+                        FlowSide::Old,
+                        b"a.ts",
+                        NodeKind::Callable(CallableKind::Function),
+                        0,
+                        16,
+                        0,
+                    ),
+                    kind: CallableKind::Function,
+                    name: Some("f".to_owned()),
+                    changed: true,
+                    partial: false,
+                },
+            ],
+            callsites: vec![CallSite {
+                id: node_id(
+                    FlowSide::Old,
+                    b"a.ts",
+                    NodeKind::Call(CallKind::ThisMethod),
+                    10,
+                    15,
+                    0,
+                ),
+                kind: CallKind::ThisMethod,
+                callee: Some("m".to_owned()),
+                changed: true,
+                partial: false,
+            }],
+            suppression: None,
+        }
+    }
+
+    #[test]
+    fn a_renamed_old_side_projects_the_rename_source_path_and_node_order() {
+        // `b"b.ts"` is the entry's new path, which the projection must ignore:
+        // the projected path comes from each node's own id, and for an old
+        // side analyzed at a rename source that is `b"a.ts"`.
+        let result = old_side_result();
+        let changed = vec![
+            result.module.id.clone(),
+            result.callables[0].id.clone(),
+            result.callables[1].id.clone(),
+        ];
+        let impacted = vec![Impacted {
+            callable: result.callables[1].id.clone(),
+            via: vec![
+                result.callsites[0].id.clone(),
+                result.callables[1].id.clone(),
+            ],
+        }];
+        let boundaries = vec![ImpactBoundary {
+            site: result.callsites[0].id.clone(),
+            level: TruthLevel::Unresolved,
+            reason: Some(UnresolvedReason::ReceiverUntyped),
+        }];
+
+        let projection: SideProjection =
+            project_side(&result, b"b.ts", &changed, &impacted, &boundaries)
+                .expect("a projection of its own result cannot fail");
+
+        // The engine analyzes an old side at the rename-source path, so every
+        // projected node must carry that path, never the entry's new path.
+        assert_eq!(projection.nodes.len(), 4, "{projection:?}");
+        for node in &projection.nodes {
+            assert_eq!(
+                node.path,
+                b"a.ts".as_slice(),
+                "an old-side node keeps the rename-source path: {node:?}"
+            );
+            assert_eq!(node.side, RevisionSide::Old, "{node:?}");
+        }
+        assert_eq!(projection.parse_status, "partialParse");
+
+        // Node order is NodeId order, which the vector order above does NOT
+        // provide: module, then the function callable, then the closure
+        // callable, then the call site.
+        assert_eq!(projection.nodes[0].kind, "module");
+        assert!(projection.nodes[0].callable_kind.is_none());
+        assert!(projection.nodes[0].partial, "the module is error-recovered");
+        assert_eq!(projection.nodes[1].kind, "callable");
+        assert_eq!(projection.nodes[1].callable_kind, Some("function"));
+        assert_eq!(projection.nodes[1].name.as_deref(), Some("f"));
+        assert_eq!(projection.nodes[2].kind, "callable");
+        assert_eq!(projection.nodes[2].callable_kind, Some("closure"));
+        assert_eq!(projection.nodes[2].name.as_deref(), Some("z"));
+        assert_eq!(projection.nodes[3].kind, "call");
+        assert_eq!(projection.nodes[3].call_kind, Some("thisMethod"));
+        assert_eq!(projection.nodes[3].callee.as_deref(), Some("m"));
+
+        // Every raw id resolves through exactly the slot the projection picked.
+        assert_eq!(projection.changed, vec![0, 2, 1]);
+        assert_eq!(projection.impacted.len(), 1);
+        assert_eq!(projection.impacted[0].callable, 1);
+        assert_eq!(projection.impacted[0].via, vec![3, 1]);
+        assert_eq!(projection.boundaries.len(), 1);
+        assert_eq!(projection.boundaries[0].site, 3);
+        assert_eq!(projection.boundaries[0].level, "unresolved");
+        assert_eq!(
+            projection.boundaries[0].reason,
+            Some("receiverUntyped"),
+            "the reason label survives"
+        );
+    }
 }
