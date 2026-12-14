@@ -14,6 +14,8 @@
 //! 3. Progress events are informational and are ignored by validation; the
 //!    snapshot returned is the one carried by `SessionOpened`, never a second
 //!    manifest read.
+//! 4. An event from any generation other than 0 is stale and fails the whole
+//!    read as [`HeadlessFlowError::Engine`], never as an answer.
 //!
 //! The I/O and the validation are separate on purpose. [`run_headless`],
 //! [`wait_for_events`], and the two `validate_*` functions perform all side
@@ -44,6 +46,11 @@ use crate::{EngineCommand, EngineHandle, EngineUiEvent, FileImpactReport, FlowFa
 /// because a cold analysis can legitimately take seconds; it exists so a
 /// wedged worker is a typed [`HeadlessFlowError::Engine`], never a hang.
 const HEADLESS_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The only generation a headless read ever uses (ADR 0009): a one-shot read
+/// has no session generations, so every command is generation 0 and every
+/// event from any other generation is stale.
+const HEADLESS_GENERATION: u64 = 0;
 
 /// How often the bounded wait polls the event queue.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -157,7 +164,7 @@ fn drive_headless(
 ) -> Result<HeadlessFlow, HeadlessFlowError> {
     let open = EngineCommand::Open {
         target: target.clone(),
-        generation: 0,
+        generation: HEADLESS_GENERATION,
     };
     if !handle.send(open) {
         return Err(HeadlessFlowError::Engine {
@@ -166,7 +173,9 @@ fn drive_headless(
     }
     let opening = wait_for_events(handle, wait);
     let snapshot = validate_open_events(&opening)?;
-    let analyze = EngineCommand::AnalyzeFlow { generation: 0 };
+    let analyze = EngineCommand::AnalyzeFlow {
+        generation: HEADLESS_GENERATION,
+    };
     if !handle.send(analyze) {
         return Err(HeadlessFlowError::Engine {
             reason: "the AnalyzeFlow command was dropped before the engine could process it"
@@ -209,10 +218,10 @@ fn wait_for_events(handle: &EngineHandle, wait: Duration) -> Vec<EngineUiEvent> 
 ///
 /// Exactly one `SessionOpened` is permitted and it is the only success.
 /// `OpenFailed` maps to [`HeadlessFlowError::Open`] (or [`HeadlessFlowError::Engine`]
-/// if it arrives after a session, which is not a legal opening). Anything
-/// else -- a flow or selection event before the session exists, a duplicate
-/// session, a shutdown, or nothing at all -- is an engine failure, never a
-/// session.
+/// if it arrives after a session or from a stale generation, neither of which
+/// is a legal opening). Anything else -- a flow or selection event before the
+/// session exists, a duplicate session, a shutdown, or nothing at all -- is an
+/// engine failure, never a session.
 fn validate_open_events(
     events: &[EngineUiEvent],
 ) -> Result<Arc<EngineSessionSnapshot>, HeadlessFlowError> {
@@ -221,6 +230,9 @@ fn validate_open_events(
         match event {
             EngineUiEvent::ProgressChanged(_) => {}
             EngineUiEvent::SessionOpened(snapshot) => {
+                if let Some(stale) = stale_generation(snapshot.generation) {
+                    return Err(stale);
+                }
                 if opened.is_some() {
                     return Err(HeadlessFlowError::Engine {
                         reason: "the engine delivered more than one SessionOpened".to_owned(),
@@ -228,7 +240,10 @@ fn validate_open_events(
                 }
                 opened = Some(Arc::clone(snapshot));
             }
-            EngineUiEvent::OpenFailed { reason, .. } => {
+            EngineUiEvent::OpenFailed { generation, reason } => {
+                if let Some(stale) = stale_generation(*generation) {
+                    return Err(stale);
+                }
                 if opened.is_some() {
                     return Err(HeadlessFlowError::Engine {
                         reason: "the engine delivered an OpenFailed after the session opened"
@@ -260,8 +275,8 @@ fn validate_open_events(
 /// The session has already opened (its events were drained by the previous
 /// wait), so exactly one terminal event is permitted: the report
 /// (`FlowReady`) or the analysis failure (`FlowFailed`, preserved as
-/// [`HeadlessFlowError::Flow`]). A duplicated terminal event, or any other
-/// event, is an engine failure; so is silence.
+/// [`HeadlessFlowError::Flow`]). A duplicated terminal event, a stale
+/// generation, or any other event is an engine failure; so is silence.
 fn validate_flow_events(
     events: &[EngineUiEvent],
 ) -> Result<Arc<FileImpactReport>, HeadlessFlowError> {
@@ -270,13 +285,22 @@ fn validate_flow_events(
     for event in events {
         match event {
             EngineUiEvent::ProgressChanged(_) => {}
-            EngineUiEvent::FlowReady { report: ready, .. } => {
+            EngineUiEvent::FlowReady {
+                generation,
+                report: ready,
+            } => {
+                if let Some(stale) = stale_generation(*generation) {
+                    return Err(stale);
+                }
                 if report.is_some() || failure.is_some() {
                     return Err(duplicated_terminal());
                 }
                 report = Some(Arc::clone(ready));
             }
-            EngineUiEvent::FlowFailed { reason, .. } => {
+            EngineUiEvent::FlowFailed { generation, reason } => {
+                if let Some(stale) = stale_generation(*generation) {
+                    return Err(stale);
+                }
                 if report.is_some() || failure.is_some() {
                     return Err(duplicated_terminal());
                 }
@@ -298,6 +322,16 @@ fn validate_flow_events(
     report.ok_or_else(|| HeadlessFlowError::Engine {
         reason: "the engine delivered no terminal flow event for the analysis it was asked to run"
             .to_owned(),
+    })
+}
+
+/// Reject an event from a generation the headless read never used: a stale
+/// event is an engine failure, never an answer (ADR 0009).
+fn stale_generation(generation: u64) -> Option<HeadlessFlowError> {
+    (generation != HEADLESS_GENERATION).then(|| HeadlessFlowError::Engine {
+        reason: format!(
+            "the engine delivered an event for generation {generation}; a headless read only uses generation {HEADLESS_GENERATION}"
+        ),
     })
 }
 
@@ -345,10 +379,14 @@ mod headless_tests {
     }
 
     fn snapshot() -> Arc<EngineSessionSnapshot> {
+        snapshot_with_generation(0)
+    }
+
+    fn snapshot_with_generation(generation: u64) -> Arc<EngineSessionSnapshot> {
         Arc::new(EngineSessionSnapshot {
             repo_path: PathBuf::from("/tmp/callpane-fixture"),
             target: local_target(),
-            generation: 0,
+            generation,
             manifest: Arc::new(SessionManifest::Local(LocalManifest {
                 base: null_oid(),
                 entries: Vec::new(),
@@ -378,24 +416,33 @@ mod headless_tests {
     }
 
     fn open_failed(reason: &str) -> EngineUiEvent {
+        open_failed_at(0, reason)
+    }
+
+    fn open_failed_at(generation: u64, reason: &str) -> EngineUiEvent {
         EngineUiEvent::OpenFailed {
-            generation: 0,
+            generation,
             reason: reason.to_owned(),
         }
     }
 
     fn flow_ready(report: &Arc<FileImpactReport>) -> EngineUiEvent {
+        flow_ready_at(0, report)
+    }
+
+    fn flow_ready_at(generation: u64, report: &Arc<FileImpactReport>) -> EngineUiEvent {
         EngineUiEvent::FlowReady {
-            generation: 0,
+            generation,
             report: Arc::clone(report),
         }
     }
 
     fn flow_failed(reason: FlowFailureReason) -> EngineUiEvent {
-        EngineUiEvent::FlowFailed {
-            generation: 0,
-            reason,
-        }
+        flow_failed_at(0, reason)
+    }
+
+    fn flow_failed_at(generation: u64, reason: FlowFailureReason) -> EngineUiEvent {
+        EngineUiEvent::FlowFailed { generation, reason }
     }
 
     fn source_view_ready() -> EngineUiEvent {
@@ -525,6 +572,37 @@ mod headless_tests {
             reason.contains("no SessionOpened"),
             "silence is an engine failure, not an empty session: {reason}"
         );
+    }
+
+    #[test]
+    fn a_session_opened_from_a_stale_generation_is_an_engine_failure() {
+        let stale = snapshot_with_generation(7);
+        let reason = engine_error(validate_open_events(&[session_opened(&stale)]));
+        assert!(
+            reason.contains("generation 7") && reason.contains("only uses generation 0"),
+            "a stale-generation session event is an engine failure: {reason}"
+        );
+    }
+
+    #[test]
+    fn an_open_failure_from_a_stale_generation_is_an_engine_failure_not_open() {
+        let reason = engine_error(validate_open_events(&[open_failed_at(5, "late failure")]));
+        assert!(
+            reason.contains("generation 5"),
+            "a stale-generation open failure must not be mistaken for this read's open: {reason}"
+        );
+    }
+
+    #[test]
+    fn a_stale_generation_terminal_is_an_engine_failure_not_flow() {
+        let report = report();
+        for event in [flow_ready_at(3, &report), flow_failed_at(3, stale_reason())] {
+            let reason = engine_error_on_flow(validate_flow_events(&[event]));
+            assert!(
+                reason.contains("generation 3"),
+                "a stale-generation terminal event is an engine failure: {reason}"
+            );
+        }
     }
 
     #[test]
