@@ -33,9 +33,13 @@ by the raw `changed`/`impacted`/`boundaries` evidence, sorted in `NodeId` order,
 with evidence expressed as per-side indices; raw evidence stays authoritative.
 `FileImpact::old_path` preserves rename sources, and an absent side is analyzed
 with `present: false` (absence is never a suppression reason; a side is skipped
-only for a stated one). Content hashing lands
-with the cache slice. Cross-file resolution and binding/constructor modelling
-are next.
+only for a stated one). The headless driver `fd_analysis::headless::analyze_flow_headless`
+(S10b3, ADR 0009) runs one worker per read -- `Open { generation: 0 }` then
+`AnalyzeFlow`, exactly one `SessionOpened` then one terminal event, progress
+ignored, a private 120-second wait, and worker shutdown on every return path;
+a failure carries no snapshot and no partial report. Content hashing lands
+with the cache slice. The `flow` CLI (S10b4) and cross-file resolution and
+binding/constructor modelling are next.
 
 Dependency direction and the workspace's architectural rules are now enforced by
 tests, not only by review: `crates/fd-core/tests/architecture.rs` (workspace

@@ -32,8 +32,10 @@
 )]
 
 pub mod flow;
+pub mod headless;
 pub mod projection;
 
+use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -201,6 +203,28 @@ pub enum FlowFailureReason {
         path: Vec<u8>,
     },
 }
+
+impl fmt::Display for FlowFailureReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated { reason } => write!(f, "the flow analysis was truncated: {reason}"),
+            Self::Read { path, reason } => {
+                write!(
+                    f,
+                    "could not read {}: {reason}",
+                    crate::projection::display_path(path)
+                )
+            }
+            Self::Stale { path } => write!(
+                f,
+                "{} changed after the manifest was opened; reopen the analysis",
+                crate::projection::display_path(path)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for FlowFailureReason {}
 
 /// One side of one analyzed file: what was analyzed, or why it was not.
 #[derive(Debug, Clone, PartialEq, Eq)]
