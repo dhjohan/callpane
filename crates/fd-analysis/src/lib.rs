@@ -221,8 +221,9 @@ pub enum SideOutcome {
         /// Code-free evidence and node metadata for headless consumers.
         projection: crate::projection::SideProjection,
     },
-    /// The side was not analyzed, for a stated reason (absent content,
-    /// binary, oversized, unsupported language, unreadable).
+    /// The side was not analyzed, for a stated reason (binary, oversized,
+    /// unsupported language, or an internal analysis failure). Absent sides
+    /// are analyzed with `present: false`, never reported here.
     Skipped {
         /// Why this side was not analyzed.
         suppression: RevisionSuppression,
@@ -1431,10 +1432,13 @@ fn analyze_side(
             FlowSide::Old => "old",
             FlowSide::New => "new",
         };
+        // The notice names the bytes actually parsed (the rename source for
+        // an old side), not the manifest entry's new path.
+        let side_path_label = crate::projection::display_path(side_path);
         notices.push(Notice {
             level: NoticeLevel::Warning,
             message: format!(
-                "{label} ({side_label}): parsed partially; nodes in error subtrees or beyond the extraction depth limit are omitted"
+                "{side_path_label} ({side_label}): parsed partially; nodes in error subtrees or beyond the extraction depth limit are omitted"
             ),
         });
     }
@@ -1447,7 +1451,7 @@ fn analyze_side(
             // are local to one file side; the raw NodeIds stay authoritative.
             let projection = crate::projection::project_side(
                 &result,
-                entry_path,
+                side_path,
                 &report.changed,
                 &report.impacted,
                 &report.boundaries,

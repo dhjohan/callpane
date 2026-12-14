@@ -235,6 +235,11 @@ fn node_index(
 }
 
 /// Build the deterministic, referenced-only projection for one analyzed side.
+///
+/// Every referenced id must come from `result` (the same object the
+/// impact report was built from), so the `Read` failure below is
+/// unreachable by construction: it is the defensive edge for a future
+/// refactor that breaks that invariant, not an expected outcome.
 pub(crate) fn project_side(
     result: &RevisionAnalysisResult,
     failure_path: &[u8],

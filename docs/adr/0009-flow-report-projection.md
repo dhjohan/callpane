@@ -26,7 +26,7 @@ widen the contract recorded here without a new ADR.
 
 ## Decision
 
-## Engine projection (S10b2)
+### Engine projection (S10b2)
 
 - `SideOutcome::Analyzed` gains `present: bool` and `projection: SideProjection`.
   An absent side (added or deleted file) is analyzed with `present: false`,
@@ -61,8 +61,9 @@ widen the contract recorded here without a new ADR.
   reorder `nodes`.
 - An analyzed side with a partial parse emits exactly one warning:
   `{path} ({side}): parsed partially; nodes in error subtrees or beyond the
-  extraction depth limit are omitted`. A skipped side receives no partial
-  notice.
+  extraction depth limit are omitted`. `{path}` is the path of the side that
+  was actually parsed (the rename source for an old side). A skipped side
+  receives no partial notice.
 - Engine flow notices render paths through one lossless helper: valid UTF-8 is
   unchanged; invalid UTF-8 is explicitly marked and carries its exact
   lowercase-hex bytes. Nothing is silently lossy.
@@ -70,7 +71,7 @@ widen the contract recorded here without a new ADR.
   need byte-exact identity read the raw fields; consumers that render read the
   projection. Both describe one analysis.
 
-## Headless driver (S10b3, recorded here)
+### Headless driver (S10b3, recorded here)
 
 ```rust
 pub fn analyze_flow_headless(
@@ -108,7 +109,7 @@ pub enum HeadlessFlowError {
   `HeadlessFlowError`; `Flow` preserves its source. The CLI prints the
   top-level message and exits 1.
 
-## Wire contract (S10b4, recorded here)
+### Wire contract (S10b4, recorded here)
 
 `schemaVersion` is numeric `1`. `generation` is not serialized. `target` is
 fd-core's structured `DiffTarget`.

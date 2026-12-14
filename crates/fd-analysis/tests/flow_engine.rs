@@ -997,6 +997,21 @@ fn assert_projection_matches_raw(
     boundaries: &[fd_analysis::flow::ImpactBoundary],
     projection: &fd_analysis::projection::SideProjection,
 ) {
+    assert_eq!(
+        changed.len(),
+        projection.changed.len(),
+        "projected changed length must match the raw evidence"
+    );
+    assert_eq!(
+        impacted.len(),
+        projection.impacted.len(),
+        "projected impacted length must match the raw evidence"
+    );
+    assert_eq!(
+        boundaries.len(),
+        projection.boundaries.len(),
+        "projected boundaries length must match the raw evidence"
+    );
     let referenced: BTreeSet<NodeId> = changed
         .iter()
         .cloned()
@@ -1086,6 +1101,31 @@ fn projection_indices_match_raw_evidence() {
             projection.parse_status, "clean",
             "both sides parse cleanly: {projection:?}"
         );
+        // Node payloads travel with the nodes: the changed callable is
+        // `helper`, the impacted caller is `caller`, and the first hop of
+        // the impact chain is the call site into `helper`.
+        for (raw, index) in changed.iter().zip(&projection.changed) {
+            let node = &projection.nodes[*index];
+            if matches!(raw.kind, NodeKind::Callable(_)) {
+                assert_eq!(node.name.as_deref(), Some("helper"));
+                assert_eq!(node.callable_kind, Some("function"));
+            }
+        }
+        for projected in &projection.impacted {
+            let caller = &projection.nodes[projected.callable];
+            assert_eq!(caller.name.as_deref(), Some("caller"));
+            let Some(site_index) = projected.via.first() else {
+                panic!("an impact chain is never empty: {projected:?}");
+            };
+            let site = &projection.nodes[*site_index];
+            assert_eq!(site.kind, "call");
+            assert_eq!(site.call_kind, Some("direct"));
+            assert_eq!(site.callee.as_deref(), Some("helper"));
+        }
+        assert!(
+            projection.nodes.iter().all(|node| !node.partial),
+            "a clean parse marks no node partial"
+        );
         assert_projection_matches_raw(changed, impacted, boundaries, projection);
     }
 
@@ -1094,13 +1134,70 @@ fn projection_indices_match_raw_evidence() {
         panic!("the new side of top.ts must be analyzed: {top:?}");
     };
     // The module-level line changed, so the module container itself is a
-    // projected node with callable_kind == None.
+    // projected node with callable_kind == None and no name.
+    let module = projection
+        .nodes
+        .iter()
+        .find(|node| node.kind == "module")
+        .expect("the changed module container must appear");
+    assert!(module.callable_kind.is_none());
+    assert!(module.name.is_none());
+    handle.shutdown();
+}
+
+#[test]
+fn boundaries_are_projected_with_site_indices() {
+    let fixture = Fixture::new();
+    fixture.write("boundary.ts", "function helper() {\n  return 1;\n}\n");
+    fixture.commit_all("c1");
+    // The changed line now makes a member call whose receiver has no type;
+    // the rail refuses to cross it, so it must surface as a boundary.
+    fixture.write(
+        "boundary.ts",
+        "function helper() {\n  return receiver.m();\n}\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    let file = file_report(report, b"boundary.ts");
+
+    let SideOutcome::Analyzed {
+        changed,
+        impacted,
+        boundaries,
+        projection,
+        ..
+    } = &file.new
+    else {
+        panic!("the new side must be analyzed: {file:?}");
+    };
+    assert_eq!(
+        boundaries.len(),
+        1,
+        "one unresolved site becomes one boundary: {boundaries:?}"
+    );
+    assert_projection_matches_raw(changed, impacted, boundaries, projection);
+    let projected = &projection.boundaries[0];
+    assert_eq!(projected.level, "unresolved");
+    assert_eq!(projected.reason, Some("receiverUntyped"));
+    let site = &projection.nodes[projected.site];
+    assert_eq!(site.kind, "call");
+    assert_eq!(site.call_kind, Some("noncomputedMember"));
+    assert_eq!(site.callee.as_deref(), Some("m"));
+
+    let SideOutcome::Analyzed {
+        boundaries: old_boundaries,
+        ..
+    } = &file.old
+    else {
+        panic!("the old side must be analyzed: {file:?}");
+    };
     assert!(
-        projection
-            .nodes
-            .iter()
-            .any(|node| node.kind == "module" && node.callable_kind.is_none()),
-        "the changed module container must appear: {projection:?}"
+        old_boundaries.is_empty(),
+        "the old side has no unresolved sites: {old_boundaries:?}"
     );
     handle.shutdown();
 }
@@ -1208,6 +1305,15 @@ fn a_partial_parse_emits_one_warning_and_still_analyzes() {
     };
     assert_eq!(*parse_status, fd_flow::ParseStatus::PartialParse);
     assert_eq!(projection.parse_status, "partialParse");
+    let module = projection
+        .nodes
+        .iter()
+        .find(|node| node.kind == "module")
+        .expect("the changed module container must appear");
+    assert!(
+        module.partial,
+        "an error-recovered module must be marked partial"
+    );
     let partial_notices: Vec<_> = report
         .notices
         .iter()
