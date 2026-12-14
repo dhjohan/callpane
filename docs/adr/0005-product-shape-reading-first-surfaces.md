@@ -43,7 +43,7 @@ viewport never feed back into layout).
 
 - The UI slice consumes precomputed layout + word-level ranges from fd-flow /
   fd-analysis; no parsing or layout in the UI crate.
-- Deterministic badges ([ORPHAN]/[SENSITIVE]/[FAN-OUT xN], ADR 0009 sibling in
+- Deterministic badges ([ORPHAN]/[SENSITIVE]/[FAN-OUT xN], ADR 0010 sibling in
   the plan's S9) live on the rail, computed from the graph statistics.
 - The source-reader slice stays in the plan: it is the flow-analysis-failure
   fallback and the drill-down target.

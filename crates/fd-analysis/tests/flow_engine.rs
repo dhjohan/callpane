@@ -13,13 +13,15 @@ use std::sync::mpsc::channel;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use fd_analysis::projection::ProjectedNode;
 use fd_analysis::{
     EngineCommand, EngineHandle, EngineUiEvent, FileImpact, FileImpactReport, FlowFailureReason,
     MAX_PARSER_FILE_BYTES, ProgressState, SideOutcome,
 };
 use fd_core::{DiffTarget, NoticeLevel, RevisionSuppression};
-use fd_flow::{CallableKind, NodeId, NodeKind, RevisionSide};
+use fd_flow::{CallKind, CallableKind, NodeId, NodeKind, RevisionSide};
 use fd_git::manifest::ChangeStatus;
+use std::collections::BTreeSet;
 use tempfile::TempDir;
 
 /// One isolated fixture repository (never the development checkout).
@@ -884,6 +886,452 @@ fn a_range_session_reads_the_pinned_revisions() {
     assert!(
         !new_ids.iter().any(|id| id.byte_range.end == c3_src.len()),
         "c3's (HEAD's) helper must never appear on the new side: {new_ids:?}"
+    );
+    handle.shutdown();
+}
+
+/// The expected wire shape of one projected node, computed from a raw NodeId.
+/// Keeping the label tables in the test (rather than importing them) makes
+/// this a check of the wire contract, not a tautology.
+struct ExpectedNode {
+    path: Vec<u8>,
+    side: fd_core::RevisionSide,
+    kind: &'static str,
+    callable_kind: Option<&'static str>,
+    call_kind: Option<&'static str>,
+    start_byte: usize,
+    end_byte: usize,
+    ordinal: u32,
+}
+
+fn expected_node(id: &NodeId) -> ExpectedNode {
+    let side = match id.side {
+        RevisionSide::Old => fd_core::RevisionSide::Old,
+        RevisionSide::New => fd_core::RevisionSide::New,
+    };
+    let (kind, callable_kind, call_kind) = match &id.kind {
+        NodeKind::Module => ("module", None, None),
+        NodeKind::Callable(kind) => (
+            "callable",
+            Some(match kind {
+                CallableKind::Function => "function",
+                CallableKind::Generator => "generator",
+                CallableKind::Method => "method",
+                CallableKind::Constructor => "constructor",
+                CallableKind::Closure => "closure",
+            }),
+            None,
+        ),
+        NodeKind::Call(kind) => (
+            "call",
+            None,
+            Some(match kind {
+                CallKind::Direct => "direct",
+                CallKind::ThisMethod => "thisMethod",
+                CallKind::NoncomputedMember => "noncomputedMember",
+                CallKind::ConstructorCall => "constructorCall",
+                CallKind::Computed => "computed",
+                CallKind::Unsupported => "unsupported",
+            }),
+        ),
+    };
+    ExpectedNode {
+        path: id.path.clone(),
+        side,
+        kind,
+        callable_kind,
+        call_kind,
+        start_byte: id.byte_range.start,
+        end_byte: id.byte_range.end,
+        ordinal: id.ordinal,
+    }
+}
+
+fn assert_node_matches(expected: &ExpectedNode, node: &ProjectedNode) {
+    assert_eq!(expected.path, node.path, "path mismatch: {node:?}");
+    assert_eq!(expected.side, node.side, "side mismatch: {node:?}");
+    assert_eq!(expected.kind, node.kind, "kind mismatch: {node:?}");
+    assert_eq!(
+        expected.callable_kind, node.callable_kind,
+        "callable_kind mismatch: {node:?}"
+    );
+    assert_eq!(
+        expected.call_kind, node.call_kind,
+        "call_kind mismatch: {node:?}"
+    );
+    assert_eq!(
+        expected.start_byte, node.start_byte,
+        "start_byte mismatch: {node:?}"
+    );
+    assert_eq!(
+        expected.end_byte, node.end_byte,
+        "end_byte mismatch: {node:?}"
+    );
+    assert_eq!(expected.ordinal, node.ordinal, "ordinal mismatch: {node:?}");
+}
+
+fn truth_level_label(level: fd_analysis::flow::TruthLevel) -> &'static str {
+    match level {
+        fd_analysis::flow::TruthLevel::PossibleCall => "possibleCall",
+        fd_analysis::flow::TruthLevel::Ambiguous => "ambiguous",
+        fd_analysis::flow::TruthLevel::Unresolved => "unresolved",
+    }
+}
+
+fn unresolved_reason_label(reason: fd_analysis::flow::UnresolvedReason) -> &'static str {
+    match reason {
+        fd_analysis::flow::UnresolvedReason::NoCandidateInFile => "noCandidateInFile",
+        fd_analysis::flow::UnresolvedReason::AnonymousCallee => "anonymousCallee",
+        fd_analysis::flow::UnresolvedReason::BoundaryShape => "boundaryShape",
+        fd_analysis::flow::UnresolvedReason::ReceiverUntyped => "receiverUntyped",
+        fd_analysis::flow::UnresolvedReason::ConstructorDeferred => "constructorDeferred",
+    }
+}
+
+/// The projection must be exactly the raw evidence seen through an index map:
+/// the node set is precisely the referenced set, NodeId-ordered, with every
+/// index resolving to the raw id it came from.
+fn assert_projection_matches_raw(
+    changed: &[NodeId],
+    impacted: &[fd_analysis::flow::Impacted],
+    boundaries: &[fd_analysis::flow::ImpactBoundary],
+    projection: &fd_analysis::projection::SideProjection,
+) {
+    assert_eq!(
+        changed.len(),
+        projection.changed.len(),
+        "projected changed length must match the raw evidence"
+    );
+    assert_eq!(
+        impacted.len(),
+        projection.impacted.len(),
+        "projected impacted length must match the raw evidence"
+    );
+    assert_eq!(
+        boundaries.len(),
+        projection.boundaries.len(),
+        "projected boundaries length must match the raw evidence"
+    );
+    let referenced: BTreeSet<NodeId> = changed
+        .iter()
+        .cloned()
+        .chain(impacted.iter().flat_map(|item| {
+            std::iter::once(item.callable.clone()).chain(item.via.iter().cloned())
+        }))
+        .chain(boundaries.iter().map(|boundary| boundary.site.clone()))
+        .collect();
+    assert_eq!(
+        referenced.len(),
+        projection.nodes.len(),
+        "the projection must carry exactly the referenced nodes"
+    );
+    // BTreeSet iterates in NodeId order, which is the projection's node order.
+    for (expected_id, node) in referenced.iter().zip(&projection.nodes) {
+        assert_node_matches(&expected_node(expected_id), node);
+    }
+
+    for (raw, index) in changed.iter().zip(&projection.changed) {
+        assert_node_matches(&expected_node(raw), &projection.nodes[*index]);
+    }
+    for (raw, projected) in impacted.iter().zip(&projection.impacted) {
+        assert_node_matches(
+            &expected_node(&raw.callable),
+            &projection.nodes[projected.callable],
+        );
+        assert_eq!(raw.via.len(), projected.via.len(), "via length mismatch");
+        for (raw_via, index) in raw.via.iter().zip(&projected.via) {
+            assert_node_matches(&expected_node(raw_via), &projection.nodes[*index]);
+        }
+    }
+    for (raw, projected) in boundaries.iter().zip(&projection.boundaries) {
+        assert_eq!(
+            truth_level_label(raw.level),
+            projected.level,
+            "boundary level mismatch"
+        );
+        assert_eq!(
+            raw.reason.map(unresolved_reason_label),
+            projected.reason,
+            "boundary reason mismatch"
+        );
+        assert_node_matches(&expected_node(&raw.site), &projection.nodes[projected.site]);
+    }
+}
+
+#[test]
+fn projection_indices_match_raw_evidence() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "main.ts",
+        "function helper() {\n  return 1;\n}\nfunction caller() {\n  helper();\n}\n",
+    );
+    fixture.write("top.ts", "export const a = 1;\n");
+    fixture.commit_all("c1");
+    fixture.write(
+        "main.ts",
+        "function helper() {\n  return 2;\n}\nfunction caller() {\n  helper();\n}\n",
+    );
+    fixture.write("top.ts", "export const a = 2;\n");
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+
+    let main = file_report(report, b"main.ts");
+    for outcome in [&main.old, &main.new] {
+        let SideOutcome::Analyzed {
+            changed,
+            impacted,
+            boundaries,
+            projection,
+            ..
+        } = outcome
+        else {
+            panic!("both sides of main.ts must be analyzed: {outcome:?}");
+        };
+        // The helper is a changed callable, so at least one node of kind
+        // "callable" appears and the projection is non-trivial.
+        assert!(
+            projection.nodes.iter().any(|node| node.kind == "callable"),
+            "expected a projected callable: {projection:?}"
+        );
+        assert_eq!(
+            projection.parse_status, "clean",
+            "both sides parse cleanly: {projection:?}"
+        );
+        // Node payloads travel with the nodes: the changed callable is
+        // `helper`, the impacted caller is `caller`, and the first hop of
+        // the impact chain is the call site into `helper`.
+        for (raw, index) in changed.iter().zip(&projection.changed) {
+            let node = &projection.nodes[*index];
+            if matches!(raw.kind, NodeKind::Callable(_)) {
+                assert_eq!(node.name.as_deref(), Some("helper"));
+                assert_eq!(node.callable_kind, Some("function"));
+            }
+        }
+        for projected in &projection.impacted {
+            let caller = &projection.nodes[projected.callable];
+            assert_eq!(caller.name.as_deref(), Some("caller"));
+            let Some(site_index) = projected.via.first() else {
+                panic!("an impact chain is never empty: {projected:?}");
+            };
+            let site = &projection.nodes[*site_index];
+            assert_eq!(site.kind, "call");
+            assert_eq!(site.call_kind, Some("direct"));
+            assert_eq!(site.callee.as_deref(), Some("helper"));
+        }
+        assert!(
+            projection.nodes.iter().all(|node| !node.partial),
+            "a clean parse marks no node partial"
+        );
+        assert_projection_matches_raw(changed, impacted, boundaries, projection);
+    }
+
+    let top = file_report(report, b"top.ts");
+    let SideOutcome::Analyzed { projection, .. } = &top.new else {
+        panic!("the new side of top.ts must be analyzed: {top:?}");
+    };
+    // The module-level line changed, so the module container itself is a
+    // projected node with callable_kind == None and no name.
+    let module = projection
+        .nodes
+        .iter()
+        .find(|node| node.kind == "module")
+        .expect("the changed module container must appear");
+    assert!(module.callable_kind.is_none());
+    assert!(module.name.is_none());
+    handle.shutdown();
+}
+
+#[test]
+fn boundaries_are_projected_with_site_indices() {
+    let fixture = Fixture::new();
+    fixture.write("boundary.ts", "function helper() {\n  return 1;\n}\n");
+    fixture.commit_all("c1");
+    // The changed line now makes a member call whose receiver has no type;
+    // the rail refuses to cross it, so it must surface as a boundary.
+    fixture.write(
+        "boundary.ts",
+        "function helper() {\n  return receiver.m();\n}\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    let file = file_report(report, b"boundary.ts");
+
+    let SideOutcome::Analyzed {
+        changed,
+        impacted,
+        boundaries,
+        projection,
+        ..
+    } = &file.new
+    else {
+        panic!("the new side must be analyzed: {file:?}");
+    };
+    assert_eq!(
+        boundaries.len(),
+        1,
+        "one unresolved site becomes one boundary: {boundaries:?}"
+    );
+    assert_projection_matches_raw(changed, impacted, boundaries, projection);
+    let projected = &projection.boundaries[0];
+    assert_eq!(projected.level, "unresolved");
+    assert_eq!(projected.reason, Some("receiverUntyped"));
+    let site = &projection.nodes[projected.site];
+    assert_eq!(site.kind, "call");
+    assert_eq!(site.call_kind, Some("noncomputedMember"));
+    assert_eq!(site.callee.as_deref(), Some("m"));
+
+    let SideOutcome::Analyzed {
+        boundaries: old_boundaries,
+        ..
+    } = &file.old
+    else {
+        panic!("the old side must be analyzed: {file:?}");
+    };
+    assert!(
+        old_boundaries.is_empty(),
+        "the old side has no unresolved sites: {old_boundaries:?}"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn absent_sides_are_analyzed_with_present_false() {
+    let fixture = Fixture::new();
+    fixture.write("gone.ts", "export const gone = 1;\n");
+    fixture.commit_all("c1");
+    fixture.write("added.ts", "export const added = 1;\n");
+    git(fixture.root(), &["rm", "-q", "gone.ts"]);
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+
+    let added = file_report(report, b"added.ts");
+    assert!(matches!(
+        &added.old,
+        SideOutcome::Analyzed { present: false, .. }
+    ));
+    assert!(matches!(
+        &added.new,
+        SideOutcome::Analyzed { present: true, .. }
+    ));
+
+    let gone = file_report(report, b"gone.ts");
+    assert!(matches!(
+        &gone.old,
+        SideOutcome::Analyzed { present: true, .. }
+    ));
+    assert!(matches!(
+        &gone.new,
+        SideOutcome::Analyzed { present: false, .. }
+    ));
+    handle.shutdown();
+}
+
+#[test]
+fn a_rename_carries_old_path_and_side_specific_node_paths() {
+    let fixture = Fixture::new();
+    fixture.write("old_name.ts", "export const keep = 1;\n");
+    let from = fixture.commit_all("c1");
+    git(fixture.root(), &["mv", "old_name.ts", "new_name.ts"]);
+    let to = fixture.commit_all("c2");
+
+    let handle = spawn(fixture.root());
+    handle.send(EngineCommand::Open {
+        target: DiffTarget::Range { from, to },
+        generation: 1,
+    });
+    let events = drain_until(&handle, is_opened, 4000);
+    assert!(
+        is_opened(&events),
+        "the range session must open: {events:?}"
+    );
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    let file = file_report(report, b"new_name.ts");
+    assert_eq!(file.status, ChangeStatus::Renamed);
+    assert_eq!(file.old_path.as_deref(), Some(b"old_name.ts".as_slice()));
+
+    for (outcome, expected_path) in [
+        (&file.old, b"old_name.ts".as_slice()),
+        (&file.new, b"new_name.ts".as_slice()),
+    ] {
+        let SideOutcome::Analyzed { projection, .. } = outcome else {
+            panic!("both sides of a rename must be analyzed: {outcome:?}");
+        };
+        for node in &projection.nodes {
+            assert_eq!(
+                node.path, expected_path,
+                "a projected node must carry its own side's path: {node:?}"
+            );
+        }
+    }
+    handle.shutdown();
+}
+
+#[test]
+fn a_partial_parse_emits_one_warning_and_still_analyzes() {
+    let fixture = Fixture::new();
+    fixture.write("seed.ts", "export const seed = 1;\n");
+    fixture.commit_all("c1");
+    // Broken syntax: tree-sitter recovers with ERROR nodes.
+    fixture.write("broken.ts", "export const = ;\n");
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    let file = file_report(report, b"broken.ts");
+    let SideOutcome::Analyzed {
+        parse_status,
+        projection,
+        ..
+    } = &file.new
+    else {
+        panic!("a partially parsed file must still be analyzed: {file:?}");
+    };
+    assert_eq!(*parse_status, fd_flow::ParseStatus::PartialParse);
+    assert_eq!(projection.parse_status, "partialParse");
+    let module = projection
+        .nodes
+        .iter()
+        .find(|node| node.kind == "module")
+        .expect("the changed module container must appear");
+    assert!(
+        module.partial,
+        "an error-recovered module must be marked partial"
+    );
+    let partial_notices: Vec<_> = report
+        .notices
+        .iter()
+        .filter(|notice| notice.message.contains("parsed partially"))
+        .collect();
+    assert_eq!(
+        partial_notices.len(),
+        1,
+        "exactly one partial-parse notice: {report:?}"
+    );
+    assert_eq!(partial_notices[0].level, NoticeLevel::Warning);
+    assert!(
+        partial_notices[0].message.contains("broken.ts"),
+        "the notice names the file: {partial_notices:?}"
+    );
+    assert!(
+        partial_notices[0].message.contains("(new)"),
+        "the notice names the side: {partial_notices:?}"
     );
     handle.shutdown();
 }
