@@ -646,3 +646,43 @@ function untouched() {
     assert_eq!(fixture.report.boundaries, expected_boundaries);
     assert!(fixture.boundary_of(&nope).is_none());
 }
+
+#[test]
+fn a_resolution_from_the_other_side_is_a_typed_mismatch_not_a_report() {
+    let src = "function g() { return 1; }\nfunction f() { g(); }\n";
+    let old = fixture(RevisionSide::Old, "src/a.ts", src, &[(1, 1)]);
+    let new = fixture(RevisionSide::New, "src/a.ts", src, &[(1, 1)]);
+
+    // The engine always pairs one result with its own resolution; a caller
+    // that pairs across sides gets a typed failure, never a silently
+    // incomplete report (the sides' NodeIds cannot join, so the rail would
+    // otherwise report an empty impact for a changed callable).
+    match execution_impact(&old.result, &new.resolution) {
+        Err(ImpactError::MismatchedInputs { node }) => {
+            assert_eq!(node.side, RevisionSide::New);
+        }
+        other => panic!("expected MismatchedInputs, got {other:?}"),
+    }
+    match execution_impact(&new.result, &old.resolution) {
+        Err(ImpactError::MismatchedInputs { node }) => {
+            assert_eq!(node.side, RevisionSide::Old);
+        }
+        other => panic!("expected MismatchedInputs, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_resolution_from_another_path_is_a_typed_mismatch_not_a_report() {
+    let src = "function g() { return 1; }\nfunction f() { g(); }\n";
+    let here = fixture(RevisionSide::New, "src/a.ts", src, &[(1, 1)]);
+    let there = fixture(RevisionSide::New, "src/b.ts", src, &[(1, 1)]);
+
+    match execution_impact(&here.result, &there.resolution) {
+        Err(ImpactError::MismatchedInputs { node }) => {
+            assert_eq!(node.path, b"src/b.ts".to_vec());
+        }
+        other => panic!("expected MismatchedInputs, got {other:?}"),
+    }
+    // The correctly paired inputs still compute.
+    assert!(execution_impact(&here.result, &here.resolution).is_ok());
+}

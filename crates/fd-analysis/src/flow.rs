@@ -396,6 +396,15 @@ pub enum ImpactError {
         /// The budget that was hit.
         limit: usize,
     },
+    /// The resolution does not belong to the result it was paired with: a
+    /// referenced node carries a different side or path. The engine always
+    /// pairs one result with its own resolution, so this is unreachable by
+    /// construction; it exists so a mismatched API call fails closed with a
+    /// typed error instead of silently producing an incomplete report.
+    MismatchedInputs {
+        /// The first referenced node that does not belong to the result.
+        node: NodeId,
+    },
 }
 
 /// Compute the execution-impact rail for one analyzed file-revision. Pure.
@@ -426,10 +435,33 @@ pub enum ImpactError {
 /// [`ImpactError::BudgetExhausted`] instead of a partial report. There is no
 /// wall-clock deadline here: this function is pure, and the engine owns
 /// clocks.
+///
+/// `resolution` must be the resolution of `result` itself (the engine always
+/// pairs them): every referenced node is checked against the result's side
+/// and path before the walk, and a mismatch returns
+/// [`ImpactError::MismatchedInputs`] instead of an incomplete report.
 pub fn execution_impact(
     result: &fd_flow::RevisionAnalysisResult,
     resolution: &FileResolution,
 ) -> Result<ImpactReport, ImpactError> {
+    // The "never crosses sides" guarantee is only as strong as the pairing
+    // the caller supplies, so validate it explicitly: every node the
+    // resolution references (site, caller, callee, candidates) must carry
+    // this result's side and path.
+    let expected_side = result.module.id.side;
+    let expected_path = &result.module.id.path;
+    for resolved in &resolution.resolutions {
+        for node in std::iter::once(&resolved.site)
+            .chain(std::iter::once(&resolved.caller))
+            .chain(resolved.callee.iter())
+            .chain(resolved.candidates.iter())
+        {
+            if node.side != expected_side || &node.path != expected_path {
+                return Err(ImpactError::MismatchedInputs { node: node.clone() });
+            }
+        }
+    }
+
     // The changed seed: every changed callable, plus the module container
     // when it is changed. Sorted by NodeId.
     let mut changed: Vec<NodeId> = result
