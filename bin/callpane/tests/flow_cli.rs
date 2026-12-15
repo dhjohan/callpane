@@ -209,23 +209,41 @@ fn flow_json_carries_the_wire_contract() {
     assert_eq!(main["path"], "main.ts");
     assert_eq!(main["pathHex"], "6d61696e2e7473");
     assert_eq!(main["status"], "modified");
+    assert_eq!(
+        main["old"].as_object().map(|map| map.len()),
+        Some(7),
+        "an analyzed side carries exactly outcome/present/parseStatus/changed/impacted/boundaries/nodes"
+    );
     assert_eq!(main["old"]["changed"], serde_json::json!([0, 1]));
     assert_eq!(main["old"]["impacted"][0]["callable"], 2);
     assert_eq!(main["old"]["impacted"][0]["via"], serde_json::json!([3, 1]));
     // Node fields are always present; inapplicable ones are explicit nulls.
     let module = &main["old"]["nodes"][0];
     assert_eq!(module["kind"], "module");
+    assert_eq!(
+        module.as_object().map(|map| map.len()),
+        Some(13),
+        "a node carries exactly the thirteen wire fields"
+    );
     assert!(
         module.get("name").is_some_and(|v| v.is_null()),
         "name key present, null"
     );
     assert!(module.get("callee").is_some_and(|v| v.is_null()));
     assert!(module.get("callableKind").is_some_and(|v| v.is_null()));
+    assert!(
+        module.get("callKind").is_some_and(|v| v.is_null()),
+        "callKind key present, null"
+    );
     let call = &main["old"]["nodes"][3];
     assert_eq!(call["kind"], "call");
     assert_eq!(call["callKind"], "direct");
     assert_eq!(call["callee"], "g");
     assert!(call.get("callableKind").is_some_and(|v| v.is_null()));
+    assert!(
+        call.get("name").is_some_and(|v| v.is_null()),
+        "name key present, null on calls"
+    );
 
     let counts = &doc["counts"];
     assert_eq!(counts["fileCount"], 2);
@@ -261,8 +279,11 @@ fn flow_text_and_json_agree_on_every_count() {
         ("noticeCount", "noticeCount="),
     ] {
         let value = doc["counts"][json_key].as_u64().expect("count is a number");
+        // Bound the match so the value 3 cannot false-match a count of 30:
+        // every count on the text line is followed by a space or the line end.
         assert!(
-            text.contains(&format!("{text_fragment}{value}")),
+            text.contains(&format!("{text_fragment}{value} "))
+                || text.contains(&format!("{text_fragment}{value}\n")),
             "text must agree with JSON on {json_key}={value}: {text}"
         );
     }
@@ -351,12 +372,19 @@ fn a_partially_parsed_file_reports_partial_status_and_counts_it() {
     assert_eq!(broken["new"]["parseStatus"], "partialParse");
     assert_eq!(doc["counts"]["partialSides"], 1);
     let notices = doc["notices"].as_array().expect("notices array");
-    assert!(
-        notices.iter().any(|notice| notice["source"] == "flow"
-            && notice["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("parsed partially"))),
-        "the partial parse must carry exactly its flow warning: {notices:?}"
+    let partial_warnings: Vec<&serde_json::Value> = notices
+        .iter()
+        .filter(|notice| {
+            notice["source"] == "flow"
+                && notice["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("parsed partially"))
+        })
+        .collect();
+    assert_eq!(
+        partial_warnings.len(),
+        1,
+        "exactly one warning per partially parsed analyzed side: {notices:?}"
     );
 }
 
@@ -468,6 +496,11 @@ fn flow_usage_errors_exit_2() {
             "args {args:?}: {}",
             stderr(&output)
         );
+        assert_eq!(stdout(&output), "", "usage errors emit no stdout: {args:?}");
+        assert!(
+            !stderr(&output).is_empty(),
+            "usage errors explain themselves on stderr: {args:?}"
+        );
     }
 }
 
@@ -479,10 +512,17 @@ fn the_cli_never_constructs_a_manifest_itself() {
     // anywhere under bin/callpane/src.
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut combined = String::new();
-    for entry in fs::read_dir(&src).expect("read CLI sources") {
-        let path = entry.expect("source dir entry").path();
-        if path.extension().is_some_and(|ext| ext == "rs") {
-            combined.push_str(&fs::read_to_string(&path).expect("read CLI source"));
+    let mut stack = vec![src];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).expect("read CLI sources") {
+            let path = entry.expect("source dir entry").path();
+            if path.is_dir() {
+                // Recurse: a builder call hidden in a subdirectory must fail
+                // this guardrail just like one at the top level.
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                combined.push_str(&fs::read_to_string(&path).expect("read CLI source"));
+            }
         }
     }
     for forbidden in [".local_manifest(", ".range_manifest("] {

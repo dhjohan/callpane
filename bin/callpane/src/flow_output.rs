@@ -13,7 +13,7 @@
 //! and `pathIsLossy`; renames add the `oldPath` triple; an analyzed side
 //! carries `outcome`, `present`, `parseStatus`, `changed`, `impacted`,
 //! `boundaries`, `nodes`; a skipped side carries only `outcome` and
-//! `suppression`; a node always carries all fourteen fields with explicit
+//! `suppression`; a node always carries all thirteen fields with explicit
 //! `null` for `name`, `callee`, `callableKind`, `callKind` when inapplicable.
 //! Notices are manifest first, then flow. Counts are computed here.
 //!
@@ -142,7 +142,7 @@ pub struct FlowBoundary {
     pub reason: Option<&'static str>,
 }
 
-/// One projected node. All fourteen fields are always present; `name`,
+/// One projected node. All thirteen fields are always present; `name`,
 /// `callee`, `callableKind`, and `callKind` are explicitly `null` when
 /// inapplicable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
