@@ -1500,6 +1500,15 @@ fn analyze_side(
                 reason: "impact walk exceeded MAX_IMPACT_VISITS".to_owned(),
             })
         }
+        Err(crate::flow::ImpactError::MismatchedInputs { .. }) => {
+            // Defensive and unreachable by construction: the engine pairs each
+            // result with its own resolution just above, so a mismatch here
+            // means the pairing invariant itself was broken. Fail closed.
+            Err(FlowFailureReason::Read {
+                path: entry_path.to_vec(),
+                reason: "flow resolution did not match its analysis result".to_owned(),
+            })
+        }
     }
 }
 
