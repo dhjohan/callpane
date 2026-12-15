@@ -119,14 +119,6 @@ impl ModuleGraph {
         self.modules.get(path)
     }
 
-    /// The module-container NodeIds of every loaded module.
-    pub(crate) fn module_ids(&self) -> BTreeSet<NodeId> {
-        self.modules
-            .values()
-            .map(|result| result.module.id.clone())
-            .collect()
-    }
-
     /// Every module-container and callable NodeId in the graph. Used to
     /// validate graph-resolution pairings (F5-style fail-closed checks)
     /// without accepting arbitrary externally supplied ids.

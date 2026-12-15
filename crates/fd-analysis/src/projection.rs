@@ -235,35 +235,13 @@ fn node_index(
     })
 }
 
-/// Build the deterministic, referenced-only projection for one analyzed side.
-///
-/// Every referenced id must come from `result` (the same object the
-/// impact report was built from), so the `Read` failure below is
-/// unreachable by construction: it is the defensive edge for a future
-/// refactor that breaks that invariant, not an expected outcome.
-pub(crate) fn project_side(
-    result: &RevisionAnalysisResult,
-    failure_path: &[u8],
-    changed: &[NodeId],
-    impacted: &[Impacted],
-    boundaries: &[ImpactBoundary],
-) -> Result<SideProjection, crate::FlowFailureReason> {
-    project_with_results(
-        &[result],
-        result,
-        failure_path,
-        changed,
-        impacted,
-        boundaries,
-    )
-}
-
 /// Build the projection for one changed file's side from its whole
 /// same-side graph (ADR 0010): referenced ids may name callables and call
 /// sites in loaded dependency modules, and each projected node carries its
 /// own module's path. `result` supplies the side's own parse status. A
-/// referenced id missing from the graph is the same defensive terminal
-/// failure as in [`project_side`].
+/// referenced id missing from the graph is a defensive terminal failure
+/// (unreachable by construction: the engine projects the same graph the
+/// report was built from), never a silently dropped node.
 pub(crate) fn project_side_with_graph(
     graph: &ModuleGraph,
     result: &RevisionAnalysisResult,
@@ -396,8 +374,9 @@ mod display_tests {
 
 #[cfg(test)]
 mod projection_tests {
-    use super::{SideProjection, project_side};
+    use super::{SideProjection, project_side_with_graph};
     use crate::flow::{ImpactBoundary, Impacted, TruthLevel, UnresolvedReason};
+    use crate::module_graph::ModuleGraph;
     use fd_core::RevisionSide;
     use fd_flow::{
         CallKind, CallSite, Callable, CallableKind, NodeId, NodeKind, ParseStatus,
@@ -511,8 +490,10 @@ mod projection_tests {
             reason: Some(UnresolvedReason::ReceiverUntyped),
         }];
 
+        let mut graph = ModuleGraph::new(FlowSide::Old);
+        graph.insert(result.clone());
         let projection: SideProjection =
-            project_side(&result, b"b.ts", &changed, &impacted, &boundaries)
+            project_side_with_graph(&graph, &result, b"b.ts", &changed, &impacted, &boundaries)
                 .expect("a projection of its own result cannot fail");
 
         // The engine analyzes an old side at the rename-source path, so every
