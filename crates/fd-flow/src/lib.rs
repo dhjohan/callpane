@@ -350,6 +350,16 @@ pub struct RevisionAnalysisResult {
     /// as unsearchable (poisoning uniqueness) instead of silently falling
     /// back to same-file candidates. Deduplicated, source order.
     pub unresolved_import_locals: Vec<String>,
+    /// Explicit export names whose re-export source was escaped/dynamic,
+    /// so no re-export edge could be recorded. Export lookup reaching one
+    /// of these names is incomplete (the resolver poisons uniqueness)
+    /// rather than complete-empty. Deduplicated, source order.
+    pub unresolved_export_names: Vec<String>,
+    /// Whether this module has a star re-export whose source was
+    /// escaped/dynamic (`export * from "./x\u{75}"`): no star edge could
+    /// be recorded, so star traversal is incomplete for every
+    /// non-explicit name.
+    pub unresolved_star_export: bool,
     /// Optional suppression carried from the input.
     pub suppression: Option<fd_core::RevisionSuppression>,
 }
@@ -421,6 +431,8 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
             exports: Vec::new(),
             explicit_export_names: Vec::new(),
             unresolved_import_locals: Vec::new(),
+            unresolved_export_names: Vec::new(),
+            unresolved_star_export: false,
             suppression: Some(suppression),
         });
     }
@@ -449,6 +461,8 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
         pending_exports: Vec::new(),
         explicit_export_names: Vec::new(),
         unresolved_import_locals: Vec::new(),
+        unresolved_export_names: Vec::new(),
+        unresolved_star_export: false,
         module_bindings: Vec::new(),
         ordinals: BTreeMap::new(),
         depth_limited: false,
@@ -480,6 +494,8 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
         exports,
         explicit_export_names: extractor.explicit_export_names,
         unresolved_import_locals: extractor.unresolved_import_locals,
+        unresolved_export_names: extractor.unresolved_export_names,
+        unresolved_star_export: extractor.unresolved_star_export,
         suppression: input.suppression,
     })
 }
@@ -949,6 +965,8 @@ struct Extractor<'a> {
     pending_exports: Vec<PendingExport>,
     explicit_export_names: Vec<String>,
     unresolved_import_locals: Vec<String>,
+    unresolved_export_names: Vec<String>,
+    unresolved_star_export: bool,
     module_bindings: Vec<(String, std::ops::Range<usize>)>,
     ordinals: BTreeMap<(NodeKind, usize, usize), u32>,
     depth_limited: bool,
@@ -1191,6 +1209,14 @@ impl Extractor<'_> {
         }
     }
 
+    /// Record one escaped-source explicit export name (deduplicated) so
+    /// export lookup reaching it reports incomplete instead of empty.
+    fn record_unresolved_export(&mut self, name: String) {
+        if !self.unresolved_export_names.contains(&name) {
+            self.unresolved_export_names.push(name);
+        }
+    }
+
     fn extract_ts_export(&mut self, node: tree_sitter::Node<'_>) {
         if has_unnamed_child(node, "type") {
             return;
@@ -1220,10 +1246,14 @@ impl Extractor<'_> {
                         .child_by_field_name("alias")
                         .and_then(|alias| ts_symbol_text(alias, self.bytes))
                         .unwrap_or(source_name);
+                    self.record_unresolved_export(exported_name.clone());
                     self.record_explicit_export(exported_name);
                 }
             } else if let Some(alias) = namespace_export_alias(node, self.bytes) {
+                self.record_unresolved_export(alias.clone());
                 self.record_explicit_export(alias);
+            } else if has_unnamed_child(node, "*") {
+                self.unresolved_star_export = true;
             }
             return;
         }
@@ -1420,7 +1450,9 @@ impl Extractor<'_> {
                     self.collect_pattern_names(inner, out);
                 }
             }
-            "assignment_pattern" => {
+            "assignment_pattern" | "object_assignment_pattern" => {
+                // `{ f = 1 }` shorthand-default: grammar kind is
+                // object_assignment_pattern with @left/@right fields.
                 if let Some(left) = node.child_by_field_name("left") {
                     self.collect_pattern_names(left, out);
                 }

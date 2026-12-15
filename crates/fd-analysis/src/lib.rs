@@ -1857,11 +1857,22 @@ fn build_side_graph(
             // record it unavailable so dependency probing neither re-reads
             // (and re-charges) it nor notices it a second time.
             PreparedSide::Skipped(_) => {
-                let side_path = match side {
-                    FlowSide::Old => entry.old_path.as_deref().unwrap_or(&entry.path),
-                    FlowSide::New => &entry.path,
+                // Only a present side is an existing-but-unanalyzable
+                // target. An absent side of a both-sides-skipped entry
+                // (added file's old side, deleted file's new side) does
+                // not exist on this side at all and must not block
+                // first-hit fall-through to a later existing candidate.
+                let present = match side {
+                    FlowSide::Old => entry.status != ChangeStatus::Added,
+                    FlowSide::New => entry.status != ChangeStatus::Deleted,
                 };
-                graph.mark_unavailable(side_path);
+                if present {
+                    let side_path = match side {
+                        FlowSide::Old => entry.old_path.as_deref().unwrap_or(&entry.path),
+                        FlowSide::New => &entry.path,
+                    };
+                    graph.mark_unavailable(side_path);
+                }
             }
             PreparedSide::Analyzed { present: false, .. } => {}
         }

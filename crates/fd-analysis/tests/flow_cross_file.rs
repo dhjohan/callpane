@@ -757,6 +757,62 @@ fn graph_impact_requires_a_resolution_for_every_site() {
 }
 
 #[test]
+fn an_escaped_barrel_reexport_poisons_the_importers_local_candidate() {
+    // The barrel's explicit re-export source is escaped: occupancy stops
+    // the star, but the name's real source was never searched, so the
+    // importer's nested local f must not be claimed either.
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        concat!(
+            "import { f } from \"./barrel\";\n",
+            "export function caller() { function f() { return 0; } f(); }\n",
+        ),
+    );
+    let barrel = unchanged(
+        RevisionSide::New,
+        "src/barrel.ts",
+        "export { f } from \"./x\\u0079\";\nexport * from \"./b\";\n",
+    );
+    let b = unchanged(
+        RevisionSide::New,
+        "src/b.ts",
+        "export function f() { return 1; }\n",
+    );
+    let local = callable_named(&a, "f");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), barrel, b]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::Unresolved);
+    assert_eq!(resolved.reason, Some(UnresolvedReason::NoCandidateInFile));
+    assert_eq!(resolved.callee, None);
+    assert_eq!(resolved.candidates, vec![local]);
+}
+
+#[test]
+fn an_escaped_barrel_star_poisons_the_importers_local_candidate() {
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        concat!(
+            "import { f } from \"./barrel\";\n",
+            "export function caller() { function f() { return 0; } f(); }\n",
+        ),
+    );
+    let barrel = unchanged(
+        RevisionSide::New,
+        "src/barrel.ts",
+        "export * from \"./b\\u0067\";\n",
+    );
+    let local = callable_named(&a, "f");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), barrel]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::Unresolved);
+    assert_eq!(resolved.reason, Some(UnresolvedReason::NoCandidateInFile));
+    assert_eq!(resolved.callee, None);
+    assert_eq!(resolved.candidates, vec![local]);
+}
+
+#[test]
 fn graph_resolution_is_deterministic() {
     let a = unchanged(
         RevisionSide::New,

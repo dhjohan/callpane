@@ -218,7 +218,12 @@ impl ModuleGraph {
             });
         if explicitly_occupied {
             let mut candidates: BTreeSet<NodeId> = BTreeSet::new();
-            let mut complete = true;
+            // An escaped re-export source for this very name was never
+            // searchable: incomplete, never complete-empty.
+            let mut complete = !module
+                .unresolved_export_names
+                .iter()
+                .any(|name| name == exported_name);
             for binding in &module.exports {
                 match binding {
                     ExportBinding::Local {
@@ -272,6 +277,11 @@ impl ModuleGraph {
                     }
                 }
             }
+        }
+        if module.unresolved_star_export {
+            // An escaped star source was never searched, so absence of a
+            // candidate here does not prove the name is unexported.
+            complete = false;
         }
         ExportLookup {
             candidates,

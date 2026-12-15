@@ -460,6 +460,7 @@ fn destructured_namespace_and_declare_exports_occupy_their_names() {
         "src/occupancy2.ts",
         concat!(
             "export const { f, g: h, ...rest } = obj;\n",
+            "export const { shorthand = 1 } = obj;\n",
             "export const [i, , j] = arr;\n",
             "export namespace ns { export function inner() { return 0; } }\n",
             "export declare const declared: () => void;\n",
@@ -474,6 +475,7 @@ fn destructured_namespace_and_declare_exports_occupy_their_names() {
         "f",
         "h",
         "rest",
+        "shorthand",
         "i",
         "j",
         "ns",
@@ -526,6 +528,26 @@ fn escaped_specifiers_record_poisoning_locals_and_occupancy() {
         result.explicit_export_names,
         vec!["f".to_owned(), "ns".to_owned()]
     );
+    // Their sources were unsearchable: lookup must report incomplete.
+    assert_eq!(
+        result.unresolved_export_names,
+        vec!["f".to_owned(), "ns".to_owned()]
+    );
+    assert!(!result.unresolved_star_export);
+}
+
+#[test]
+fn an_escaped_star_reexport_records_incompleteness() {
+    let result = analyze(&ts_input(
+        "src/escaped-star.ts",
+        "export * from \"./b\\u0067\";\n",
+    ))
+    .expect("fixture must analyze");
+
+    assert_eq!(result.exports, Vec::<ExportBinding>::new());
+    assert!(result.explicit_export_names.is_empty());
+    assert!(result.unresolved_star_export);
+    assert!(result.unresolved_export_names.is_empty());
 }
 
 #[test]
