@@ -470,6 +470,27 @@ fn is_mojibake(text: &str) -> bool {
 }
 
 #[test]
+fn the_local_handoff_file_is_git_ignored() {
+    // HANDOFF.md carries local handoff state (repo paths, PR numbers, session
+    // notes) that must never reach public history. The `.gitignore` rule is the
+    // only thing between it and a stray `git add -A`, and nothing else checks
+    // that the rule survives. Ask Git itself whether the path is ignored, so
+    // removing or weakening the rule (or adding a re-including negation) fails
+    // the build instead of leaking local state. `git check-ignore` evaluates
+    // the path against the ignore rules whether or not the file exists, so this
+    // also holds in a checkout where the ignored file was never committed.
+    let output = Command::new("git")
+        .args(["check-ignore", "HANDOFF.md"])
+        .current_dir(workspace_root())
+        .output()
+        .unwrap_or_else(|error| panic!("run git check-ignore: {error}"));
+    assert!(
+        output.status.success(),
+        "HANDOFF.md is not git-ignored; local handoff state could reach public history"
+    );
+}
+
+#[test]
 fn rust_files_carry_no_double_encoded_utf8() {
     // A file written by a tool that encodes UTF-8 bytes as Windows-1252 comes
     // back as mojibake (an em-dash becomes "a-circumflex, euro, quote"), which
