@@ -24,7 +24,15 @@ only through `fd_analysis::open_snapshot` and flow analysis only through
 `fd_analysis::headless::analyze_flow_headless`, so there is exactly one analysis path.
 `fd-flow` holds the pure syntax analysis for all six analyzable families, and
 `fd-analysis` resolves its call sites to callables with the exact truth levels
-and reports which callables' execution flow the diff may change. The engine's
+and reports which callables' execution flow the diff may change. For
+TypeScript/JavaScript, resolution runs over a per-side module graph
+(`fd_analysis::module_graph`, ADR 0010): changed files seed each side, import
+and re-export targets reachable from them are loaded once (pinned-OID
+committed reads; bracketed worktree reads locally), and direct calls union
+same-file and imported candidates -- several distinct candidates stay
+`Ambiguous`, and an import that cannot be fully searched poisons uniqueness
+instead of claiming a possibly wrong edge. Python/Rust/Go cross-file
+resolution lands in later S11 slices. The engine's
 `AnalyzeFlow` command runs the whole analysis under a private cooperative
 30-second flow deadline; local worktree entries are re-fingerprinted before
 analysis so a file whose presence, length, or mtime changed after `Open` fails
@@ -47,7 +55,7 @@ CLI-owned DTO (`flow_output.rs`): text and JSON share it, every path carries
 `path`/`pathHex`/`pathIsLossy`, counts are CLI-computed, exit 0 includes
 skipped/partial sides, exit 1 (no stdout on the primary error path) covers
 open/flow/engine failures, and the CLI never builds a manifest itself. Content hashing lands with the
-cache slice. Cross-file resolution and binding/constructor modelling are next.
+cache slice. Binding/constructor modelling and the Python/Rust/Go cross-file slices are next.
 
 Dependency direction and the workspace's architectural rules are now enforced by
 tests, not only by review: `crates/fd-core/tests/architecture.rs` (workspace

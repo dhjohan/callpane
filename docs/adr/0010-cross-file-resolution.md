@@ -118,3 +118,50 @@ partially mutate a report: they produce `Unresolved(NoCandidateInFile)` as an
 ordinary boundary, and an unreadable/over-budget import target produces a
 structured notice plus the same outcome. The raw evidence and projections
 remain the wire contract; new fields are not added in v1.
+
+### S11B: TS/JS graph resolution (landed)
+
+The engine builds one `ModuleGraph` per side: present changed results seed
+it (never re-read), and named/default import plus re-export/star targets
+reachable from them are loaded once into a visited set. Changed results
+keep their changed ranges; import-only modules are analyzed with none, so
+they never become changed seeds. The graph is not a whole-repository index:
+unchanged importers of a changed file are not discovered.
+
+Candidate rules are completed as follows:
+
+- Same-file candidates and imported candidates for a `Direct` call are
+  unioned (this tier has no lexical scope). Zero/one/many then map to
+  `Unresolved`/`PossibleCall`/`Ambiguous` exactly as before.
+- If any matching import cannot be searched completely -- missing module,
+  unavailable target, bare/escaping specifier, or an export lookup that
+  exceeds its work bound -- uniqueness is poisoned: the site stays
+  `Unresolved(NoCandidateInFile)` with the known candidates reported and
+  no edge. A partial candidate set is never promoted to `PossibleCall`.
+- Export lookup follows explicit exports first. An explicit runtime export
+  name (callable or not, recorded by `fd-flow` as
+  `explicit_export_names`) shadows every star re-export of that name;
+  `default` is never forwarded through a star. Multiple paths to the same
+  `NodeId` deduplicate to one candidate; distinct ids stay `Ambiguous`.
+  `import { f } ...; export { f }` is recorded as a re-export edge through
+  the import's module. Export recursion tracks active `(module, name)`
+  keys per branch, separately from the loading visited set, so cycles
+  terminate one branch without hiding sibling branches.
+- Specifier probing is first-hit in the order above: an existing but
+  unanalyzable winner (oversized, binary, invalid UTF-8, unsupported,
+  unreadable, symlink) makes the specifier unavailable rather than
+  falling through to a later candidate. Missing/directory candidates fall
+  through. Per-file oversized/unreadable targets are unresolved edges with
+  one warning notice per target per side; exhausting the shared 16 MB
+  budget, the 30-second deadline, or the impact-visit budget remains a
+  terminal truncation with no report (ADR 0002). Local target reads are
+  bracketed by agreeing before/after fingerprints; persistent disagreement
+  is terminal `Stale`.
+
+Impact runs once per side over the graph (`execution_impact_graph`) with
+the same fixpoint rules as the single-file rail; the strict single-file
+`execution_impact` (F5 pairing validation) is retained as the singleton
+wrapper. The combined report is grouped back into the existing per-file
+`FileImpact` outcomes, and projections resolve nodes from the whole graph
+catalog, so a cross-file evidence node carries its own module's path. No
+wire field, truth level, or reason label changes; `schemaVersion` stays 1.

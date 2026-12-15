@@ -59,12 +59,15 @@ widen the contract recorded here without a new ADR.
   of analyzable content discloses no execution-flow change, and both of its
   projections are empty (a stated suppression can instead leave both sides
   `Skipped`, with no projection to be empty). Consumers that need path
-  propagation read the node's own path: `project_side` carries it, and the
+  propagation read the node's own path: the projection carries it, and the
   partial-parse warning names the parsed side's path.
 - The projection is built from the same result object and the same impact
   report the raw fields carry, in one pass. A referenced id missing from that
   same result is a terminal `FlowFailureReason::Read` (defensive; unreachable
-  by construction), never a silently dropped node.
+  by construction), never a silently dropped node. Since S11B (ADR 0010), the
+  "same result" is the changed file's whole same-side module graph: a
+  cross-file evidence node is cataloged from its own module's result and
+  carries its own path, while indices and ordering rules are unchanged.
 - Hash collections are not used; iteration is `BTreeMap`/`BTreeSet` order.
 - Node ordering uses the `NodeId` `Ord` implementation; nothing else may
   reorder `nodes`.
