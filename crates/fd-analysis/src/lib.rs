@@ -1711,29 +1711,82 @@ fn probe_side_target(
     }
 }
 
+/// One queued module load: the specifier as written, an optional silent
+/// submodule fallback (Python `from pkg import sub` where `pkg` may be a
+/// namespace package with no `__init__.py`), and whether a completely
+/// missing target earns a notice (relative specifiers do; absolute Python
+/// and bare TS specifiers legitimately name external modules and do not).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct LoadSpec {
+    module: String,
+    fallback_member: Option<String>,
+    notice_on_missing: bool,
+}
+
 /// The specifiers whose targets a loaded module needs for direct-call
-/// resolution: named/default imports and re-export/star sources.
+/// resolution: named/default/star imports and re-export/star sources.
 /// Namespace and side-effect imports create no direct callable candidate
 /// in this slice and are not loaded.
-fn collect_specifiers(result: &fd_flow::RevisionAnalysisResult) -> Vec<String> {
+fn collect_specifiers(result: &fd_flow::RevisionAnalysisResult) -> Vec<LoadSpec> {
+    let python = crate::module_graph::is_python_module_path(&result.module.id.path);
     let mut specifiers = Vec::new();
+    let mut push = |module: &str, fallback_member: Option<String>| {
+        specifiers.push(LoadSpec {
+            module: module.to_owned(),
+            fallback_member,
+            notice_on_missing: !python || module.starts_with('.'),
+        });
+    };
     for import in &result.imports {
         match import {
-            ImportBinding::Named { module, .. } | ImportBinding::Default { module, .. } => {
-                specifiers.push(module.clone());
-            }
+            ImportBinding::Named {
+                module, exported, ..
+            } => push(module, python.then(|| exported.clone())),
+            ImportBinding::Default { module, .. } => push(module, None),
+            ImportBinding::Star { module } => push(module, None),
             ImportBinding::Namespace { .. } | ImportBinding::SideEffect { .. } => {}
         }
     }
     for export in &result.exports {
         match export {
-            ExportBinding::ReExport { module, .. } | ExportBinding::StarReExport { module } => {
-                specifiers.push(module.clone());
-            }
-            ExportBinding::Local { .. } => {}
+            ExportBinding::ReExport {
+                module,
+                source_name,
+                ..
+            } => push(module, python.then(|| source_name.clone())),
+            ExportBinding::StarReExport { module } => push(module, None),
+            ExportBinding::Local { .. } | ExportBinding::Opaque { .. } => {}
         }
     }
     specifiers
+}
+
+/// Enqueue silent submodule loads for every name a package `__init__`
+/// lists in a literal `__all__`: star-import eligibility for submodule
+/// names is decidable only once the submodule file is in the graph.
+fn enqueue_package_all_submodules(
+    queue: &mut BTreeSet<(Vec<u8>, LoadSpec)>,
+    result: &fd_flow::RevisionAnalysisResult,
+) {
+    let importer = &result.module.id.path;
+    if !crate::module_graph::is_package_init_path(importer) {
+        return;
+    }
+    let Some(all) = &result.all_export_names else {
+        return;
+    };
+    for name in all {
+        if !name.contains('.') {
+            queue.insert((
+                importer.clone(),
+                LoadSpec {
+                    module: crate::module_graph::join_python_specifier(".", name),
+                    fallback_member: None,
+                    notice_on_missing: false,
+                },
+            ));
+        }
+    }
 }
 
 /// Parse one loaded dependency with no changed ranges. Any per-file
@@ -1744,31 +1797,51 @@ fn analyze_dependency(
     path: &[u8],
     bytes: Vec<u8>,
     notices: &mut Vec<Notice>,
+    python_graph: bool,
+    quiet: bool,
 ) -> Option<fd_flow::RevisionAnalysisResult> {
     let label = crate::projection::display_path(path);
+    let mut warn = |message: String| {
+        if !quiet {
+            notices.push(Notice {
+                level: NoticeLevel::Warning,
+                message,
+            });
+        }
+    };
     if fd_git::diff::is_binary(&bytes) {
-        notices.push(Notice {
-            level: NoticeLevel::Warning,
-            message: format!("{label}: import target is binary and was not analyzed"),
-        });
+        warn(format!(
+            "{label}: import target is binary and was not analyzed"
+        ));
         return None;
     }
     let language = language_for_path_bytes(path);
-    // The module graph is the TS/JS family slice: an exact-path target in
-    // another analyzable family (for example `./b.py`) is unsupported for
-    // graph purposes and must stay an incomplete lookup, not load as a
-    // complete-but-empty module.
+    // A dependency loads only into its own family's graph: an exact-path
+    // target in another analyzable family (TS importing `./b.py`, Python
+    // importing `./b.ts`) is unsupported for graph purposes and must stay
+    // an incomplete lookup, not load as a complete-but-empty module.
+    let target_python = matches!(language, Language::Python);
+    if target_python != python_graph {
+        let family = if python_graph {
+            "Python"
+        } else {
+            "TypeScript/JavaScript"
+        };
+        warn(format!("{label}: import target is not a {family} module"));
+        return None;
+    }
     if !matches!(
         language,
-        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+        Language::TypeScript
+            | Language::Tsx
+            | Language::JavaScript
+            | Language::Jsx
+            | Language::Python
     ) {
-        notices.push(Notice {
-            level: NoticeLevel::Warning,
-            message: format!(
-                "{label}: language {} is outside the families supported by flow analysis",
-                language.grammar_id()
-            ),
-        });
+        warn(format!(
+            "{label}: language {} is outside the families supported by flow analysis",
+            language.grammar_id()
+        ));
         return None;
     }
     let result = match fd_flow::analyze(&RevisionAnalysisInput {
@@ -1782,38 +1855,30 @@ fn analyze_dependency(
     }) {
         Ok(result) => result,
         Err(FlowError::UnsupportedLanguage) => {
-            notices.push(Notice {
-                level: NoticeLevel::Warning,
-                message: format!(
-                    "{label}: language {} is outside the families supported by flow analysis",
-                    language.grammar_id()
-                ),
-            });
+            warn(format!(
+                "{label}: language {} is outside the families supported by flow analysis",
+                language.grammar_id()
+            ));
             return None;
         }
         Err(FlowError::InvalidUtf8) => {
-            notices.push(Notice {
-                level: NoticeLevel::Warning,
-                message: format!("{label}: bytes are not valid UTF-8; refusing lossy conversion"),
-            });
+            warn(format!(
+                "{label}: bytes are not valid UTF-8; refusing lossy conversion"
+            ));
             return None;
         }
         Err(FlowError::Internal(message)) => {
-            notices.push(Notice {
-                level: NoticeLevel::Warning,
-                message: format!("{label}: flow analysis failed internally: {message}"),
-            });
+            warn(format!(
+                "{label}: flow analysis failed internally: {message}"
+            ));
             return None;
         }
     };
     if result.parse_status == fd_flow::ParseStatus::PartialParse {
-        notices.push(Notice {
-            level: NoticeLevel::Warning,
-            message: format!(
-                "{label} ({}): parsed partially; nodes in error subtrees or beyond the extraction depth limit are omitted",
-                flow_side_label(side)
-            ),
-        });
+        warn(format!(
+            "{label} ({}): parsed partially; nodes in error subtrees or beyond the extraction depth limit are omitted",
+            flow_side_label(side)
+        ));
     }
     Some(result)
 }
@@ -1840,7 +1905,7 @@ fn build_side_graph(
     state: &mut FlowAnalysisState<'_>,
 ) -> Result<ModuleGraph, FlowFailureReason> {
     let mut graph = ModuleGraph::new(side);
-    let mut queue: BTreeSet<(Vec<u8>, String)> = BTreeSet::new();
+    let mut queue: BTreeSet<(Vec<u8>, LoadSpec)> = BTreeSet::new();
     for entry in prepared {
         match prepared_side(entry, side) {
             PreparedSide::Analyzed {
@@ -1851,6 +1916,7 @@ fn build_side_graph(
                 for specifier in collect_specifiers(result) {
                     queue.insert((importer.clone(), specifier));
                 }
+                enqueue_package_all_submodules(&mut queue, result);
                 graph.insert((**result).clone());
             }
             // A skipped changed side already produced its phase-one notice;
@@ -1877,72 +1943,109 @@ fn build_side_graph(
             PreparedSide::Analyzed { present: false, .. } => {}
         }
     }
-    while let Some((importer, specifier)) = queue.pop_first() {
+    while let Some((importer, request)) = queue.pop_first() {
         state.deadline.check()?;
-        let candidates = specifier_candidates(&importer, &specifier);
-        if candidates.is_empty() {
-            continue;
-        }
+        let python_graph = crate::module_graph::is_python_module_path(&importer);
         let importer_label = crate::projection::display_path(&importer);
+        // Primary specifier first, then the silent submodule fallback
+        // (Python namespace packages have no `__init__.py` to decide on).
+        let mut specs: Vec<(String, bool)> = vec![(request.module.clone(), false)];
+        if let Some(member) = &request.fallback_member {
+            specs.push((
+                crate::module_graph::join_python_specifier(&request.module, member),
+                true,
+            ));
+        }
+        let mut any_candidates = false;
         let mut decided = false;
-        for candidate in &candidates {
-            // First-hit in probe order: a candidate already in the graph
-            // (a changed seed or a module loaded through another specifier)
-            // wins only once every earlier candidate has been probed and
-            // found missing/a directory in this same pass. Skipping the
-            // specifier whenever any candidate is present would let a
-            // later-extension seed shadow an existing earlier file.
-            if graph.get(candidate).is_some() || graph.is_unavailable(candidate) {
-                decided = true;
-                break;
+        for (specifier, is_fallback) in &specs {
+            let candidates = specifier_candidates(&importer, specifier);
+            if candidates.is_empty() {
+                continue;
             }
-            match probe_side_target(repo, pinned, target, side, candidate, &mut state.total_read)? {
-                ProbeOutcome::Missing | ProbeOutcome::Directory => continue,
-                ProbeOutcome::Oversized => {
-                    graph.mark_unavailable(candidate);
-                    state.notices.push(Notice {
-                        level: NoticeLevel::Warning,
-                        message: format!(
-                            "{}: import target exceeds the per-file parser budget and was not analyzed",
-                            crate::projection::display_path(candidate)
-                        ),
-                    });
+            any_candidates = true;
+            for candidate in &candidates {
+                // First-hit in probe order: a candidate already in the graph
+                // (a changed seed or a module loaded through another specifier)
+                // wins only once every earlier candidate has been probed and
+                // found missing/a directory in this same pass. Skipping the
+                // specifier whenever any candidate is present would let a
+                // later-extension seed shadow an existing earlier file.
+                if graph.get(candidate).is_some() || graph.is_unavailable(candidate) {
                     decided = true;
+                    break;
                 }
-                ProbeOutcome::Failed(reason) => {
-                    graph.mark_unavailable(candidate);
-                    state.notices.push(Notice {
-                        level: NoticeLevel::Warning,
-                        message: format!(
-                            "{}: import target could not be read ({reason})",
-                            crate::projection::display_path(candidate)
-                        ),
-                    });
-                    decided = true;
-                }
-                ProbeOutcome::Bytes(bytes) => {
-                    match analyze_dependency(side, candidate, bytes, &mut state.notices) {
-                        Some(result) => {
-                            let loaded_path = result.module.id.path.clone();
-                            for nested in collect_specifiers(&result) {
-                                queue.insert((loaded_path.clone(), nested));
-                            }
-                            graph.insert(result);
+                match probe_side_target(
+                    repo,
+                    pinned,
+                    target,
+                    side,
+                    candidate,
+                    &mut state.total_read,
+                )? {
+                    ProbeOutcome::Missing | ProbeOutcome::Directory => continue,
+                    ProbeOutcome::Oversized => {
+                        graph.mark_unavailable(candidate);
+                        if !is_fallback {
+                            state.notices.push(Notice {
+                                level: NoticeLevel::Warning,
+                                message: format!(
+                                    "{}: import target exceeds the per-file parser budget and was not analyzed",
+                                    crate::projection::display_path(candidate)
+                                ),
+                            });
                         }
-                        None => graph.mark_unavailable(candidate),
+                        decided = true;
                     }
-                    decided = true;
+                    ProbeOutcome::Failed(reason) => {
+                        graph.mark_unavailable(candidate);
+                        if !is_fallback {
+                            state.notices.push(Notice {
+                                level: NoticeLevel::Warning,
+                                message: format!(
+                                    "{}: import target could not be read ({reason})",
+                                    crate::projection::display_path(candidate)
+                                ),
+                            });
+                        }
+                        decided = true;
+                    }
+                    ProbeOutcome::Bytes(bytes) => {
+                        match analyze_dependency(
+                            side,
+                            candidate,
+                            bytes,
+                            &mut state.notices,
+                            python_graph,
+                            *is_fallback,
+                        ) {
+                            Some(result) => {
+                                let loaded_path = result.module.id.path.clone();
+                                for nested in collect_specifiers(&result) {
+                                    queue.insert((loaded_path.clone(), nested));
+                                }
+                                enqueue_package_all_submodules(&mut queue, &result);
+                                graph.insert(result);
+                            }
+                            None => graph.mark_unavailable(candidate),
+                        }
+                        decided = true;
+                    }
+                }
+                if decided {
+                    break;
                 }
             }
             if decided {
                 break;
             }
         }
-        if !decided {
+        if any_candidates && !decided && request.notice_on_missing {
             state.notices.push(Notice {
                 level: NoticeLevel::Warning,
                 message: format!(
-                    "{importer_label}: import {specifier:?} could not be resolved on the {} side",
+                    "{importer_label}: import {:?} could not be resolved on the {} side",
+                    request.module,
                     flow_side_label(side)
                 ),
             });

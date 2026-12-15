@@ -603,3 +603,41 @@ fn flow_json_carries_cross_file_evidence_at_schema_version_1() {
         "counts include the cross-file impact"
     );
 }
+
+#[test]
+fn flow_json_carries_python_cross_file_evidence_at_schema_version_1() {
+    let fixture = Fixture::new();
+    fixture.write("a.py", b"from b import g\n\ndef f():\n    g()\n\nTAG = 1\n");
+    fixture.write("b.py", b"def g():\n    return 1\n");
+    fixture.commit_all("c1");
+    fixture.write("b.py", b"def g():\n    return 2\n");
+    fixture.write("a.py", b"from b import g\n\ndef f():\n    g()\n\nTAG = 2\n");
+
+    let output = cli(fixture.root(), &["flow", "--format", "json"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let doc = json(&output);
+    assert_eq!(
+        doc["schemaVersion"], 1,
+        "Python cross-file evidence keeps wire v1"
+    );
+
+    let files = doc["files"].as_array().expect("files array");
+    let a = files
+        .iter()
+        .find(|file| file["path"] == "a.py")
+        .expect("a.py entry present");
+    let new_side = &a["new"];
+    assert_eq!(new_side["impacted"].as_array().map(|v| v.len()), Some(1));
+    let nodes = new_side["nodes"].as_array().expect("nodes array");
+    let impacted = &new_side["impacted"][0];
+    let via = impacted["via"].as_array().expect("via chain");
+    assert_eq!(via.len(), 2, "site then external callee: {via:?}");
+    let seed = &nodes[via[1].as_u64().expect("index") as usize];
+    assert_eq!(seed["path"], "b.py", "the seed node carries its own path");
+    assert_eq!(seed["pathHex"], "622e7079");
+    assert_eq!(seed["kind"], "callable");
+    assert_eq!(seed["name"], "g");
+    let caller = &nodes[impacted["callable"].as_u64().expect("index") as usize];
+    assert_eq!(caller["path"], "a.py");
+    assert_eq!(caller["name"], "f");
+}
