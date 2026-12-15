@@ -2245,3 +2245,124 @@ fn a_python_range_reads_pinned_dependency_bytes() {
     );
     handle.shutdown();
 }
+
+#[test]
+fn an_intermediate_plain_module_shadows_submodule_imports_end_to_end() {
+    // pkg.py (unchanged) beside pkg/sub.py (changed): `from pkg.sub
+    // import g` fails in CPython ('pkg' is not a package), so the caller
+    // must not be impacted through sub.py.
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.root().join("pkg")).expect("create pkg directory");
+    fixture.write(
+        "a.py",
+        "from pkg.sub import g\n\ndef f():\n    g()\n    return 1\n",
+    );
+    fixture.write("pkg.py", "def g():\n    return 0\n");
+    fixture.write("pkg/sub.py", "def g():\n    return 1\n");
+    fixture.commit_all("c1");
+    fixture.write("pkg/sub.py", "def g():\n    return 2\n");
+    fixture.write(
+        "a.py",
+        "from pkg.sub import g\n\ndef f():\n    g()\n    return 2\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    let file = file_report(report, b"a.py");
+    let SideOutcome::Analyzed {
+        impacted,
+        boundaries,
+        ..
+    } = &file.new
+    else {
+        panic!("the new side must be analyzed: {file:?}");
+    };
+    assert!(
+        impacted.is_empty(),
+        "shadowed submodule must not impact: {impacted:?}"
+    );
+    assert_eq!(
+        boundaries.len(),
+        1,
+        "the call stays a boundary: {boundaries:?}"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn duplicate_missing_import_notices_are_reported_once_per_side() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.root().join("pkg")).expect("create pkg directory");
+    fixture.write(
+        "pkg/a.py",
+        "from .missing import g, h\n\ndef f():\n    g()\n    h()\n    return 1\n",
+    );
+    fixture.commit_all("c1");
+    fixture.write(
+        "pkg/a.py",
+        "from .missing import g, h\n\ndef f():\n    g()\n    h()\n    return 2\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    let missing: Vec<&str> = report
+        .notices
+        .iter()
+        .map(|notice| notice.message.as_str())
+        .filter(|message| message.contains("could not be resolved"))
+        .collect();
+    assert_eq!(
+        missing.len(),
+        2,
+        "one notice per side, not per imported name: {missing:?}"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn an_oversized_fallback_submodule_still_notices() {
+    // `from pkg import sub` combined-probes pkg/sub.py as the silent
+    // fallback; when that existing file is oversized the per-target
+    // warning must still fire (silence is only for missing candidates).
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.root().join("pkg")).expect("create pkg directory");
+    let line = b"# pad pad pad pad pad pad pad pad pad pad\n";
+    let mut big = Vec::new();
+    while big.len() + line.len() <= MAX_PARSER_FILE_BYTES + 1 {
+        big.extend_from_slice(line);
+    }
+    big.extend_from_slice(b"def g():\n    return 1\n");
+    assert!(big.len() > MAX_PARSER_FILE_BYTES);
+    fixture.write("pkg/sub.py", &big);
+    fixture.write(
+        "a.py",
+        "from pkg import sub\n\ndef f():\n    sub()\n    return 1\n",
+    );
+    fixture.commit_all("c1");
+    fixture.write(
+        "a.py",
+        "from pkg import sub\n\ndef f():\n    sub()\n    return 2\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 30000);
+    assert!(!flow_ready(&events).is_empty(), "{events:?}");
+    let report = flow_ready(&events)[0];
+    assert!(
+        report
+            .notices
+            .iter()
+            .any(|notice| notice.message.contains("pkg/sub.py")
+                && notice.message.contains("per-file parser budget")),
+        "oversized fallback target must notice: {report:?}"
+    );
+    handle.shutdown();
+}

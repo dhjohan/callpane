@@ -357,7 +357,12 @@ fn resolve_site_with_graph(
         // target exports. Plain `import mod` binds a module under `name`:
         // a direct call to it can never be a plain callable, so it poisons
         // uniqueness like any unsearchable binding. Member calls
-        // (`mod.g()`) already returned ReceiverUntyped above.
+        // (`mod.g()`) already returned ReceiverUntyped above. A conditional
+        // star import in this module may bind any name, so it poisons
+        // every direct call likewise.
+        if result.unresolved_star_export {
+            complete = false;
+        }
         for import in &result.imports {
             match import {
                 ImportBinding::Named {

@@ -214,8 +214,12 @@ Graph rules for Python, dispatched by the importing file's extension:
   namespace-bound names bind (submodule files not imported into the
   package namespace do not). A name listed in `__all__` but unbound is
   an incomplete lookup, as is any star traversal through a module with
-  unresolved `__all__`. Explicit from-imports ignore `__all__`
-  entirely, as in CPython.
+  unresolved `__all__`, or past a conditional star import that could
+  have bound the name. Explicit from-imports ignore `__all__`
+  entirely, as in CPython. An intermediate dotted segment that
+  resolves to a plain module file (present without a sibling
+  `__init__.py`) is not a package: the whole specifier is unavailable,
+  mirroring CPython's `ModuleNotFoundError`.
 - Dependencies load only into their own family's graph (a TS/JS exact
   `./b.py` or Python `./b.ts` target stays unavailable), with the same
   budgets, deadline checkpoints, staleness brackets, per-side

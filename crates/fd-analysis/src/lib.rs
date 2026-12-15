@@ -1102,10 +1102,18 @@ fn run_flow_analysis_with_deadline(
             new: side_outcome(&entry.new, &new_graph, &new_impact)?,
         });
     }
+    // Identical notices (same level and message) are recorded once: two
+    // load requests for one missing target must not report it twice.
+    let mut notices: Vec<Notice> = Vec::new();
+    for notice in state.notices {
+        if !notices.contains(&notice) {
+            notices.push(notice);
+        }
+    }
     Ok(FileImpactReport {
         generation,
         files,
-        notices: state.notices,
+        notices,
     })
 }
 
@@ -1754,7 +1762,9 @@ fn collect_specifiers(result: &fd_flow::RevisionAnalysisResult) -> Vec<LoadSpec>
                 source_name,
                 ..
             } => push(module, python.then(|| source_name.clone())),
-            ExportBinding::StarReExport { module } => push(module, None),
+            ExportBinding::StarReExport { module } | ExportBinding::ConditionalStar { module } => {
+                push(module, None)
+            }
             ExportBinding::Local { .. } | ExportBinding::Opaque { .. } => {}
         }
     }
@@ -1798,16 +1808,13 @@ fn analyze_dependency(
     bytes: Vec<u8>,
     notices: &mut Vec<Notice>,
     python_graph: bool,
-    quiet: bool,
 ) -> Option<fd_flow::RevisionAnalysisResult> {
     let label = crate::projection::display_path(path);
     let mut warn = |message: String| {
-        if !quiet {
-            notices.push(Notice {
-                level: NoticeLevel::Warning,
-                message,
-            });
-        }
+        notices.push(Notice {
+            level: NoticeLevel::Warning,
+            message,
+        });
     };
     if fd_git::diff::is_binary(&bytes) {
         warn(format!(
@@ -1958,7 +1965,71 @@ fn build_side_graph(
         }
         let mut any_candidates = false;
         let mut decided = false;
-        for (specifier, is_fallback) in &specs {
+        for (specifier, _is_fallback) in &specs {
+            // Intermediate shadowing probes (Python): an intermediate
+            // segment that is a plain module file makes the whole
+            // specifier fail in CPython. Probe those files silently
+            // (missing is the common case) so `resolve_spec` can apply
+            // the rule; existing-but-unanalyzable intermediates notice
+            // like any other existing target.
+            if python_graph {
+                for intermediate in
+                    crate::module_graph::python_intermediate_module_paths(&importer, specifier)
+                {
+                    if graph.get(&intermediate).is_some() || graph.is_unavailable(&intermediate) {
+                        continue;
+                    }
+                    match probe_side_target(
+                        repo,
+                        pinned,
+                        target,
+                        side,
+                        &intermediate,
+                        &mut state.total_read,
+                    )? {
+                        ProbeOutcome::Bytes(bytes) => {
+                            match analyze_dependency(
+                                side,
+                                &intermediate,
+                                bytes,
+                                &mut state.notices,
+                                python_graph,
+                            ) {
+                                Some(result) => {
+                                    let loaded_path = result.module.id.path.clone();
+                                    for nested in collect_specifiers(&result) {
+                                        queue.insert((loaded_path.clone(), nested));
+                                    }
+                                    enqueue_package_all_submodules(&mut queue, &result);
+                                    graph.insert(result);
+                                }
+                                None => graph.mark_unavailable(&intermediate),
+                            }
+                        }
+                        ProbeOutcome::Oversized => {
+                            graph.mark_unavailable(&intermediate);
+                            state.notices.push(Notice {
+                                level: NoticeLevel::Warning,
+                                message: format!(
+                                    "{}: import target exceeds the per-file parser budget and was not analyzed",
+                                    crate::projection::display_path(&intermediate)
+                                ),
+                            });
+                        }
+                        ProbeOutcome::Failed(reason) => {
+                            graph.mark_unavailable(&intermediate);
+                            state.notices.push(Notice {
+                                level: NoticeLevel::Warning,
+                                message: format!(
+                                    "{}: import target could not be read ({reason})",
+                                    crate::projection::display_path(&intermediate)
+                                ),
+                            });
+                        }
+                        ProbeOutcome::Missing | ProbeOutcome::Directory => {}
+                    }
+                }
+            }
             let candidates = specifier_candidates(&importer, specifier);
             if candidates.is_empty() {
                 continue;
@@ -1986,28 +2057,24 @@ fn build_side_graph(
                     ProbeOutcome::Missing | ProbeOutcome::Directory => continue,
                     ProbeOutcome::Oversized => {
                         graph.mark_unavailable(candidate);
-                        if !is_fallback {
-                            state.notices.push(Notice {
-                                level: NoticeLevel::Warning,
-                                message: format!(
-                                    "{}: import target exceeds the per-file parser budget and was not analyzed",
-                                    crate::projection::display_path(candidate)
-                                ),
-                            });
-                        }
+                        state.notices.push(Notice {
+                            level: NoticeLevel::Warning,
+                            message: format!(
+                                "{}: import target exceeds the per-file parser budget and was not analyzed",
+                                crate::projection::display_path(candidate)
+                            ),
+                        });
                         decided = true;
                     }
                     ProbeOutcome::Failed(reason) => {
                         graph.mark_unavailable(candidate);
-                        if !is_fallback {
-                            state.notices.push(Notice {
-                                level: NoticeLevel::Warning,
-                                message: format!(
-                                    "{}: import target could not be read ({reason})",
-                                    crate::projection::display_path(candidate)
-                                ),
-                            });
-                        }
+                        state.notices.push(Notice {
+                            level: NoticeLevel::Warning,
+                            message: format!(
+                                "{}: import target could not be read ({reason})",
+                                crate::projection::display_path(candidate)
+                            ),
+                        });
                         decided = true;
                     }
                     ProbeOutcome::Bytes(bytes) => {
@@ -2017,7 +2084,6 @@ fn build_side_graph(
                             bytes,
                             &mut state.notices,
                             python_graph,
-                            *is_fallback,
                         ) {
                             Some(result) => {
                                 let loaded_path = result.module.id.path.clone();

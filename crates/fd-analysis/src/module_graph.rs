@@ -130,6 +130,10 @@ pub(crate) struct InternalLookup {
     pub candidates: BTreeSet<NodeId>,
     pub complete: bool,
     pub bound: bool,
+    /// The binding came from the package-submodule terminal (a submodule
+    /// file), not from the package namespace: eligible for explicit
+    /// from-imports, but not by itself for no-`__all__` star imports.
+    pub submodule: bool,
 }
 
 impl InternalLookup {
@@ -138,6 +142,7 @@ impl InternalLookup {
             candidates: BTreeSet::new(),
             complete: false,
             bound: false,
+            submodule: false,
         }
     }
 
@@ -146,6 +151,7 @@ impl InternalLookup {
             candidates: BTreeSet::new(),
             complete: true,
             bound,
+            submodule: false,
         }
     }
 }
@@ -240,6 +246,28 @@ impl ModuleGraph {
     /// existing candidate cannot be distinguished from a missing one.
     pub fn resolve_spec(&self, importer_path: &[u8], specifier: &str) -> SpecTarget {
         let importer_family = family_for_path(importer_path);
+        if importer_family == GraphFamily::Python
+            && let Some(base) = python_base_components(importer_path, specifier)
+        {
+            // Intermediate shadowing: a proper prefix that resolves to a
+            // plain module file (present in the graph) without a sibling
+            // `__init__.py` is not a package, so the whole specifier
+            // fails in CPython. First-hit unavailable, never fall-through.
+            for end in 1..base.len() {
+                let prefix = base[..end].join(&b'/');
+                let mut init = prefix.clone();
+                init.extend_from_slice(b"/__init__.py");
+                let mut module_file = prefix;
+                module_file.extend_from_slice(b".py");
+                let init_present =
+                    self.modules.contains_key(&init) || self.unavailable.contains(&init);
+                let module_present = self.modules.contains_key(&module_file)
+                    || self.unavailable.contains(&module_file);
+                if module_present && !init_present {
+                    return SpecTarget::Unavailable;
+                }
+            }
+        }
         for candidate in specifier_candidates(importer_path, specifier) {
             if self.modules.contains_key(&candidate) {
                 // Cross-family defense: a hand-seeded or changed-seed module
@@ -389,6 +417,7 @@ impl ModuleGraph {
                 candidates,
                 complete,
                 bound,
+                submodule: false,
             };
         }
         if exported_name == "default" {
@@ -421,8 +450,10 @@ impl ModuleGraph {
             candidates,
             complete,
             bound,
+            submodule: false,
         }
     }
+
     fn resolve_python_import_rec(
         &self,
         importer_path: &[u8],
@@ -440,11 +471,17 @@ impl ModuleGraph {
                 // callable candidate, but it is bound in the namespace.
                 let joined = join_python_specifier(module_specifier, member);
                 match self.resolve_spec(importer_path, &joined) {
-                    SpecTarget::Found(_) => InternalLookup::empty_complete(true),
+                    SpecTarget::Found(_) => InternalLookup {
+                        candidates: BTreeSet::new(),
+                        complete: true,
+                        bound: true,
+                        submodule: true,
+                    },
                     SpecTarget::Unavailable => InternalLookup {
                         candidates: BTreeSet::new(),
                         complete: false,
                         bound: true,
+                        submodule: true,
                     },
                     SpecTarget::Missing => InternalLookup::incomplete(),
                 }
@@ -477,6 +514,7 @@ impl ModuleGraph {
                         candidates: [callable.clone()].into_iter().collect(),
                         complete: true,
                         bound: true,
+                        submodule: false,
                     });
                 }
                 ExportBinding::Opaque {
@@ -513,14 +551,30 @@ impl ModuleGraph {
                         complete = false;
                     }
                 }
+                ExportBinding::ConditionalStar { module: source } => {
+                    // May or may not have executed: if it could bind this
+                    // name, neither the earlier provider nor the star's
+                    // candidate may be claimed -- poison completeness.
+                    let found =
+                        self.python_star_member(module_path, source, exported_name, active, steps);
+                    union.extend(found.candidates.iter().cloned());
+                    if found.bound {
+                        current = None;
+                        complete = false;
+                    } else if !found.complete {
+                        complete = false;
+                    }
+                }
                 _ => {}
             }
         }
         if let Some(current) = current {
+            let submodule = current.submodule;
             return InternalLookup {
                 candidates: if complete { current.candidates } else { union },
                 complete: complete && current.complete,
                 bound: true,
+                submodule,
             };
         }
         if is_package_init_path(module_path) {
@@ -536,6 +590,7 @@ impl ModuleGraph {
             candidates: union,
             complete,
             bound: false,
+            submodule: false,
         }
     }
 
@@ -571,7 +626,10 @@ impl ModuleGraph {
         let nested = self.resolve_export_rec(module_path, exported_name, active, steps);
         let eligible = match &module.all_export_names {
             Some(all) => all.iter().any(|name| name == exported_name),
-            None => !exported_name.starts_with('_') && nested.bound,
+            // No `__all__`: only public namespace bindings star-bind. A
+            // submodule file that was never imported into the namespace
+            // does not (CPython does not auto-import submodules on star).
+            None => !exported_name.starts_with('_') && nested.bound && !nested.submodule,
         };
         if eligible {
             if !nested.bound {
@@ -582,6 +640,7 @@ impl ModuleGraph {
                     candidates: nested.candidates,
                     complete: false,
                     bound: false,
+                    submodule: false,
                 };
             }
             nested
@@ -608,13 +667,19 @@ impl ModuleGraph {
         module_file.extend_from_slice(b".py");
         for candidate in [init, module_file] {
             if self.modules.contains_key(&candidate) {
-                return InternalLookup::empty_complete(true);
+                return InternalLookup {
+                    candidates: BTreeSet::new(),
+                    complete: true,
+                    bound: true,
+                    submodule: true,
+                };
             }
             if self.unavailable.contains(&candidate) {
                 return InternalLookup {
                     candidates: BTreeSet::new(),
                     complete: false,
                     bound: true,
+                    submodule: true,
                 };
             }
         }
@@ -636,15 +701,12 @@ pub fn specifier_candidates(importer_path: &[u8], specifier: &str) -> Vec<Vec<u8
     }
 }
 
-/// Python candidates for one dotted specifier (`pkg.mod`, `.mod`, `..pkg`,
-/// `.`): package-first (`base/__init__.py`, then `base.py`), matching
-/// CPython's precedence when both exist. Relative specifiers anchor at the
-/// importer's package directory (an `__init__.py` importer's directory is
-/// the package itself); a root-level importer has no package and relative
-/// imports resolve to nothing. Absolute specifiers anchor at the
-/// repository root only -- external modules simply probe missing there.
-/// `.pyi` stubs are never probe targets: they carry no runtime callables.
-pub(crate) fn python_specifier_candidates(importer_path: &[u8], specifier: &str) -> Vec<Vec<u8>> {
+/// The resolved base path components of a Python dotted specifier as
+/// written in `importer_path`, or `None` when the specifier is invalid,
+/// escapes the top-level package, or (for a non-package importer) has no
+/// package anchor. A root-level `__init__.py` importer yields an empty
+/// base: its package directory is the repository root itself.
+fn python_base_components(importer_path: &[u8], specifier: &str) -> Option<Vec<Vec<u8>>> {
     let level = specifier.bytes().take_while(|byte| *byte == b'.').count();
     let remainder = &specifier[level..];
     let segments: Vec<&str> = if remainder.is_empty() {
@@ -662,7 +724,7 @@ pub(crate) fn python_specifier_candidates(importer_path: &[u8], specifier: &str)
         }
     };
     if segments.iter().any(|segment| !valid_identifier(segment)) {
-        return Vec::new();
+        return None;
     }
     let parts: Vec<&[u8]> = importer_path.split(|byte| *byte == b'/').collect();
     let dir_len = parts.len().saturating_sub(1);
@@ -671,18 +733,16 @@ pub(crate) fn python_specifier_candidates(importer_path: &[u8], specifier: &str)
         .filter(|part| !part.is_empty())
         .map(|part| part.to_vec())
         .collect();
-    if level == 1 && base.is_empty() {
-        return Vec::new();
-    }
     if level > 1 {
         for _ in 1..level {
-            if base.pop().is_none() {
-                return Vec::new();
-            }
+            base.pop()?;
         }
         if base.is_empty() {
-            return Vec::new();
+            return None;
         }
+    }
+    if level == 1 && base.is_empty() && !is_package_init_path(importer_path) {
+        return None;
     }
     if level == 0 {
         base.clear();
@@ -690,13 +750,55 @@ pub(crate) fn python_specifier_candidates(importer_path: &[u8], specifier: &str)
     for segment in &segments {
         base.push(segment.as_bytes().to_vec());
     }
-    if base.is_empty() {
-        return Vec::new();
+    if base.is_empty() && !(level == 1 && is_package_init_path(importer_path)) {
+        return None;
     }
+    Some(base)
+}
+
+/// The intermediate plain-module paths (`prefix.py` for every proper
+/// prefix of the resolved base) whose presence without a sibling
+/// `__init__.py` shadows the whole dotted specifier (CPython: an
+/// intermediate segment that is not a package makes the import fail).
+/// The engine probes these silently so the graph can apply the rule.
+pub(crate) fn python_intermediate_module_paths(
+    importer_path: &[u8],
+    specifier: &str,
+) -> Vec<Vec<u8>> {
+    let Some(base) = python_base_components(importer_path, specifier) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for end in 1..base.len() {
+        let mut path = base[..end].join(&b'/');
+        path.extend_from_slice(b".py");
+        out.push(path);
+    }
+    out
+}
+
+/// Python candidates for one dotted specifier (`pkg.mod`, `.mod`, `..pkg`,
+/// `.`): package-first (`base/__init__.py`, then `base.py`), matching
+/// CPython's precedence when both exist. Relative specifiers anchor at the
+/// importer's package directory (an `__init__.py` importer's directory is
+/// the package itself); a root-level non-package importer resolves
+/// nowhere. Absolute specifiers anchor at the repository root only --
+/// external modules simply probe missing there. `.pyi` stubs are never
+/// probe targets: they carry no runtime callables.
+pub(crate) fn python_specifier_candidates(importer_path: &[u8], specifier: &str) -> Vec<Vec<u8>> {
+    let Some(base) = python_base_components(importer_path, specifier) else {
+        return Vec::new();
+    };
+    let level = specifier.bytes().take_while(|byte| *byte == b'.').count();
+    let segments_empty = specifier[level..].is_empty();
     let joined = base.join(&b'/');
     let mut init = joined.clone();
-    init.extend_from_slice(b"/__init__.py");
-    if segments.is_empty() {
+    if joined.is_empty() {
+        init.extend_from_slice(b"__init__.py");
+    } else {
+        init.extend_from_slice(b"/__init__.py");
+    }
+    if segments_empty {
         // A dots-only specifier names the package itself: only its
         // `__init__.py` can be that module (a sibling `pkg.py` is a
         // different, top-level module).

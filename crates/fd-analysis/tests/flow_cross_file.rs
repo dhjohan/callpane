@@ -1156,3 +1156,91 @@ fn python_graph_impact_propagates_across_files_with_exact_chains() {
     assert_eq!(ga_impacted.via, vec![site_a, gb.clone(), site_b, c_helper]);
     assert!(report.boundaries.is_empty(), "{report:?}");
 }
+
+#[test]
+fn an_intermediate_plain_module_shadows_submodule_imports() {
+    // pkg.py exists beside pkg/sub.py: `pkg` is not a package, so
+    // `from pkg.sub import g` fails in CPython and must not claim sub.g.
+    let a = unchanged(
+        RevisionSide::New,
+        "main.py",
+        "from pkg.sub import g\ndef f():\n    g()\n",
+    );
+    let pkg_module = unchanged(RevisionSide::New, "pkg.py", "def g():\n    return 0\n");
+    let sub = unchanged(RevisionSide::New, "pkg/sub.py", "def g():\n    return 1\n");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), pkg_module, sub]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "g");
+    assert_eq!(resolved.level, TruthLevel::Unresolved);
+    assert!(resolved.candidates.is_empty(), "{resolved:?}");
+}
+
+#[test]
+fn a_conditional_star_in_a_barrel_poisons_the_downstream_lookup() {
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from barrel import f\ndef caller():\n    f()\n",
+    );
+    let barrel = unchanged(
+        RevisionSide::New,
+        "barrel.py",
+        "from b import *\nif x:\n    from c import *\n",
+    );
+    let b = unchanged(RevisionSide::New, "b.py", "def f():\n    return 1\n");
+    let c = unchanged(RevisionSide::New, "c.py", "def f():\n    return 2\n");
+    let mut expected = vec![callable_named(&b, "f"), callable_named(&c, "f")];
+    expected.sort();
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), barrel, b, c]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::Unresolved);
+    assert_eq!(resolved.callee, None);
+    assert_eq!(resolved.candidates, expected);
+}
+
+#[test]
+fn a_conditional_star_import_poisons_direct_calls_in_the_importer() {
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        concat!(
+            "from b import *\n",
+            "if x:\n    from c import *\n",
+            "def caller():\n    def f():\n        return 0\n    f()\n",
+        ),
+    );
+    let b = unchanged(RevisionSide::New, "b.py", "def f():\n    return 1\n");
+    let local = callable_named(&a, "f");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), b]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::Unresolved);
+    assert!(resolved.candidates.contains(&local), "{resolved:?}");
+}
+
+#[test]
+fn root_package_candidates_anchor_at_the_repository_root() {
+    assert_eq!(
+        specifier_candidates(b"__init__.py", ".sub"),
+        vec![b"sub/__init__.py".as_slice(), b"sub.py".as_slice(),]
+    );
+    assert_eq!(
+        specifier_candidates(b"__init__.py", "."),
+        vec![b"__init__.py".as_slice()]
+    );
+}
+
+#[test]
+fn a_submodule_file_alone_is_not_star_bound_without_all() {
+    // pkg/__init__.py never imports sub, so `from pkg import *` does not
+    // bind sub's f: unresolved with no candidates (not a claimed edge).
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from pkg import *\ndef caller():\n    f()\n",
+    );
+    let init = unchanged(RevisionSide::New, "pkg/__init__.py", "VALUE = 1\n");
+    let sub = unchanged(RevisionSide::New, "pkg/sub.py", "def f():\n    return 1\n");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), init, sub]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::Unresolved);
+    assert!(resolved.candidates.is_empty(), "{resolved:?}");
+}
