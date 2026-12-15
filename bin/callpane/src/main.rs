@@ -20,8 +20,10 @@
     clippy::let_underscore_must_use
 )]
 
+mod flow_output;
 mod output;
 
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use fd_core::DiffTarget;
@@ -47,10 +49,11 @@ Commands:
   list                  Print the manifest as a list (same target as bare callpane)
   print                 Alias for list
   doctor                Report repository detection, pinned HEAD, and gh CLI presence
+  flow                  Analyze how changed execution flow may be impacted
   pr <n>                Inspect pull request <n> (not implemented yet)
 
 Options:
-      --format <text|json>    Output format for list/print/doctor (default: text)
+      --format <text|json>    Output format for list/print/doctor/flow (default: text)
       --range <A..B>          Select a committed range target (not valid for doctor)
       --base <revision>       Diff local changes against <revision> instead of HEAD
                               (local targets only; not valid for doctor)
@@ -125,6 +128,10 @@ enum Command {
     Doctor {
         format: Format,
     },
+    Flow {
+        target: Target,
+        format: Format,
+    },
     Pr {
         number: u64,
     },
@@ -188,7 +195,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     }
 
     let (mode, rest): (&str, &[String]) = match args.first() {
-        Some(sub) if matches!(sub.as_str(), "list" | "print" | "doctor" | "pr") => {
+        Some(sub) if matches!(sub.as_str(), "list" | "print" | "doctor" | "flow" | "pr") => {
             (sub.as_str(), &args[1..])
         }
         _ => ("launch", args),
@@ -327,6 +334,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         "list" => Command::List { target, format },
         "print" => Command::Print { target, format },
         "doctor" => Command::Doctor { format },
+        "flow" => Command::Flow { target, format },
         _ => Command::Launch {
             target,
             metrics_file,
@@ -359,6 +367,35 @@ fn load_manifest(target: &Target) -> Result<ManifestReport, AppError> {
         SessionManifest::Range(manifest) => ManifestReport::range(&snapshot.target, manifest),
         SessionManifest::Local(manifest) => ManifestReport::local(&snapshot.target, manifest),
     })
+}
+
+/// Analyze `target`'s flow impact through the engine's headless driver and
+/// build the wire document. The CLI never analyzes or builds a manifest
+/// itself: `analyze_flow_headless` is the same single analysis path the
+/// engine session uses, so a headless `flow` read and a session agree by
+/// construction. Any failure (open, flow, engine) is the driver's typed error,
+/// surfaced verbatim as the top-level message; no document exists on failure.
+fn load_flow_document(target: &Target) -> Result<flow_output::FlowDocument, AppError> {
+    let cwd = current_dir()?;
+    let context = RepoContext::discover(&cwd).map_err(git_failed)?;
+    let diff_target = target.diff_target();
+    let flow = fd_analysis::headless::analyze_flow_headless(&context, &diff_target)
+        .map_err(|error| error.to_string())?;
+    Ok(flow_output::FlowDocument::from_headless(&flow))
+}
+
+/// Write the complete document to stdout with a checked `write_all` and an
+/// explicit `flush`. The document is fully built before anything is written,
+/// so the primary error path (open/flow/engine/serialization) emits no stdout.
+fn write_stdout_checked(text: &str) -> Result<(), AppError> {
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(text.as_bytes())
+        .map_err(|error| format!("writing output failed: {error}"))?;
+    stdout
+        .flush()
+        .map_err(|error| format!("flushing output failed: {error}"))?;
+    Ok(())
 }
 
 /// Build the doctor report: repository detection, pinned HEAD, gh presence.
@@ -455,6 +492,20 @@ fn execute(command: &Command) -> Result<i32, AppError> {
         Command::Doctor { format } => {
             let report = load_doctor_report()?;
             render_doctor(&report, *format)?;
+            Ok(0)
+        }
+        Command::Flow { target, format } => {
+            // Build the whole document before writing anything: on any
+            // open/flow/engine/serialization failure, stdout stays empty and
+            // the failure is the top-level message on stderr with exit 1.
+            let document = load_flow_document(target)?;
+            let output = match format {
+                Format::Text => document.to_text(),
+                Format::Json => document
+                    .to_json()
+                    .map_err(|error| format!("JSON rendering failed: {error}"))?,
+            };
+            write_stdout_checked(&output)?;
             Ok(0)
         }
     }

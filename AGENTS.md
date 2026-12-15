@@ -39,10 +39,14 @@ with `present: false` (absence is never a suppression reason; a side is skipped
 only for a stated one). The headless driver `fd_analysis::headless::analyze_flow_headless`
 (S10b3, ADR 0009) runs one worker per read -- `Open { generation: 0 }` then
 `AnalyzeFlow`, exactly one `SessionOpened` then one terminal event, progress
-ignored, a private 120-second wait, and worker shutdown on every return path;
-a failure carries no snapshot and no partial report. Content hashing lands
-with the cache slice. The `flow` CLI (S10b4) and cross-file resolution and
-binding/constructor modelling are next.
+ignored, a private 120-second-per-phase wait, and worker shutdown on every
+return path; a failure carries no snapshot and no partial report. The
+`callpane flow` command (S10b4) renders that driver's read through one
+CLI-owned DTO (`flow_output.rs`): text and JSON share it, every path carries
+`path`/`pathHex`/`pathIsLossy`, counts are CLI-computed, exit 0 includes
+skipped/partial sides, exit 1 (no stdout) covers open/flow/engine failures,
+and the CLI never builds a manifest itself. Content hashing lands with the
+cache slice. Cross-file resolution and binding/constructor modelling are next.
 
 Dependency direction and the workspace's architectural rules are now enforced by
 tests, not only by review: `crates/fd-core/tests/architecture.rs` (workspace
