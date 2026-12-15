@@ -465,6 +465,8 @@ mod projection_tests {
             unresolved_import_locals: Vec::new(),
             unresolved_export_names: Vec::new(),
             unresolved_star_export: false,
+            all_export_names: None,
+            all_export_unresolved: false,
             suppression: None,
         }
     }

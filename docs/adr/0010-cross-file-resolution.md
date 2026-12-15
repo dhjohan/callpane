@@ -169,3 +169,58 @@ wrapper. The combined report is grouped back into the existing per-file
 `FileImpact` outcomes, and projections resolve nodes from the whole graph
 catalog, so a cross-file evidence node carries its own module's path. No
 wire field, truth level, or reason label changes; `schemaVersion` stays 1.
+
+### S11C: Python graph resolution (landed)
+
+`fd-flow` records module-level Python bindings only (direct `module`
+children): plain/from/relative/star imports, top-level function/async/
+decorated definitions, lambda assignments and identifier aliases resolved
+by exact callable range, class and non-callable occupancy as ordered
+`Opaque` provider events, conditional compound bindings recorded opaque,
+and `__all__` tracking (`all_export_names` for a final literal
+list/tuple, `all_export_unresolved` otherwise). Nested and
+`TYPE_CHECKING`-conditional imports never become module exports;
+`__future__` imports record nothing.
+
+Graph rules for Python, dispatched by the importing file's extension:
+
+- Specifiers are the dotted text as written, leading dots preserved.
+  Relative specifiers anchor lexically at the importer's package
+  directory (an `__init__.py` importer's directory is the package);
+  a root-level importer has no package and resolves nowhere. Absolute
+  specifiers anchor at the repository root only -- external modules
+  probe missing there and stay quiet (no notice), unlike relative
+  misses, which notice. Probing is package-first (`base/__init__.py`,
+  then `base.py`), verified against CPython; `.pyi` stubs are never
+  probe targets (changed stubs still seed single-file analysis).
+  First-hit and unavailable-winner rules mirror TS/JS.
+- Only `Direct` calls resolve: from-imports (named/aliased) through
+  attribute lookup, and star imports through the target's star rules.
+  Plain `import mod` binds a module, so a direct call to that name
+  poisons uniqueness; member calls (`mod.g()`, `pkg.sub.g()`) stay
+  `ReceiverUntyped` in this slice -- supporting them needs a receiver
+  chain on the call site, deferred.
+- Export lookup is last-binding-wins over the ordered providers
+  (`Local`/`Opaque`/`ReExport`/`StarReExport`), mirroring module
+  namespace execution. There is no `default` concept. For
+  `from pkg import member`, an attribute bound in `pkg/__init__.py`
+  wins; only when unbound does the submodule terminal apply (a bound
+  submodule module is complete-empty for direct calls). The loader
+  combined-probes the module specifier plus a silent joined-submodule
+  fallback, so namespace packages (no `__init__.py`) resolve, and it
+  silently loads `__all__`-listed submodules of packages.
+- Star eligibility: a literal `__all__` binds exactly its names
+  (including underscore names); without one, only public
+  namespace-bound names bind (submodule files not imported into the
+  package namespace do not). A name listed in `__all__` but unbound is
+  an incomplete lookup, as is any star traversal through a module with
+  unresolved `__all__`, or past a conditional star import that could
+  have bound the name. Explicit from-imports ignore `__all__`
+  entirely, as in CPython. An intermediate dotted segment that
+  resolves to a plain module file (present without a sibling
+  `__init__.py`) is not a package: the whole specifier is unavailable,
+  mirroring CPython's `ModuleNotFoundError`.
+- Dependencies load only into their own family's graph (a TS/JS exact
+  `./b.py` or Python `./b.ts` target stays unavailable), with the same
+  budgets, deadline checkpoints, staleness brackets, per-side
+  isolation, and grouping/projection as S11B. No wire change.

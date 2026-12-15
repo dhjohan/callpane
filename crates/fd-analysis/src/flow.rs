@@ -349,6 +349,63 @@ fn resolve_site_with_graph(
     {
         complete = false;
     }
+    if crate::module_graph::is_python_module_path(&result.module.id.path)
+        && site.kind == CallKind::Direct
+    {
+        // Python (S11C): from-imports resolve through the package/module
+        // lookup; star imports bind whatever `__all__`/public names the
+        // target exports. Plain `import mod` binds a module under `name`:
+        // a direct call to it can never be a plain callable, so it poisons
+        // uniqueness like any unsearchable binding. Member calls
+        // (`mod.g()`) already returned ReceiverUntyped above. A conditional
+        // star import in this module may bind any name, so it poisons
+        // every direct call likewise.
+        if result.unresolved_star_export {
+            complete = false;
+        }
+        for import in &result.imports {
+            match import {
+                ImportBinding::Named {
+                    module,
+                    local,
+                    exported,
+                } if local == name => {
+                    let Some(graph) = graph else {
+                        complete = false;
+                        continue;
+                    };
+                    let lookup =
+                        graph.resolve_python_import(&result.module.id.path, module, exported);
+                    candidates.extend(lookup.candidates);
+                    complete = complete && lookup.complete;
+                }
+                ImportBinding::Star { module } => {
+                    let Some(graph) = graph else {
+                        complete = false;
+                        continue;
+                    };
+                    match graph.resolve_spec(&result.module.id.path, module) {
+                        SpecTarget::Found(target_path) => {
+                            let lookup = graph.resolve_star_import(&target_path, name);
+                            candidates.extend(lookup.candidates);
+                            complete = complete && lookup.complete;
+                        }
+                        SpecTarget::Unavailable | SpecTarget::Missing => {
+                            complete = false;
+                        }
+                    }
+                }
+                ImportBinding::Namespace { local, .. } if local == name => {
+                    complete = false;
+                }
+                ImportBinding::Default { local, .. } if local == name => {
+                    complete = false;
+                }
+                _ => {}
+            }
+        }
+        return outcome_from_candidates(site, caller, candidates.into_iter().collect(), complete);
+    }
     if site.kind == CallKind::Direct && !name.contains("::") {
         for import in &result.imports {
             let (module_specifier, exported_name) = match import {

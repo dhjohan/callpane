@@ -1967,3 +1967,402 @@ fn a_non_ts_exact_dependency_target_stays_unresolved() {
     );
     handle.shutdown();
 }
+
+#[test]
+fn a_changed_python_dependency_impacts_its_importer_across_files() {
+    let fixture = Fixture::new();
+    fixture.write("a.py", "from b import g\n\ndef f():\n    g()\n\nTAG = 1\n");
+    fixture.write("b.py", "def g():\n    return 1\n");
+    fixture.commit_all("c1");
+    fixture.write("b.py", "def g():\n    return 2\n");
+    fixture.write("a.py", "from b import g\n\ndef f():\n    g()\n\nTAG = 2\n");
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    let file = file_report(report, b"a.py");
+    let SideOutcome::Analyzed {
+        changed,
+        impacted,
+        projection,
+        ..
+    } = &file.new
+    else {
+        panic!("the new side must be analyzed: {file:?}");
+    };
+    assert_eq!(impacted.len(), 1, "exactly f is impacted: {impacted:?}");
+    let impacted = &impacted[0];
+    assert!(!changed.contains(&impacted.callable), "{impacted:?}");
+    let last = impacted.via.last().expect("chain ends at the seed");
+    assert_eq!(last.path, b"b.py".as_slice(), "seed path: {last:?}");
+    let projected = &projection.nodes[projection.impacted[0].via[1]];
+    assert_eq!(projected.path, b"b.py".as_slice());
+    assert_eq!(projected.name.as_deref(), Some("g"));
+    handle.shutdown();
+}
+
+#[test]
+fn a_python_package_init_reexport_impacts_through_the_implementation() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.root().join("pkg")).expect("create pkg directory");
+    fixture.write(
+        "a.py",
+        "from pkg import g\n\ndef f():\n    g()\n\nTAG = 1\n",
+    );
+    fixture.write("pkg/__init__.py", "from .impl import g\n");
+    fixture.write("pkg/impl.py", "def g():\n    return 1\n");
+    fixture.commit_all("c1");
+    fixture.write("pkg/impl.py", "def g():\n    return 2\n");
+    fixture.write(
+        "a.py",
+        "from pkg import g\n\ndef f():\n    g()\n\nTAG = 2\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    let file = file_report(report, b"a.py");
+    let SideOutcome::Analyzed {
+        impacted,
+        projection,
+        ..
+    } = &file.new
+    else {
+        panic!("the new side must be analyzed: {file:?}");
+    };
+    assert_eq!(
+        impacted.len(),
+        1,
+        "f impacted via pkg/impl.py: {impacted:?}"
+    );
+    assert!(
+        projection
+            .nodes
+            .iter()
+            .any(|node| node.path == b"pkg/impl.py".as_slice() && node.name.as_deref() == Some("g")),
+        "the implementation node must be projected: {projection:?}"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn a_namespace_package_submodule_loads_without_an_init_file() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.root().join("pkg")).expect("create pkg directory");
+    fixture.write(
+        "a.py",
+        "from pkg.sub import g\n\ndef f():\n    g()\n\nTAG = 1\n",
+    );
+    fixture.write("pkg/sub.py", "def g():\n    return 1\n");
+    fixture.commit_all("c1");
+    fixture.write("pkg/sub.py", "def g():\n    return 2\n");
+    fixture.write(
+        "a.py",
+        "from pkg.sub import g\n\ndef f():\n    g()\n\nTAG = 2\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    let file = file_report(report, b"a.py");
+    let SideOutcome::Analyzed { impacted, .. } = &file.new else {
+        panic!("the new side must be analyzed: {file:?}");
+    };
+    assert_eq!(impacted.len(), 1, "f impacted via pkg/sub.py: {impacted:?}");
+    handle.shutdown();
+}
+
+#[test]
+fn a_missing_relative_python_import_notices_but_absolute_does_not() {
+    // Relative specifiers name in-repo modules: a miss is a notice plus a
+    // boundary, never a whole-analysis failure. (The importer sits in a
+    // package directory so the relative specifier has candidates at all;
+    // a root-level script's relative imports resolve nowhere by design.)
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.root().join("pkg")).expect("create pkg directory");
+    fixture.write(
+        "pkg/a.py",
+        "from .missing import g\n\ndef f():\n    g()\n    return 1\n",
+    );
+    fixture.commit_all("c1");
+    fixture.write(
+        "pkg/a.py",
+        "from .missing import g\n\ndef f():\n    g()\n    return 2\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    assert!(!flow_ready(&events).is_empty(), "{events:?}");
+    let report = flow_ready(&events)[0];
+    assert!(
+        report
+            .notices
+            .iter()
+            .any(|notice| notice.message.contains("could not be resolved")),
+        "relative miss must notice: {report:?}"
+    );
+    handle.shutdown();
+
+    // Absolute specifiers may be external (stdlib/site-packages): quiet.
+    let fixture = Fixture::new();
+    fixture.write(
+        "a.py",
+        "from os import getcwd\n\ndef f():\n    getcwd()\n    return 1\n",
+    );
+    fixture.commit_all("c1");
+    fixture.write(
+        "a.py",
+        "from os import getcwd\n\ndef f():\n    getcwd()\n    return 2\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    assert!(
+        !report
+            .notices
+            .iter()
+            .any(|notice| notice.message.contains("could not be resolved")),
+        "absolute external miss must not notice: {report:?}"
+    );
+    let file = file_report(report, b"a.py");
+    let SideOutcome::Analyzed { boundaries, .. } = &file.new else {
+        panic!("the new side must be analyzed: {file:?}");
+    };
+    assert_eq!(
+        boundaries.len(),
+        1,
+        "the call stays a boundary: {boundaries:?}"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn a_python_package_wins_over_a_same_named_module_file() {
+    // pkg/__init__.py (unchanged) precedes pkg.py (changed seed) in probe
+    // order, so `from pkg import g` binds the package's g: no impact.
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.root().join("pkg")).expect("create pkg directory");
+    fixture.write(
+        "a.py",
+        "from pkg import g\n\ndef f():\n    g()\n\nTAG = 1\n",
+    );
+    fixture.write("pkg/__init__.py", "def g():\n    return 1\n");
+    fixture.write("pkg.py", "def g():\n    return 1\n");
+    fixture.commit_all("c1");
+    fixture.write("pkg.py", "def g():\n    return 2\n");
+    fixture.write(
+        "a.py",
+        "from pkg import g\n\ndef f():\n    g()\n\nTAG = 2\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    let file = file_report(report, b"a.py");
+    let SideOutcome::Analyzed {
+        impacted,
+        projection,
+        ..
+    } = &file.new
+    else {
+        panic!("the new side must be analyzed: {file:?}");
+    };
+    assert!(
+        impacted.is_empty(),
+        "package-first probing must not impact via pkg.py: {impacted:?}"
+    );
+    assert!(
+        projection
+            .nodes
+            .iter()
+            .all(|node| node.path != b"pkg.py".as_slice()),
+        "no pkg.py node may appear: {projection:?}"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn a_python_range_reads_pinned_dependency_bytes() {
+    let fixture = Fixture::new();
+    fixture.write("a.py", "from b import g\n\ndef f():\n    g()\n\nTAG = 1\n");
+    fixture.write("b.py", "def g():\n    return 1\n");
+    let c1 = fixture.commit_all("c1");
+    fixture.write("b.py", "def g():\n    return 22\n");
+    fixture.write("a.py", "from b import g\n\ndef f():\n    g()\n\nTAG = 2\n");
+    let c2 = fixture.commit_all("c2");
+    fixture.write("b.py", "def g():\n    return 333\n");
+    let _c3 = fixture.commit_all("c3");
+
+    let handle = spawn(fixture.root());
+    handle.send(EngineCommand::Open {
+        target: DiffTarget::Range {
+            from: c1.clone(),
+            to: c2.clone(),
+        },
+        generation: 1,
+    });
+    let events = drain_until(&handle, is_opened, 8000);
+    assert!(is_opened(&events), "range session must open: {events:?}");
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    let file = file_report(report, b"a.py");
+    let SideOutcome::Analyzed {
+        impacted,
+        projection,
+        ..
+    } = &file.new
+    else {
+        panic!("the new side must be analyzed: {file:?}");
+    };
+    assert_eq!(
+        impacted.len(),
+        1,
+        "f impacted via pinned b.py: {impacted:?}"
+    );
+    // The seed node's byte range comes from c2's b.py (return 22), never
+    // c3/HEAD's (return 333).
+    let seed_index = projection.impacted[0].via[1];
+    let seed = &projection.nodes[seed_index];
+    assert_eq!(seed.path, b"b.py".as_slice());
+    assert_eq!(
+        seed.end_byte, 22,
+        "seed range must be c2's (return 22, no trailing newline), not HEAD's: {seed:?}"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn an_intermediate_plain_module_shadows_submodule_imports_end_to_end() {
+    // pkg.py (unchanged) beside pkg/sub.py (changed): `from pkg.sub
+    // import g` fails in CPython ('pkg' is not a package), so the caller
+    // must not be impacted through sub.py.
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.root().join("pkg")).expect("create pkg directory");
+    fixture.write(
+        "a.py",
+        "from pkg.sub import g\n\ndef f():\n    g()\n    return 1\n",
+    );
+    fixture.write("pkg.py", "def g():\n    return 0\n");
+    fixture.write("pkg/sub.py", "def g():\n    return 1\n");
+    fixture.commit_all("c1");
+    fixture.write("pkg/sub.py", "def g():\n    return 2\n");
+    fixture.write(
+        "a.py",
+        "from pkg.sub import g\n\ndef f():\n    g()\n    return 2\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    let file = file_report(report, b"a.py");
+    let SideOutcome::Analyzed {
+        impacted,
+        boundaries,
+        ..
+    } = &file.new
+    else {
+        panic!("the new side must be analyzed: {file:?}");
+    };
+    assert!(
+        impacted.is_empty(),
+        "shadowed submodule must not impact: {impacted:?}"
+    );
+    assert_eq!(
+        boundaries.len(),
+        1,
+        "the call stays a boundary: {boundaries:?}"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn duplicate_missing_import_notices_are_reported_once_per_side() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.root().join("pkg")).expect("create pkg directory");
+    fixture.write(
+        "pkg/a.py",
+        "from .missing import g, h\n\ndef f():\n    g()\n    h()\n    return 1\n",
+    );
+    fixture.commit_all("c1");
+    fixture.write(
+        "pkg/a.py",
+        "from .missing import g, h\n\ndef f():\n    g()\n    h()\n    return 2\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    let missing: Vec<&str> = report
+        .notices
+        .iter()
+        .map(|notice| notice.message.as_str())
+        .filter(|message| message.contains("could not be resolved"))
+        .collect();
+    assert_eq!(
+        missing.len(),
+        2,
+        "one notice per side, not per imported name: {missing:?}"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn an_oversized_fallback_submodule_still_notices() {
+    // `from pkg import sub` combined-probes pkg/sub.py as the silent
+    // fallback; when that existing file is oversized the per-target
+    // warning must still fire (silence is only for missing candidates).
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.root().join("pkg")).expect("create pkg directory");
+    let line = b"# pad pad pad pad pad pad pad pad pad pad\n";
+    let mut big = Vec::new();
+    while big.len() + line.len() <= MAX_PARSER_FILE_BYTES + 1 {
+        big.extend_from_slice(line);
+    }
+    big.extend_from_slice(b"def g():\n    return 1\n");
+    assert!(big.len() > MAX_PARSER_FILE_BYTES);
+    fixture.write("pkg/sub.py", &big);
+    fixture.write(
+        "a.py",
+        "from pkg import sub\n\ndef f():\n    sub()\n    return 1\n",
+    );
+    fixture.commit_all("c1");
+    fixture.write(
+        "a.py",
+        "from pkg import sub\n\ndef f():\n    sub()\n    return 2\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 30000);
+    assert!(!flow_ready(&events).is_empty(), "{events:?}");
+    let report = flow_ready(&events)[0];
+    assert!(
+        report
+            .notices
+            .iter()
+            .any(|notice| notice.message.contains("pkg/sub.py")
+                && notice.message.contains("per-file parser budget")),
+        "oversized fallback target must notice: {report:?}"
+    );
+    handle.shutdown();
+}
