@@ -877,9 +877,7 @@ fn finalize_exports(
                             exported_name: exported_name.clone(),
                             source_name: source_name.clone(),
                         }),
-                        ImportBinding::Default { module, local }
-                            if local == &local_name =>
-                        {
+                        ImportBinding::Default { module, local } if local == &local_name => {
                             Some(ExportBinding::ReExport {
                                 module: module.clone(),
                                 exported_name: exported_name.clone(),
@@ -1238,9 +1236,7 @@ impl Extractor<'_> {
                 }
             } else if matches!(
                 declaration.kind(),
-                "class_declaration"
-                    | "abstract_class_declaration"
-                    | "enum_declaration"
+                "class_declaration" | "abstract_class_declaration" | "enum_declaration"
             ) && let Some(name_node) = declaration.child_by_field_name("name")
                 && let Some(exported_name) = ts_symbol_text(name_node, self.bytes)
             {

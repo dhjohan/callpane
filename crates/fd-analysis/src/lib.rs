@@ -33,6 +33,7 @@
 
 pub mod flow;
 pub mod headless;
+pub mod module_graph;
 pub mod projection;
 
 use std::fmt;

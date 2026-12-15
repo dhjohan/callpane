@@ -14,6 +14,7 @@ use fd_flow::{
 };
 
 use crate::flow::{ImpactBoundary, Impacted, TruthLevel, UnresolvedReason};
+use crate::module_graph::ModuleGraph;
 
 /// Deterministic projected evidence for one side of one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,30 +248,76 @@ pub(crate) fn project_side(
     impacted: &[Impacted],
     boundaries: &[ImpactBoundary],
 ) -> Result<SideProjection, crate::FlowFailureReason> {
+    project_with_results(
+        &[result],
+        result,
+        failure_path,
+        changed,
+        impacted,
+        boundaries,
+    )
+}
+
+/// Build the projection for one changed file's side from its whole
+/// same-side graph (ADR 0010): referenced ids may name callables and call
+/// sites in loaded dependency modules, and each projected node carries its
+/// own module's path. `result` supplies the side's own parse status. A
+/// referenced id missing from the graph is the same defensive terminal
+/// failure as in [`project_side`].
+pub(crate) fn project_side_with_graph(
+    graph: &ModuleGraph,
+    result: &RevisionAnalysisResult,
+    failure_path: &[u8],
+    changed: &[NodeId],
+    impacted: &[Impacted],
+    boundaries: &[ImpactBoundary],
+) -> Result<SideProjection, crate::FlowFailureReason> {
+    let results: Vec<&RevisionAnalysisResult> = graph.modules().values().collect();
+    project_with_results(
+        &results,
+        result,
+        failure_path,
+        changed,
+        impacted,
+        boundaries,
+    )
+}
+
+fn project_with_results(
+    results: &[&RevisionAnalysisResult],
+    root: &RevisionAnalysisResult,
+    failure_path: &[u8],
+    changed: &[NodeId],
+    impacted: &[Impacted],
+    boundaries: &[ImpactBoundary],
+) -> Result<SideProjection, crate::FlowFailureReason> {
     let referenced = referenced_ids(changed, impacted, boundaries);
     let mut candidates: Vec<(NodeId, ProjectedNode)> = Vec::with_capacity(referenced.len());
 
-    if referenced.contains(&result.module.id) {
-        candidates.push((
-            result.module.id.clone(),
-            project_callable(&result.module, None),
-        ));
-    }
-    for callable in &result.callables {
-        if referenced.contains(&callable.id) {
+    for result in results {
+        if referenced.contains(&result.module.id) {
             candidates.push((
-                callable.id.clone(),
-                project_callable(callable, Some(callable.kind)),
+                result.module.id.clone(),
+                project_callable(&result.module, None),
             ));
         }
-    }
-    for callsite in &result.callsites {
-        if referenced.contains(&callsite.id) {
-            candidates.push((callsite.id.clone(), project_callsite(callsite)));
+        for callable in &result.callables {
+            if referenced.contains(&callable.id) {
+                candidates.push((
+                    callable.id.clone(),
+                    project_callable(callable, Some(callable.kind)),
+                ));
+            }
+        }
+        for callsite in &result.callsites {
+            if referenced.contains(&callsite.id) {
+                candidates.push((callsite.id.clone(), project_callsite(callsite)));
+            }
         }
     }
 
     candidates.sort_by(|(left, _), (right, _)| left.cmp(right));
+    candidates.dedup_by(|a, b| a.0 == b.0);
     if candidates.len() != referenced.len() {
         return Err(failure(
             failure_path,
@@ -317,7 +364,7 @@ pub(crate) fn project_side(
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(SideProjection {
-        parse_status: parse_status_label(result.parse_status),
+        parse_status: parse_status_label(root.parse_status),
         nodes,
         changed,
         impacted,
