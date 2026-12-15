@@ -433,6 +433,8 @@ mod projection_tests {
                 changed: true,
                 partial: false,
             }],
+            imports: Vec::new(),
+            exports: Vec::new(),
             suppression: None,
         }
     }

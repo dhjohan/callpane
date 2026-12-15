@@ -46,6 +46,11 @@
 //!   NoncomputedMember (Go has no `this`, so no ThisMethod), `index_expression`
 //!   is Computed.
 //!
+//! Cross-file metadata (TypeScript/JavaScript only): the analyzer also records
+//! the static import/export edges needed by the module graph. Other families
+//! produce empty import/export lists until their family slices land; the
+//! serialized flow contract is unchanged.
+//!
 //! Binding decision: [`CallKind::ConstructorCall`] remains a TS/JS-only shape
 //! (`new_expression`). Python, Rust, and Go have no `new`-expression node, so
 //! their constructor-ish calls (`ClassName()`, `Foo::new()`, `new(T)`) are
@@ -67,7 +72,7 @@
     clippy::let_underscore_must_use
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use fd_core::{Language, SourceRange};
@@ -221,6 +226,92 @@ pub struct CallSite {
     pub partial: bool,
 }
 
+/// A static import declaration from a TypeScript/JavaScript module.
+///
+/// Specifier text is present only when it is one static string literal with
+/// no escapes; otherwise the import is absent so the resolver keeps the call
+/// unresolved instead of guessing. `module` is the exact decoded specifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportBinding {
+    /// `import { exported as local } from "module"`.
+    Named {
+        /// The module specifier exactly as written.
+        module: String,
+        /// The local binding introduced by the import.
+        local: String,
+        /// The name exported by the target module.
+        exported: String,
+    },
+    /// `import local from "module"`.
+    Default {
+        /// The module specifier exactly as written.
+        module: String,
+        /// The local binding introduced by the import.
+        local: String,
+    },
+    /// `import * as local from "module"`.
+    Namespace {
+        /// The module specifier exactly as written.
+        module: String,
+        /// The local namespace binding.
+        local: String,
+    },
+    /// `import "module"`: no bindings are introduced.
+    SideEffect {
+        /// The module specifier exactly as written.
+        module: String,
+    },
+}
+
+/// A static export edge extracted from one module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportBinding {
+    /// `export function f`, `export const f = () => {}`, or `export { f }`.
+    Local {
+        /// The externally visible name, or `default` for a default export.
+        exported_name: String,
+        /// The callable exported under that name.
+        callable: NodeId,
+    },
+    /// `export { f as g } from "./mod"` -- the callable lives elsewhere.
+    ReExport {
+        /// The module specifier exactly as written.
+        module: String,
+        /// The externally visible name exported by this module.
+        exported_name: String,
+        /// The name looked up in the target module.
+        source_name: String,
+    },
+    /// `export * from "./mod"` -- candidates come from the target module.
+    StarReExport {
+        /// The module specifier exactly as written.
+        module: String,
+    },
+}
+
+/// A binding recorded while export declarations are walked. Local ranges are
+/// resolved to callables after the walk so argument evaluation order does not
+/// matter.
+#[derive(Debug, Clone)]
+enum PendingExport {
+    LocalRange {
+        exported_name: String,
+        range: std::ops::Range<usize>,
+    },
+    LocalName {
+        exported_name: String,
+        local_name: String,
+    },
+    ReExport {
+        module: String,
+        exported_name: String,
+        source_name: String,
+    },
+    StarReExport {
+        module: String,
+    },
+}
+
 /// Whether a file parsed cleanly or partially.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseStatus {
@@ -242,6 +333,10 @@ pub struct RevisionAnalysisResult {
     pub callables: Vec<Callable>,
     /// Call sites found in valid (non-ERROR/MISSING) subtrees.
     pub callsites: Vec<CallSite>,
+    /// Static import declarations, in source order.
+    pub imports: Vec<ImportBinding>,
+    /// Static export edges, in source order.
+    pub exports: Vec<ExportBinding>,
     /// Optional suppression carried from the input.
     pub suppression: Option<fd_core::RevisionSuppression>,
 }
@@ -309,6 +404,8 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
             module,
             callables: Vec::new(),
             callsites: Vec::new(),
+            imports: Vec::new(),
+            exports: Vec::new(),
             suppression: Some(suppression),
         });
     }
@@ -333,6 +430,9 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
         changed_ranges: &input.changed_ranges,
         callables: Vec::new(),
         callsites: Vec::new(),
+        imports: Vec::new(),
+        pending_exports: Vec::new(),
+        const_bindings: Vec::new(),
         ordinals: BTreeMap::new(),
         depth_limited: false,
     };
@@ -345,13 +445,21 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
     };
     let mut callables = extractor.callables;
     let mut callsites = extractor.callsites;
+    let imports = extractor.imports;
     callables.sort_by(|a, b| a.id.cmp(&b.id));
     callsites.sort_by(|a, b| a.id.cmp(&b.id));
+    let exports = finalize_exports(
+        extractor.pending_exports,
+        &callables,
+        &extractor.const_bindings,
+    );
     Ok(RevisionAnalysisResult {
         parse_status,
         module,
         callables,
         callsites,
+        imports,
+        exports,
         suppression: input.suppression,
     })
 }
@@ -617,6 +725,144 @@ fn classify_go_call(node: tree_sitter::Node<'_>, bytes: &[u8]) -> (CallKind, Opt
     }
 }
 
+fn find_child<'n>(node: tree_sitter::Node<'n>, kind: &str) -> Option<tree_sitter::Node<'n>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find(|child| child.kind() == kind)
+}
+
+fn has_unnamed_child(node: tree_sitter::Node<'_>, kind: &str) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor).any(|child| child.kind() == kind)
+}
+
+fn ts_static_string(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<String> {
+    if node.kind() != "string" {
+        return None;
+    }
+    let mut out = String::new();
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        match child.kind() {
+            "string_fragment" => out.push_str(node_text(&child, bytes)?),
+            "escape_sequence" => return None,
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+fn ts_module_specifier(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<String> {
+    let source = node.child_by_field_name("source")?;
+    ts_static_string(source, bytes)
+}
+
+fn ts_symbol_text(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<String> {
+    match node.kind() {
+        "identifier" | "property_identifier" | "type_identifier" => {
+            node_text(&node, bytes).map(str::to_owned)
+        }
+        "string" => ts_static_string(node, bytes),
+        _ => None,
+    }
+}
+
+fn is_function_like_declaration(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function_declaration" | "generator_function_declaration"
+    )
+}
+
+fn is_callable_expression_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "arrow_function" | "function_expression" | "generator_function"
+    )
+}
+
+fn find_callable_expression(node: tree_sitter::Node<'_>) -> Option<std::ops::Range<usize>> {
+    let mut current = node;
+    loop {
+        if is_callable_expression_kind(current.kind()) {
+            return Some(current.start_byte()..current.end_byte());
+        }
+        match current.kind() {
+            "parenthesized_expression" | "as_expression" | "satisfies_expression" => {
+                current = current.named_child(0)?;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn finalize_exports(
+    pending_exports: Vec<PendingExport>,
+    callables: &[Callable],
+    const_bindings: &[(String, std::ops::Range<usize>)],
+) -> Vec<ExportBinding> {
+    let mut exports = Vec::new();
+    for pending in pending_exports {
+        match pending {
+            PendingExport::LocalRange {
+                exported_name,
+                range,
+            } => {
+                for callable in callables
+                    .iter()
+                    .filter(|callable| callable.id.byte_range == range)
+                {
+                    exports.push(ExportBinding::Local {
+                        exported_name: exported_name.clone(),
+                        callable: callable.id.clone(),
+                    });
+                }
+            }
+            PendingExport::LocalName {
+                exported_name,
+                local_name,
+            } => {
+                let mut ids = BTreeSet::new();
+                for callable in callables
+                    .iter()
+                    .filter(|callable| callable.name.as_deref() == Some(local_name.as_str()))
+                {
+                    ids.insert(callable.id.clone());
+                }
+                for (name, range) in const_bindings {
+                    if name == &local_name {
+                        for callable in callables
+                            .iter()
+                            .filter(|callable| &callable.id.byte_range == range)
+                        {
+                            ids.insert(callable.id.clone());
+                        }
+                    }
+                }
+                for callable in ids {
+                    exports.push(ExportBinding::Local {
+                        exported_name: exported_name.clone(),
+                        callable,
+                    });
+                }
+            }
+            PendingExport::ReExport {
+                module,
+                exported_name,
+                source_name,
+            } => exports.push(ExportBinding::ReExport {
+                module,
+                exported_name,
+                source_name,
+            }),
+            PendingExport::StarReExport { module } => {
+                exports.push(ExportBinding::StarReExport { module });
+            }
+        }
+    }
+    exports
+}
+
 /// Deterministic tree walker that extracts callables and call sites.
 struct Extractor<'a> {
     family: Family,
@@ -626,6 +872,9 @@ struct Extractor<'a> {
     changed_ranges: &'a [SourceRange],
     callables: Vec<Callable>,
     callsites: Vec<CallSite>,
+    imports: Vec<ImportBinding>,
+    pending_exports: Vec<PendingExport>,
+    const_bindings: Vec<(String, std::ops::Range<usize>)>,
     ordinals: BTreeMap<(NodeKind, usize, usize), u32>,
     depth_limited: bool,
 }
@@ -654,6 +903,7 @@ impl Extractor<'_> {
 
     /// TS/JSX/JS node kinds.
     fn visit_ts(&mut self, node: tree_sitter::Node<'_>) {
+        self.record_ts_statement(node);
         match node.kind() {
             "function_declaration" => self.push_callable(node, CallableKind::Function),
             "generator_function_declaration" => self.push_callable(node, CallableKind::Generator),
@@ -678,6 +928,239 @@ impl Extractor<'_> {
             }
             _ => {}
         }
+    }
+
+    /// Record TypeScript/JavaScript import/export binding metadata without
+    /// changing call/callable extraction.
+    fn record_ts_statement(&mut self, node: tree_sitter::Node<'_>) {
+        match node.kind() {
+            "import_statement" => self.extract_ts_import(node),
+            "export_statement" => self.extract_ts_export(node),
+            "lexical_declaration" | "variable_declaration" => {
+                // Only module-scope bindings can be exported by name; a nested
+                // declaration with the same name is a different binding.
+                let top_level = node
+                    .parent()
+                    .is_some_and(|parent| matches!(parent.kind(), "program" | "export_statement"));
+                if top_level {
+                    let bindings = self.callable_declarators(node);
+                    self.const_bindings.extend(bindings);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn extract_ts_import(&mut self, node: tree_sitter::Node<'_>) {
+        if has_unnamed_child(node, "type") {
+            return;
+        }
+        let Some(module) = ts_module_specifier(node, self.bytes) else {
+            return;
+        };
+        let Some(clause) = find_child(node, "import_clause") else {
+            self.imports.push(ImportBinding::SideEffect { module });
+            return;
+        };
+        let mut cursor = clause.walk();
+        for child in clause.named_children(&mut cursor) {
+            match child.kind() {
+                "identifier" => {
+                    if let Some(local) = node_text(&child, self.bytes) {
+                        self.imports.push(ImportBinding::Default {
+                            module: module.clone(),
+                            local: local.to_owned(),
+                        });
+                    }
+                }
+                "namespace_import" => {
+                    if let Some(local) =
+                        find_child(child, "identifier").and_then(|id| node_text(&id, self.bytes))
+                    {
+                        self.imports.push(ImportBinding::Namespace {
+                            module: module.clone(),
+                            local: local.to_owned(),
+                        });
+                    }
+                }
+                "named_imports" => {
+                    let mut named = child.walk();
+                    for specifier in child.named_children(&mut named) {
+                        if specifier.kind() != "import_specifier"
+                            || has_unnamed_child(specifier, "type")
+                        {
+                            continue;
+                        }
+                        let Some(name) = specifier.child_by_field_name("name") else {
+                            continue;
+                        };
+                        let Some(exported) = ts_symbol_text(name, self.bytes) else {
+                            continue;
+                        };
+                        let local = specifier
+                            .child_by_field_name("alias")
+                            .and_then(|alias| ts_symbol_text(alias, self.bytes))
+                            .unwrap_or_else(|| exported.clone());
+                        self.imports.push(ImportBinding::Named {
+                            module: module.clone(),
+                            local,
+                            exported,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn extract_ts_export(&mut self, node: tree_sitter::Node<'_>) {
+        if has_unnamed_child(node, "type") {
+            return;
+        }
+        let has_source = node.child_by_field_name("source").is_some();
+        let source = ts_module_specifier(node, self.bytes);
+        if has_source && source.is_none() {
+            // An escaped or otherwise non-static source cannot be followed
+            // safely; do not reinterpret this as a local export.
+            return;
+        }
+        if let Some(module) = source {
+            if let Some(clause) = find_child(node, "export_clause") {
+                let mut cursor = clause.walk();
+                for specifier in clause.named_children(&mut cursor) {
+                    if specifier.kind() != "export_specifier"
+                        || has_unnamed_child(specifier, "type")
+                    {
+                        continue;
+                    }
+                    let Some(name) = specifier.child_by_field_name("name") else {
+                        continue;
+                    };
+                    let Some(source_name) = ts_symbol_text(name, self.bytes) else {
+                        continue;
+                    };
+                    let exported_name = specifier
+                        .child_by_field_name("alias")
+                        .and_then(|alias| ts_symbol_text(alias, self.bytes))
+                        .unwrap_or_else(|| source_name.clone());
+                    self.pending_exports.push(PendingExport::ReExport {
+                        module: module.clone(),
+                        exported_name,
+                        source_name,
+                    });
+                }
+            } else if find_child(node, "namespace_export").is_none() && has_unnamed_child(node, "*")
+            {
+                self.pending_exports
+                    .push(PendingExport::StarReExport { module });
+            }
+            // `export * as ns from ...` creates a namespace re-export, not a
+            // callable edge; it is intentionally not a candidate source.
+            return;
+        }
+
+        let default_export = has_unnamed_child(node, "default");
+        if default_export {
+            if let Some(declaration) = node.child_by_field_name("declaration") {
+                if is_function_like_declaration(declaration.kind()) {
+                    self.pending_exports.push(PendingExport::LocalRange {
+                        exported_name: "default".to_owned(),
+                        range: declaration.start_byte()..declaration.end_byte(),
+                    });
+                }
+            } else if let Some(value) = node.child_by_field_name("value") {
+                if value.kind() == "identifier" {
+                    if let Some(local) = node_text(&value, self.bytes) {
+                        self.pending_exports.push(PendingExport::LocalName {
+                            exported_name: "default".to_owned(),
+                            local_name: local.to_owned(),
+                        });
+                    }
+                } else if let Some(range) = find_callable_expression(value) {
+                    self.pending_exports.push(PendingExport::LocalRange {
+                        exported_name: "default".to_owned(),
+                        range,
+                    });
+                }
+            }
+            return;
+        }
+
+        if let Some(declaration) = node.child_by_field_name("declaration") {
+            if is_function_like_declaration(declaration.kind()) {
+                if let Some(name_node) = declaration.child_by_field_name("name")
+                    && let Some(exported_name) = ts_symbol_text(name_node, self.bytes)
+                {
+                    self.pending_exports.push(PendingExport::LocalRange {
+                        exported_name,
+                        range: declaration.start_byte()..declaration.end_byte(),
+                    });
+                }
+            } else if matches!(
+                declaration.kind(),
+                "lexical_declaration" | "variable_declaration"
+            ) {
+                for (local_name, range) in self.callable_declarators(declaration) {
+                    self.pending_exports.push(PendingExport::LocalRange {
+                        exported_name: local_name,
+                        range,
+                    });
+                }
+            }
+            return;
+        }
+
+        if let Some(clause) = find_child(node, "export_clause") {
+            let mut cursor = clause.walk();
+            for specifier in clause.named_children(&mut cursor) {
+                if specifier.kind() != "export_specifier" || has_unnamed_child(specifier, "type") {
+                    continue;
+                }
+                let Some(name) = specifier.child_by_field_name("name") else {
+                    continue;
+                };
+                let Some(local_name) = ts_symbol_text(name, self.bytes) else {
+                    continue;
+                };
+                let exported_name = specifier
+                    .child_by_field_name("alias")
+                    .and_then(|alias| ts_symbol_text(alias, self.bytes))
+                    .unwrap_or_else(|| local_name.clone());
+                self.pending_exports.push(PendingExport::LocalName {
+                    exported_name,
+                    local_name,
+                });
+            }
+        }
+    }
+
+    fn callable_declarators(
+        &self,
+        node: tree_sitter::Node<'_>,
+    ) -> Vec<(String, std::ops::Range<usize>)> {
+        let mut out = Vec::new();
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if child.kind() != "variable_declarator" {
+                continue;
+            }
+            let Some(name) = child.child_by_field_name("name") else {
+                continue;
+            };
+            if name.kind() != "identifier" {
+                continue;
+            }
+            let Some(local) = node_text(&name, self.bytes) else {
+                continue;
+            };
+            let Some(value) = child.child_by_field_name("value") else {
+                continue;
+            };
+            if let Some(range) = find_callable_expression(value) {
+                out.push((local.to_owned(), range));
+            }
+        }
+        out
     }
 
     /// Python node kinds.
