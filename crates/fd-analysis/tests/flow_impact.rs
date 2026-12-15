@@ -657,17 +657,16 @@ fn a_resolution_from_the_other_side_is_a_typed_mismatch_not_a_report() {
     // that pairs across sides gets a typed failure, never a silently
     // incomplete report (the sides' NodeIds cannot join, so the rail would
     // otherwise report an empty impact for a changed callable).
+    // A whole-resolution mismatch trips the resolution's own side check
+    // first (node: None); per-node mismatches are isolated in
+    // a_wrong_caller_or_candidate_alone_is_a_typed_mismatch.
     match execution_impact(&old.result, &new.resolution) {
-        Err(ImpactError::MismatchedInputs { node }) => {
-            assert_eq!(node.side, RevisionSide::New);
-        }
-        other => panic!("expected MismatchedInputs, got {other:?}"),
+        Err(ImpactError::MismatchedInputs { node: None }) => {}
+        other => panic!("expected a top-level MismatchedInputs, got {other:?}"),
     }
     match execution_impact(&new.result, &old.resolution) {
-        Err(ImpactError::MismatchedInputs { node }) => {
-            assert_eq!(node.side, RevisionSide::Old);
-        }
-        other => panic!("expected MismatchedInputs, got {other:?}"),
+        Err(ImpactError::MismatchedInputs { node: None }) => {}
+        other => panic!("expected a top-level MismatchedInputs, got {other:?}"),
     }
 }
 
@@ -678,11 +677,62 @@ fn a_resolution_from_another_path_is_a_typed_mismatch_not_a_report() {
     let there = fixture(RevisionSide::New, "src/b.ts", src, &[(1, 1)]);
 
     match execution_impact(&here.result, &there.resolution) {
-        Err(ImpactError::MismatchedInputs { node }) => {
-            assert_eq!(node.path, b"src/b.ts".to_vec());
-        }
-        other => panic!("expected MismatchedInputs, got {other:?}"),
+        Err(ImpactError::MismatchedInputs { node: None }) => {}
+        other => panic!("expected a top-level MismatchedInputs, got {other:?}"),
     }
     // The correctly paired inputs still compute.
     assert!(execution_impact(&here.result, &here.resolution).is_ok());
+}
+
+#[test]
+fn an_empty_resolution_from_the_other_side_is_a_typed_mismatch() {
+    // A file with no call sites resolves to zero entries, but its top-level
+    // side/path still identify the wrong file-revision: pairing it with a
+    // result that does have calls must fail closed, not silently report no
+    // impact.
+    let src = "function g() { return 1; }\nfunction f() { g(); }\n";
+    let with_calls = fixture(RevisionSide::Old, "src/a.ts", src, &[(1, 1)]);
+    let empty_new_side = fixture(
+        RevisionSide::New,
+        "src/a.ts",
+        "export const x = 1;\n",
+        &[(1, 1)],
+    );
+    assert!(
+        empty_new_side.resolution.resolutions.is_empty(),
+        "the fixture must resolve to zero call sites"
+    );
+
+    match execution_impact(&with_calls.result, &empty_new_side.resolution) {
+        Err(ImpactError::MismatchedInputs { node: None }) => {}
+        other => panic!("expected a top-level MismatchedInputs (node None), got {other:?}"),
+    }
+}
+
+#[test]
+fn a_wrong_caller_or_candidate_alone_is_a_typed_mismatch() {
+    // Pin each chain link independently: with only the caller wrong, and
+    // with only a candidate wrong, the pairing must still fail closed.
+    let src = "function g() { return 1; }\nfunction f() { g(); }\n";
+    let old = fixture(RevisionSide::Old, "src/a.ts", src, &[(1, 1)]);
+    let new = fixture(RevisionSide::New, "src/a.ts", src, &[(1, 1)]);
+    let wrong_side_node = new.result.module.id.clone();
+
+    let mut wrong_caller = old.resolution.clone();
+    wrong_caller.resolutions[0].caller = wrong_side_node.clone();
+    match execution_impact(&old.result, &wrong_caller) {
+        Err(ImpactError::MismatchedInputs { node: Some(node) }) => {
+            assert_eq!(node.side, RevisionSide::New);
+        }
+        other => panic!("expected a caller mismatch, got {other:?}"),
+    }
+
+    let mut wrong_candidate = old.resolution.clone();
+    wrong_candidate.resolutions[0].candidates = vec![wrong_side_node];
+    match execution_impact(&old.result, &wrong_candidate) {
+        Err(ImpactError::MismatchedInputs { node: Some(node) }) => {
+            assert_eq!(node.side, RevisionSide::New);
+        }
+        other => panic!("expected a candidate mismatch, got {other:?}"),
+    }
 }

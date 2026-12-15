@@ -402,8 +402,10 @@ pub enum ImpactError {
     /// construction; it exists so a mismatched API call fails closed with a
     /// typed error instead of silently producing an incomplete report.
     MismatchedInputs {
-        /// The first referenced node that does not belong to the result.
-        node: NodeId,
+        /// The first referenced node that does not belong to the result, or
+        /// `None` when the resolution's own side/path disagree with the
+        /// result (possible even with zero resolutions).
+        node: Option<NodeId>,
     },
 }
 
@@ -436,9 +438,9 @@ pub enum ImpactError {
 /// wall-clock deadline here: this function is pure, and the engine owns
 /// clocks.
 ///
-/// `resolution` must be the resolution of `result` itself (the engine always
-/// pairs them): every referenced node is checked against the result's side
-/// and path before the walk, and a mismatch returns
+/// Every node `resolution` references (and the resolution's own side/path)
+/// is checked against `result`'s side and path before the walk (the engine
+/// always pairs a result with its own resolution), and a mismatch returns
 /// [`ImpactError::MismatchedInputs`] instead of an incomplete report.
 pub fn execution_impact(
     result: &fd_flow::RevisionAnalysisResult,
@@ -450,6 +452,9 @@ pub fn execution_impact(
     // this result's side and path.
     let expected_side = result.module.id.side;
     let expected_path = &result.module.id.path;
+    if resolution.side != expected_side || &resolution.path != expected_path {
+        return Err(ImpactError::MismatchedInputs { node: None });
+    }
     for resolved in &resolution.resolutions {
         for node in std::iter::once(&resolved.site)
             .chain(std::iter::once(&resolved.caller))
@@ -457,7 +462,9 @@ pub fn execution_impact(
             .chain(resolved.candidates.iter())
         {
             if node.side != expected_side || &node.path != expected_path {
-                return Err(ImpactError::MismatchedInputs { node: node.clone() });
+                return Err(ImpactError::MismatchedInputs {
+                    node: Some(node.clone()),
+                });
             }
         }
     }
