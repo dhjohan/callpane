@@ -88,8 +88,14 @@ impl ModuleGraph {
         self.side
     }
 
-    /// Insert one analyzed module, keyed by its own module path bytes.
+    /// Insert one analyzed module, keyed by its own module path bytes. A
+    /// result from the other revision side is refused (fail closed): a
+    /// foreign-side module in this graph could otherwise produce
+    /// cross-side candidates that no later check would attribute.
     pub fn insert(&mut self, result: RevisionAnalysisResult) {
+        if result.module.id.side != self.side {
+            return;
+        }
         let path = result.module.id.path.clone();
         self.unavailable.remove(&path);
         self.modules.insert(path, result);
@@ -132,7 +138,10 @@ impl ModuleGraph {
     }
 
     /// Resolve `specifier` as written in the module at `importer_path`
-    /// against the loaded graph, first-hit in ADR probe order.
+    /// against the loaded graph, first-hit in ADR probe order. The graph
+    /// is expected to be loader-built (every existing candidate probed in
+    /// order); a hand-assembled graph that simply omits an earlier
+    /// existing candidate cannot be distinguished from a missing one.
     pub fn resolve_spec(&self, importer_path: &[u8], specifier: &str) -> SpecTarget {
         for candidate in specifier_candidates(importer_path, specifier) {
             if self.modules.contains_key(&candidate) {

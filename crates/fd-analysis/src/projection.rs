@@ -462,6 +462,7 @@ mod projection_tests {
             imports: Vec::new(),
             exports: Vec::new(),
             explicit_export_names: Vec::new(),
+            unresolved_import_locals: Vec::new(),
             suppression: None,
         }
     }

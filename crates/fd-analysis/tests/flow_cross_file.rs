@@ -667,6 +667,96 @@ fn graph_impact_rejects_cross_side_and_unknown_external_pairings() {
 }
 
 #[test]
+fn an_escaped_import_specifier_poisons_a_unique_local_candidate() {
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        concat!(
+            "import { g } from \"./b\\u0067\";\n",
+            "export function f() { function g() { return 0; } g(); }\n",
+        ),
+    );
+    let local = callable_named(&a, "g");
+    let graph = graph_of(RevisionSide::New, vec![a.clone()]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "g");
+    assert_eq!(resolved.level, TruthLevel::Unresolved);
+    assert_eq!(resolved.reason, Some(UnresolvedReason::NoCandidateInFile));
+    assert_eq!(resolved.callee, None);
+    assert_eq!(resolved.candidates, vec![local]);
+}
+
+#[test]
+fn a_destructured_export_shadows_a_star_of_the_same_name() {
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        "import { f } from \"./barrel\";\nexport function caller() { f(); }\n",
+    );
+    let barrel = unchanged(
+        RevisionSide::New,
+        "src/barrel.ts",
+        "export const { f } = { f: 1 };\nexport * from \"./b\";\n",
+    );
+    let b = unchanged(
+        RevisionSide::New,
+        "src/b.ts",
+        "export function f() { return 1; }\n",
+    );
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), barrel, b]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::Unresolved);
+    assert!(resolved.candidates.is_empty(), "{resolved:?}");
+}
+
+#[test]
+fn a_module_graph_refuses_a_foreign_side_module() {
+    let old_b = unchanged(
+        RevisionSide::Old,
+        "src/b.ts",
+        "export function g() { return 1; }\n",
+    );
+    let mut graph = ModuleGraph::new(RevisionSide::New);
+    graph.insert(old_b);
+    assert!(
+        graph.get(b"src/b.ts").is_none(),
+        "an Old module must never enter a New graph"
+    );
+    assert!(graph.modules().is_empty());
+}
+
+#[test]
+fn graph_impact_requires_a_resolution_for_every_site() {
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        "import { g } from \"./b\";\nexport function f() { g(); }\n",
+    );
+    let b = analyzed(
+        RevisionSide::New,
+        "src/b.ts",
+        "export function g() {\n  return 1;\n}\n",
+        &[(2, 2)],
+    );
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), b.clone()]);
+    let mut resolutions: BTreeMap<Vec<u8>, FileResolution> = BTreeMap::new();
+    // a's resolution omits its only site: the walk must fail closed
+    // instead of silently reporting no impact.
+    resolutions.insert(
+        b"src/a.ts".to_vec(),
+        FileResolution {
+            path: b"src/a.ts".to_vec(),
+            side: RevisionSide::New,
+            resolutions: Vec::new(),
+        },
+    );
+    resolutions.insert(b"src/b.ts".to_vec(), resolve_file_with_graph(&b, &graph));
+    match execution_impact_graph(&graph, &resolutions) {
+        Err(ImpactError::MismatchedInputs { node: None }) => {}
+        other => panic!("expected typed mismatch for missing site resolution, got {other:?}"),
+    }
+}
+
+#[test]
 fn graph_resolution_is_deterministic() {
     let a = unchanged(
         RevisionSide::New,

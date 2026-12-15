@@ -340,6 +340,15 @@ fn resolve_site_with_graph(
     // every matching import poisons: a same-file unique candidate must not
     // be claimed while an imported binding of the same name is unsearched.
     let mut complete = true;
+    // An escaped/dynamic import binding of this name was never searchable:
+    // absence of a recorded edge must not leave uniqueness provable.
+    if result
+        .unresolved_import_locals
+        .iter()
+        .any(|local| local == name)
+    {
+        complete = false;
+    }
     if site.kind == CallKind::Direct && !name.contains("::") {
         for import in &result.imports {
             let (module_specifier, exported_name) = match import {
@@ -658,6 +667,19 @@ pub fn execution_impact_graph(
         let own_ids: BTreeSet<NodeId> = std::iter::once(module.module.id.clone())
             .chain(module.callables.iter().map(|callable| callable.id.clone()))
             .collect();
+        // Every call site must have exactly one resolution: a missing or
+        // duplicated entry would silently drop edges from the walk.
+        let mut seen_sites: BTreeSet<NodeId> = BTreeSet::new();
+        for resolved in &resolution.resolutions {
+            if !seen_sites.insert(resolved.site.clone()) {
+                return Err(ImpactError::MismatchedInputs {
+                    node: Some(resolved.site.clone()),
+                });
+            }
+        }
+        if seen_sites != site_ids {
+            return Err(ImpactError::MismatchedInputs { node: None });
+        }
         for resolved in &resolution.resolutions {
             if !site_ids.contains(&resolved.site) {
                 return Err(ImpactError::MismatchedInputs {

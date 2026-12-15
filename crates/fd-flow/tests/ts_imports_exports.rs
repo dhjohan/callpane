@@ -455,6 +455,80 @@ fn an_imported_binding_in_an_export_list_becomes_a_reexport_edge() {
 }
 
 #[test]
+fn destructured_namespace_and_declare_exports_occupy_their_names() {
+    let result = analyze(&ts_input(
+        "src/occupancy2.ts",
+        concat!(
+            "export const { f, g: h, ...rest } = obj;\n",
+            "export const [i, , j] = arr;\n",
+            "export namespace ns { export function inner() { return 0; } }\n",
+            "export declare const declared: () => void;\n",
+            "export declare function declaredFn(): void;\n",
+            "export declare class DeclaredClass {}\n",
+            "export * as \"strange-name\" from \"./x\";\n",
+        ),
+    ))
+    .expect("fixture must analyze");
+
+    for name in [
+        "f",
+        "h",
+        "rest",
+        "i",
+        "j",
+        "ns",
+        "declared",
+        "declaredFn",
+        "DeclaredClass",
+        "strange-name",
+    ] {
+        assert!(
+            result.explicit_export_names.iter().any(|n| n == name),
+            "{name} must occupy its export name: {:?}",
+            result.explicit_export_names
+        );
+    }
+    // None of these is a callable edge (destructured values are not direct
+    // callable expressions; declare signatures have no bodies; namespace
+    // inner functions are not module exports).
+    assert_eq!(
+        result.exports,
+        Vec::<ExportBinding>::new(),
+        "{:?}",
+        result.exports
+    );
+}
+
+#[test]
+fn escaped_specifiers_record_poisoning_locals_and_occupancy() {
+    let result = analyze(&ts_input(
+        "src/escaped.ts",
+        concat!(
+            "import { g } from \"./b\\u0067\";\n",
+            "import fallback from \"./x\\u0079\";\n",
+            "export { f } from \"./x\\u0079\";\n",
+            "export * as ns from \"./y\\u0079\";\n",
+        ),
+    ))
+    .expect("fixture must analyze");
+
+    // No edges are recorded for escaped specifiers...
+    assert_eq!(result.imports, Vec::<ImportBinding>::new());
+    assert_eq!(result.exports, Vec::<ExportBinding>::new());
+    // ...but the import locals are recorded so resolution must poison
+    // uniqueness for calls to them instead of claiming a local candidate.
+    assert_eq!(
+        result.unresolved_import_locals,
+        vec!["g".to_owned(), "fallback".to_owned()]
+    );
+    // And the escaped re-export names still occupy against stars.
+    assert_eq!(
+        result.explicit_export_names,
+        vec!["f".to_owned(), "ns".to_owned()]
+    );
+}
+
+#[test]
 fn non_ts_families_extract_no_import_or_export_metadata() {
     let src = "def g():\n    return 1\n\ndef f():\n    return g()\n";
     let result = analyze(&RevisionAnalysisInput {

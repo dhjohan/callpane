@@ -1080,7 +1080,7 @@ fn run_flow_analysis_with_deadline(
         &session.target,
         &mut state,
     )?;
-    let old_impact = graph_impact(&old_graph)?;
+    let old_impact = graph_impact(&old_graph, state.deadline)?;
     let new_graph = build_side_graph(
         FlowSide::New,
         &prepared,
@@ -1089,9 +1089,10 @@ fn run_flow_analysis_with_deadline(
         &session.target,
         &mut state,
     )?;
-    let new_impact = graph_impact(&new_graph)?;
+    let new_impact = graph_impact(&new_graph, state.deadline)?;
     let mut files = Vec::with_capacity(prepared.len());
     for entry in &prepared {
+        state.deadline.check()?;
         files.push(FileImpact {
             path: entry.path.clone(),
             language: entry.language,
@@ -1587,6 +1588,13 @@ fn probe_committed_target(
     if entry.mode().is_tree() {
         return Ok(ProbeOutcome::Directory);
     }
+    if entry.mode().kind() == gix::objs::tree::EntryKind::Link {
+        // A symlink blob's bytes are a target path, not source: parsing
+        // them as a phantom module would fabricate a complete lookup.
+        return Ok(ProbeOutcome::Failed(
+            "symlink import targets are not followed".to_owned(),
+        ));
+    }
     let Ok(header) = repository.objects.header(entry.oid().as_ref()) else {
         return failed("blob header could not be read".to_owned());
     };
@@ -1634,9 +1642,19 @@ fn probe_worktree_target(
             Ok(fingerprint) => fingerprint,
             Err(error) => return Ok(ProbeOutcome::Failed(error.to_string())),
         };
+        // A directory read fails inside fd-git; distinguish it (typed, by
+        // metadata) from a genuine read failure so probing falls through
+        // to `index.*` candidates exactly as on committed sides.
+        enum Content {
+            Entry(WorktreeContent),
+            Directory,
+        }
         let content = match repo.read_worktree_entry(relative, MAX_PARSER_FILE_BYTES) {
-            Ok(content) => content,
-            Err(error) => return Ok(ProbeOutcome::Failed(error.to_string())),
+            Ok(content) => Content::Entry(content),
+            Err(error) => match repo.worktree_is_directory(relative) {
+                Ok(true) => Content::Directory,
+                _ => return Ok(ProbeOutcome::Failed(error.to_string())),
+            },
         };
         let after = match repo.fingerprint(relative) {
             Ok(fingerprint) => fingerprint,
@@ -1646,12 +1664,13 @@ fn probe_worktree_target(
             continue;
         }
         return match content {
-            WorktreeContent::Missing => Ok(ProbeOutcome::Missing),
-            WorktreeContent::TooLarge => Ok(ProbeOutcome::Oversized),
-            WorktreeContent::Symlink(_) => Ok(ProbeOutcome::Failed(
+            Content::Directory => Ok(ProbeOutcome::Directory),
+            Content::Entry(WorktreeContent::Missing) => Ok(ProbeOutcome::Missing),
+            Content::Entry(WorktreeContent::TooLarge) => Ok(ProbeOutcome::Oversized),
+            Content::Entry(WorktreeContent::Symlink(_)) => Ok(ProbeOutcome::Failed(
                 "symlink import targets are not followed".to_owned(),
             )),
-            WorktreeContent::File(bytes) => {
+            Content::Entry(WorktreeContent::File(bytes)) => {
                 if bytes.len() > MAX_MANIFEST_REVISION_BYTES.saturating_sub(*total_read) {
                     return Err(FlowFailureReason::Truncated {
                         reason: "manifest revision-byte budget (16 MB) exceeded".to_owned(),
@@ -1735,6 +1754,23 @@ fn analyze_dependency(
         return None;
     }
     let language = language_for_path_bytes(path);
+    // The module graph is the TS/JS family slice: an exact-path target in
+    // another analyzable family (for example `./b.py`) is unsupported for
+    // graph purposes and must stay an incomplete lookup, not load as a
+    // complete-but-empty module.
+    if !matches!(
+        language,
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+    ) {
+        notices.push(Notice {
+            level: NoticeLevel::Warning,
+            message: format!(
+                "{label}: language {} is outside the families supported by flow analysis",
+                language.grammar_id()
+            ),
+        });
+        return None;
+    }
     let result = match fd_flow::analyze(&RevisionAnalysisInput {
         side,
         path: path.to_vec(),
@@ -1806,16 +1842,28 @@ fn build_side_graph(
     let mut graph = ModuleGraph::new(side);
     let mut queue: BTreeSet<(Vec<u8>, String)> = BTreeSet::new();
     for entry in prepared {
-        if let PreparedSide::Analyzed {
-            result,
-            present: true,
-        } = prepared_side(entry, side)
-        {
-            let importer = result.module.id.path.clone();
-            for specifier in collect_specifiers(result) {
-                queue.insert((importer.clone(), specifier));
+        match prepared_side(entry, side) {
+            PreparedSide::Analyzed {
+                result,
+                present: true,
+            } => {
+                let importer = result.module.id.path.clone();
+                for specifier in collect_specifiers(result) {
+                    queue.insert((importer.clone(), specifier));
+                }
+                graph.insert((**result).clone());
             }
-            graph.insert((**result).clone());
+            // A skipped changed side already produced its phase-one notice;
+            // record it unavailable so dependency probing neither re-reads
+            // (and re-charges) it nor notices it a second time.
+            PreparedSide::Skipped(_) => {
+                let side_path = match side {
+                    FlowSide::Old => entry.old_path.as_deref().unwrap_or(&entry.path),
+                    FlowSide::New => &entry.path,
+                };
+                graph.mark_unavailable(side_path);
+            }
+            PreparedSide::Analyzed { present: false, .. } => {}
         }
     }
     while let Some((importer, specifier)) = queue.pop_first() {
@@ -1824,15 +1872,19 @@ fn build_side_graph(
         if candidates.is_empty() {
             continue;
         }
-        if candidates
-            .iter()
-            .any(|candidate| graph.get(candidate).is_some() || graph.is_unavailable(candidate))
-        {
-            continue;
-        }
         let importer_label = crate::projection::display_path(&importer);
         let mut decided = false;
         for candidate in &candidates {
+            // First-hit in probe order: a candidate already in the graph
+            // (a changed seed or a module loaded through another specifier)
+            // wins only once every earlier candidate has been probed and
+            // found missing/a directory in this same pass. Skipping the
+            // specifier whenever any candidate is present would let a
+            // later-extension seed shadow an existing earlier file.
+            if graph.get(candidate).is_some() || graph.is_unavailable(candidate) {
+                decided = true;
+                break;
+            }
             match probe_side_target(repo, pinned, target, side, candidate, &mut state.total_read)? {
                 ProbeOutcome::Missing | ProbeOutcome::Directory => continue,
                 ProbeOutcome::Oversized => {
@@ -1892,7 +1944,14 @@ fn build_side_graph(
 /// Whole-graph budget exhaustion is terminal; pairing defects are
 /// defensive and unreachable by construction (the engine resolves the
 /// graph's own results), so they fail closed as a `Read`.
-fn graph_impact(graph: &ModuleGraph) -> Result<crate::flow::ImpactReport, FlowFailureReason> {
+fn graph_impact(
+    graph: &ModuleGraph,
+    deadline: &dyn AnalysisClock,
+) -> Result<crate::flow::ImpactReport, FlowFailureReason> {
+    // Deadline checkpoints between bounded work units also cover phase
+    // two: resolution per module and the walk itself must not publish a
+    // report after expiry just because graph loading finished in time.
+    deadline.check()?;
     if graph.modules().is_empty() {
         return Ok(crate::flow::ImpactReport {
             changed: Vec::new(),
@@ -1902,11 +1961,13 @@ fn graph_impact(graph: &ModuleGraph) -> Result<crate::flow::ImpactReport, FlowFa
     }
     let mut resolutions: BTreeMap<Vec<u8>, crate::flow::FileResolution> = BTreeMap::new();
     for (path, result) in graph.modules() {
+        deadline.check()?;
         resolutions.insert(
             path.clone(),
             crate::flow::resolve_file_with_graph(result, graph),
         );
     }
+    deadline.check()?;
     match crate::flow::execution_impact_graph(graph, &resolutions) {
         Ok(report) => Ok(report),
         Err(crate::flow::ImpactError::BudgetExhausted { .. }) => {
@@ -2170,6 +2231,48 @@ mod deadline_tests {
             clock.checks.get(),
             6,
             "the second entry must not start once the first entry's checks have expired"
+        );
+    }
+
+    #[test]
+    fn deadline_is_checked_during_graph_resolution() {
+        // One added entry with no imports: phase one uses checks 1-5
+        // (initial, before entry, after old side, after new side, after
+        // entry). Check 6 is the first phase-two checkpoint, at the start
+        // of graph resolution for the old side. Expiry there must still
+        // truncate the whole analysis instead of publishing a report
+        // whose resolution/impact/projection ran past the deadline.
+        let temp = tempfile::tempdir().expect("create fixture directory");
+        gix::init(temp.path()).expect("initialize repository");
+        let repo = RepoContext::discover(temp.path()).expect("discover fixture repository");
+        let base = null_base();
+        let session = synthetic_session(
+            &repo,
+            local_target(),
+            base,
+            LocalManifest {
+                base,
+                entries: vec![added_entry(&repo, "main.ts")],
+                notices: Vec::new(),
+            },
+        );
+        let clock = FailAtCheck {
+            checks: Cell::new(0),
+            fail_at: 6,
+        };
+
+        let failure = run_flow_analysis_with_deadline(&repo, &session, 0, &clock)
+            .expect_err("the graph-resolution deadline check must stop the analysis");
+        assert_eq!(
+            failure,
+            FlowFailureReason::Truncated {
+                reason: "analysis deadline exceeded".to_owned(),
+            }
+        );
+        assert_eq!(
+            clock.checks.get(),
+            6,
+            "exactly the phase-one checkpoints plus the first graph checkpoint ran"
         );
     }
 }

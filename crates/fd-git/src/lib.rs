@@ -215,6 +215,24 @@ impl RepoContext {
         })
     }
 
+    /// Whether the worktree entry at `relative` is a directory (without
+    /// following symlinks: a symlink to a directory is not a directory
+    /// here). A missing entry is `false`. Path validation is the same as
+    /// [`RepoContext::read_worktree_entry`]. Module-target probing uses
+    /// this to distinguish a directory candidate (fall through to the
+    /// next candidate) from a read failure (first-hit unavailable).
+    pub fn worktree_is_directory(&self, relative: &Path) -> Result<bool, GitError> {
+        let absolute = worktree_absolute_path(&self.path, relative)?;
+        match std::fs::symlink_metadata(&absolute) {
+            Ok(metadata) => Ok(metadata.is_dir()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(GitError::Io(format!(
+                "stat {} failed: {error}",
+                relative.display()
+            ))),
+        }
+    }
+
     /// Read one worktree entry byte-safely, relative to the working-directory root.
     ///
     /// `relative` must be a worktree-relative path: absolute paths and paths

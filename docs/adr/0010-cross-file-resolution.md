@@ -140,7 +140,11 @@ Candidate rules are completed as follows:
   no edge. A partial candidate set is never promoted to `PossibleCall`.
 - Export lookup follows explicit exports first. An explicit runtime export
   name (callable or not, recorded by `fd-flow` as
-  `explicit_export_names`) shadows every star re-export of that name;
+  `explicit_export_names`) shadows every star re-export of that name. One
+  conservative exception: a type-only name re-exported through a local
+  export list also occupies, because the extractor does not yet distinguish
+  it from a value binding there -- that yields a visible non-resolution,
+  never a wrong edge;
   `default` is never forwarded through a star. Multiple paths to the same
   `NodeId` deduplicate to one candidate; distinct ids stay `Ambiguous`.
   `import { f } ...; export { f }` is recorded as a re-export edge through
