@@ -194,8 +194,8 @@ pub fn resolve_file(result: &fd_flow::RevisionAnalysisResult) -> FileResolution 
 /// through matching named/default import bindings are unioned (this tier
 /// has no lexical scope, so competing bindings become `Ambiguous` rather
 /// than a guessed winner). If any matching import cannot be searched
-/// completely — the target module is missing or unavailable in the graph,
-/// the specifier is bare/escaping, or an export lookup is incomplete —
+/// completely -- the target module is missing or unavailable in the graph,
+/// the specifier is bare/escaping, or an export lookup is incomplete --
 /// uniqueness is poisoned and the site stays `Unresolved` with the known
 /// candidates reported and no edge. A graph for the other revision side
 /// is never consulted for candidates.
@@ -622,8 +622,8 @@ pub fn execution_impact(
 /// Resolutions must cover exactly the graph's modules: each resolution's
 /// sites and callers must belong to its own module, while callees and
 /// ambiguous candidates may name any same-side node in the graph. A
-/// pairing that violates this — cross-side ids, ids from modules outside
-/// the graph, or a module without a resolution — returns
+/// pairing that violates this -- cross-side ids, ids from modules outside
+/// the graph, or a module without a resolution -- returns
 /// [`ImpactError::MismatchedInputs`] instead of a silently incomplete
 /// report, exactly as the single-file rail does for its pairing. The
 /// combined report is grouped back into per-file outcomes by the caller.
