@@ -630,3 +630,44 @@ fn list_pattern_splat_keyword_capture_and_generic_alias_shadow() {
         vec!["local", "opaque"]
     );
 }
+
+#[test]
+fn a_star_import_invalidates_live_alias_providers() {
+    let src = "def f():\n    return 1\n\nfrom b import *\n\ng = f\n";
+    let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+    assert_eq!(
+        provider_positions(&result, "g"),
+        vec!["opaque"],
+        "{:?}",
+        result.exports
+    );
+
+    let conditional = analyze(&py_input(
+        "src/main.py",
+        "def f():\n    return 1\n\nif x:\n    from b import *\n\ng = f\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&conditional, "g"), vec!["opaque"]);
+}
+
+#[test]
+fn walrus_in_subscript_assignment_rhs_shadows_defs() {
+    let tuple_form = analyze(&py_input(
+        "src/main.py",
+        "def f():\n    return 1\n\n__all__ = ['a']\n__all__[0], x = (f := 'h'), 1\n",
+    ))
+    .expect("fixture must analyze");
+    assert!(tuple_form.all_export_unresolved);
+    assert_eq!(
+        provider_positions(&tuple_form, "f"),
+        vec!["local", "opaque"]
+    );
+
+    let direct = analyze(&py_input(
+        "src/main.py",
+        "def f():\n    return 1\n\n__all__ = ['a']\n__all__[0] = (f := 'h')\n",
+    ))
+    .expect("fixture must analyze");
+    assert!(direct.all_export_unresolved);
+    assert_eq!(provider_positions(&direct, "f"), vec!["local", "opaque"]);
+}

@@ -1280,3 +1280,39 @@ fn a_star_import_after_a_subscript_rebinding_is_unresolved_e2e() {
     assert_eq!(resolved.level, TruthLevel::Unresolved);
     assert!(resolved.candidates.is_empty(), "{resolved:?}");
 }
+
+#[test]
+fn a_star_rebound_alias_never_claims_the_stale_def_e2e() {
+    let m = unchanged(
+        RevisionSide::New,
+        "m.py",
+        "def f():\n    return 1\n\nfrom b import *\n\ng = f\n",
+    );
+    let b = unchanged(RevisionSide::New, "b.py", "def f():\n    return 2\n");
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from m import g\ndef caller():\n    g()\n",
+    );
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), m, b]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "g");
+    assert_eq!(resolved.level, TruthLevel::Unresolved);
+    assert!(resolved.candidates.is_empty(), "{resolved:?}");
+
+    let f_case = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from m import f\ndef caller():\n    f()\n",
+    );
+    let m2 = unchanged(
+        RevisionSide::New,
+        "m.py",
+        "def f():\n    return 1\n\nfrom b import *\n",
+    );
+    let b2 = unchanged(RevisionSide::New, "b.py", "def f():\n    return 2\n");
+    let b_f = callable_named(&b2, "f");
+    let graph2 = graph_of(RevisionSide::New, vec![f_case.clone(), m2, b2]);
+    let resolved2 = site_by_callee(&f_case, &resolve_file_with_graph(&f_case, &graph2), "f");
+    assert_eq!(resolved2.level, TruthLevel::PossibleCall, "{resolved2:?}");
+    assert_eq!(resolved2.callee, Some(b_f));
+}

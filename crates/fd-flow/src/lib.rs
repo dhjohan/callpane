@@ -1796,6 +1796,8 @@ impl Extractor<'_> {
                 self.collect_python_conditional_stars(node, &mut stars);
                 for module in stars {
                     self.unresolved_star_export = true;
+                    // A conditional star may also have rebound names.
+                    self.live_providers.clear();
                     self.pending_exports
                         .push(PendingExport::ConditionalStar { module });
                 }
@@ -1900,6 +1902,9 @@ impl Extractor<'_> {
                     self.imports.push(ImportBinding::Star {
                         module: module.clone(),
                     });
+                    // A star import may rebind any name: every live
+                    // provider is potentially stale from here on.
+                    self.live_providers.clear();
                     self.pending_exports.push(PendingExport::StarReExport {
                         module: module.clone(),
                     });
@@ -2030,6 +2035,22 @@ impl Extractor<'_> {
         }
     }
 
+    /// Record walrus bindings (and `__all__` mutations) found in an
+    /// assignment's right-hand side.
+    fn scan_rhs_walrus(&mut self, node: tree_sitter::Node<'_>) {
+        let Some(right) = node.child_by_field_name("right") else {
+            return;
+        };
+        let mut names = Vec::new();
+        self.collect_walrus_names(right, &mut names);
+        for name in names {
+            if name == "__all__" {
+                self.mark_all_unresolved();
+            }
+            self.record_python_opaque(name);
+        }
+    }
+
     fn record_python_assignment(&mut self, node: tree_sitter::Node<'_>) {
         let Some(mut left) = node.child_by_field_name("left") else {
             return;
@@ -2044,6 +2065,7 @@ impl Extractor<'_> {
                     self.record_python_opaque(name);
                 }
             }
+            self.scan_rhs_walrus(node);
             return;
         }
         while left.kind() == "parenthesized_expression"
@@ -2058,6 +2080,7 @@ impl Extractor<'_> {
         {
             self.mark_all_unresolved();
             self.record_python_opaque("__all__".to_owned());
+            self.scan_rhs_walrus(node);
             return;
         }
         if left.kind() == "identifier" {
@@ -2235,6 +2258,7 @@ impl Extractor<'_> {
                     self.record_python_opaque(name);
                 }
             }
+            self.scan_rhs_walrus(node);
             return;
         }
         // Walrus bindings / `__all__` mutations hiding in the RHS bind
@@ -2269,6 +2293,7 @@ impl Extractor<'_> {
         {
             self.mark_all_unresolved();
             self.record_python_opaque("__all__".to_owned());
+            self.scan_rhs_walrus(node);
             return;
         }
         let mut names = Vec::new();
