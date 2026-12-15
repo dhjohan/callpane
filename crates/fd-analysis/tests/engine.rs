@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -148,23 +149,60 @@ fn open_emits_progress_then_session_opened_with_manifest_content() {
 #[test]
 fn burst_of_opens_coalesces_to_the_latest_generation() {
     let fixture = Fixture::new();
-    let handle = spawn(fixture.root());
-    for generation in 1..=3 {
-        handle.send(EngineCommand::Open {
-            target: local_target(),
-            generation,
-        });
-    }
+    // Stall the worker inside the first event's sink until the rest of the
+    // burst is queued, so the queued opens land in ONE batch and coalescing is
+    // deterministic instead of racing the worker's 100 ms recv timeout (the
+    // load-sensitive failure mode observed on starved machines).
+    let (entered_tx, entered_rx) = channel::<()>();
+    let (release_tx, release_rx) = channel::<()>();
+    let stalled = AtomicBool::new(false);
+    let context = fd_git::RepoContext::discover(fixture.root()).expect("discover fixture repo");
+    let handle = EngineHandle::spawn(context, move |_event| {
+        if !stalled.swap(true, Ordering::SeqCst) {
+            let _ = entered_tx.send(());
+            // Block until the test has queued the rest of the burst.
+            let _ = release_rx.recv();
+        }
+    });
 
-    let events = drain_until(&handle, |events| !opened(events).is_empty(), 4000);
-    settle();
-    let events = [events, handle.try_recv_events()].concat();
+    handle.send(EngineCommand::Open {
+        target: local_target(),
+        generation: 1,
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the worker must reach the event sink");
+    // The worker is now stalled inside the first open's first event; the rest
+    // of the burst queues behind it.
+    handle.send(EngineCommand::Open {
+        target: local_target(),
+        generation: 2,
+    });
+    handle.send(EngineCommand::Open {
+        target: local_target(),
+        generation: 3,
+    });
+    drop(release_tx);
+
+    let events = drain_until(&handle, |events| opened(events).len() >= 2, 4000);
     let opened = opened(&events);
-    assert_eq!(opened.len(), 1, "only the latest open must be processed");
-    let EngineUiEvent::SessionOpened(snapshot) = opened[0] else {
-        unreachable!()
-    };
-    assert_eq!(snapshot.generation, 3);
+    assert_eq!(
+        opened.len(),
+        2,
+        "gen 1 was already being processed; the queued burst {{2,3}} must coalesce to one: {events:?}"
+    );
+    let generations: Vec<u64> = opened
+        .iter()
+        .map(|event| match event {
+            EngineUiEvent::SessionOpened(snapshot) => snapshot.generation,
+            _ => unreachable!("filtered to SessionOpened"),
+        })
+        .collect();
+    assert_eq!(
+        generations,
+        [1, 3],
+        "only the latest open of the queued burst survives: {events:?}"
+    );
     handle.shutdown();
 }
 
