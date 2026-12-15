@@ -261,6 +261,14 @@ pub enum ImportBinding {
         /// The module specifier exactly as written.
         module: String,
     },
+    /// Python `from module import *`: binds the target's star-exported
+    /// names without naming them. The resolver looks each direct call up
+    /// through this binding under the target's `__all__`/public rules.
+    Star {
+        /// The module specifier exactly as written (dotted, leading dots
+        /// preserved for relative imports).
+        module: String,
+    },
 }
 
 /// A static export edge extracted from one module.
@@ -287,6 +295,16 @@ pub enum ExportBinding {
         /// The module specifier exactly as written.
         module: String,
     },
+    /// An explicit non-callable binding event (Python: a class, a
+    /// non-function assignment, a plain module import, or a conditional
+    /// rebinding). It occupies `exported_name` at its position in source
+    /// order: the Python lookup is last-binding-wins, so this marker
+    /// decisively shadows earlier providers of the same name. TS/JS
+    /// extraction does not emit it.
+    Opaque {
+        /// The externally visible name bound to a non-callable.
+        exported_name: String,
+    },
 }
 
 /// A binding recorded while export declarations are walked. Local ranges are
@@ -309,6 +327,9 @@ enum PendingExport {
     },
     StarReExport {
         module: String,
+    },
+    Opaque {
+        exported_name: String,
     },
 }
 
@@ -360,6 +381,17 @@ pub struct RevisionAnalysisResult {
     /// be recorded, so star traversal is incomplete for every
     /// non-explicit name.
     pub unresolved_star_export: bool,
+    /// Python `__all__` when the module's final top-level `__all__`
+    /// assignment is a literal list/tuple of plain strings: exactly the
+    /// names a star import binds. `None` when no `__all__` exists or it
+    /// is unresolved (`all_export_unresolved` distinguishes the two).
+    /// Always `None` for non-Python families.
+    pub all_export_names: Option<Vec<String>>,
+    /// Whether a Python `__all__` exists but its final contents could not
+    /// be determined statically (non-literal, computed, conditionally or
+    /// dynamically mutated). Star lookups into such a module are
+    /// incomplete, never complete-empty.
+    pub all_export_unresolved: bool,
     /// Optional suppression carried from the input.
     pub suppression: Option<fd_core::RevisionSuppression>,
 }
@@ -433,6 +465,8 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
             unresolved_import_locals: Vec::new(),
             unresolved_export_names: Vec::new(),
             unresolved_star_export: false,
+            all_export_names: None,
+            all_export_unresolved: false,
             suppression: Some(suppression),
         });
     }
@@ -463,11 +497,16 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
         unresolved_import_locals: Vec::new(),
         unresolved_export_names: Vec::new(),
         unresolved_star_export: false,
+        all_export_names: None,
+        all_export_unresolved: false,
         module_bindings: Vec::new(),
         ordinals: BTreeMap::new(),
         depth_limited: false,
     };
     extractor.visit(root, 0, false, false);
+    if family == Family::Python {
+        extractor.extract_python_module(root);
+    }
     let module = extractor.module_callable(root);
     let parse_status = if root.has_error() || extractor.depth_limited {
         ParseStatus::PartialParse
@@ -496,6 +535,8 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
         unresolved_import_locals: extractor.unresolved_import_locals,
         unresolved_export_names: extractor.unresolved_export_names,
         unresolved_star_export: extractor.unresolved_star_export,
+        all_export_names: extractor.all_export_names,
+        all_export_unresolved: extractor.all_export_unresolved,
         suppression: input.suppression,
     })
 }
@@ -788,6 +829,80 @@ fn ts_static_string(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<String>
     Some(out)
 }
 
+/// One plain Python string literal's decoded value, or `None` when the
+/// node is not a plain string (bytes/f-string prefixes, interpolated
+/// parts, or any escape sequence anywhere inside it). Adjacent literal
+/// concatenation is folded.
+fn python_plain_string(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<String> {
+    fn has_escape(node: tree_sitter::Node<'_>) -> bool {
+        if node.kind() == "escape_sequence" {
+            return true;
+        }
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor).any(has_escape)
+    }
+    match node.kind() {
+        "string" => {
+            let mut out = String::new();
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                match child.kind() {
+                    "string_start" => {
+                        let text = node_text(&child, bytes)?;
+                        let prefix = text.split(['\'', '"']).next().unwrap_or_default();
+                        if prefix
+                            .bytes()
+                            .any(|b| matches!(b, b'b' | b'B' | b'f' | b'F'))
+                        {
+                            return None;
+                        }
+                    }
+                    "string_content" => {
+                        if has_escape(child) {
+                            return None;
+                        }
+                        out.push_str(node_text(&child, bytes)?);
+                    }
+                    "interpolation" => return None,
+                    _ => {}
+                }
+            }
+            Some(out)
+        }
+        "concatenated_string" => {
+            let mut out = String::new();
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                out.push_str(&python_plain_string(child, bytes)?);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// A literal Python `__all__` right-hand side: a list/tuple (optionally
+/// parenthesized) whose every element is a plain string. `Some` names are
+/// deduplicated in source order; anything else is `None` (unresolved).
+fn python_all_literal(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<Vec<String>> {
+    let mut current = node;
+    while current.kind() == "parenthesized_expression" {
+        current = current.named_child(0)?;
+    }
+    if !matches!(current.kind(), "list" | "tuple") {
+        return None;
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut cursor = current.walk();
+    for child in current.named_children(&mut cursor) {
+        let name = python_plain_string(child, bytes)?;
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Some(names)
+}
+
 fn ts_module_specifier(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<String> {
     let source = node.child_by_field_name("source")?;
     ts_static_string(source, bytes)
@@ -855,7 +970,10 @@ fn finalize_exports(
 ) -> Vec<ExportBinding> {
     let mut exports: Vec<ExportBinding> = Vec::new();
     let push_export = |exports: &mut Vec<ExportBinding>, binding: ExportBinding| {
-        if !exports.contains(&binding) {
+        // Opaque occupancy events are positional (last-binding-wins): a
+        // repeat after a callable provider is a distinct, decisive event
+        // and must not be deduplicated away.
+        if matches!(binding, ExportBinding::Opaque { .. }) || !exports.contains(&binding) {
             exports.push(binding);
         }
     };
@@ -947,6 +1065,10 @@ fn finalize_exports(
                 let binding = ExportBinding::StarReExport { module };
                 push_export(&mut exports, binding);
             }
+            PendingExport::Opaque { exported_name } => {
+                let binding = ExportBinding::Opaque { exported_name };
+                push_export(&mut exports, binding);
+            }
         }
     }
     exports
@@ -967,6 +1089,8 @@ struct Extractor<'a> {
     unresolved_import_locals: Vec<String>,
     unresolved_export_names: Vec<String>,
     unresolved_star_export: bool,
+    all_export_names: Option<Vec<String>>,
+    all_export_unresolved: bool,
     module_bindings: Vec<(String, std::ops::Range<usize>)>,
     ordinals: BTreeMap<(NodeKind, usize, usize), u32>,
     depth_limited: bool,
@@ -1434,7 +1558,8 @@ impl Extractor<'_> {
                     out.push(local.to_owned());
                 }
             }
-            "object_pattern" | "array_pattern" => {
+            "object_pattern" | "array_pattern" | "tuple" | "list" | "pattern_list"
+            | "expression_list" => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
                     self.collect_pattern_names(child, out);
@@ -1510,6 +1635,637 @@ impl Extractor<'_> {
                 self.push_callsite(node, kind, callee);
             }
             _ => {}
+        }
+    }
+
+    /// Record one explicit non-callable Python binding at its source
+    /// position: occupancy plus an ordered `Opaque` provider event.
+    fn record_python_opaque(&mut self, name: String) {
+        self.record_explicit_export(name.clone());
+        self.pending_exports.push(PendingExport::Opaque {
+            exported_name: name,
+        });
+    }
+
+    fn mark_all_unresolved(&mut self) {
+        self.all_export_names = None;
+        self.all_export_unresolved = true;
+    }
+
+    /// Scan the module's direct top-level statements for Python
+    /// import/export metadata (S11C). Only direct `module` children bind
+    /// module names; conditionally-bound names are recorded opaque, and
+    /// nested imports/definitions never become module exports.
+    fn extract_python_module(&mut self, root: tree_sitter::Node<'_>) {
+        let mut cursor = root.walk();
+        for statement in root.named_children(&mut cursor) {
+            self.record_python_statement(statement);
+        }
+    }
+
+    fn record_python_statement(&mut self, node: tree_sitter::Node<'_>) {
+        match node.kind() {
+            "import_statement" => self.extract_python_import(node),
+            "import_from_statement" => self.extract_python_import_from(node),
+            "function_definition" => self.record_python_function(node),
+            "decorated_definition" => {
+                if let Some(definition) = node.child_by_field_name("definition") {
+                    match definition.kind() {
+                        "function_definition" => self.record_python_function(definition),
+                        "class_definition" => self.record_python_class(definition),
+                        _ => {}
+                    }
+                }
+            }
+            "class_definition" => self.record_python_class(node),
+            "expression_statement" => {
+                if let Some(inner) = node.named_child(0) {
+                    self.record_python_expression(inner);
+                }
+            }
+            "delete_statement" => {
+                let mut names = Vec::new();
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    self.collect_pattern_names(child, &mut names);
+                }
+                for name in names {
+                    if name == "__all__" {
+                        self.all_export_names = None;
+                        self.all_export_unresolved = false;
+                    }
+                    self.record_python_opaque(name);
+                }
+            }
+            "if_statement" | "for_statement" | "while_statement" | "with_statement"
+            | "try_statement" | "match_statement" => {
+                let mut names = Vec::new();
+                self.collect_python_bound_names(node, &mut names);
+                for name in names {
+                    if name == "__all__" {
+                        self.mark_all_unresolved();
+                    }
+                    self.record_python_opaque(name);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record_python_function(&mut self, node: tree_sitter::Node<'_>) {
+        let Some(name) = node
+            .child_by_field_name("name")
+            .and_then(|name_node| node_text(&name_node, self.bytes))
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        self.record_explicit_export(name.clone());
+        let has_body = node
+            .child_by_field_name("body")
+            .is_some_and(|body| !body.is_missing() && !body.is_error());
+        if has_body {
+            let range = node.start_byte()..node.end_byte();
+            self.module_bindings.push((name.clone(), range.clone()));
+            self.pending_exports.push(PendingExport::LocalRange {
+                exported_name: name,
+                range,
+            });
+        } else {
+            self.pending_exports.push(PendingExport::Opaque {
+                exported_name: name,
+            });
+        }
+    }
+
+    fn record_python_class(&mut self, node: tree_sitter::Node<'_>) {
+        if let Some(name) = node
+            .child_by_field_name("name")
+            .and_then(|name_node| node_text(&name_node, self.bytes))
+            .map(str::to_owned)
+        {
+            self.record_python_opaque(name);
+        }
+    }
+
+    fn extract_python_import(&mut self, node: tree_sitter::Node<'_>) {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                "dotted_name" => {
+                    let Some(module) = node_text(&child, self.bytes).map(str::to_owned) else {
+                        continue;
+                    };
+                    let local = module.split('.').next().unwrap_or(&module).to_owned();
+                    self.imports.push(ImportBinding::Namespace {
+                        module,
+                        local: local.clone(),
+                    });
+                    self.record_python_opaque(local);
+                }
+                "aliased_import" => {
+                    let Some(module) = child
+                        .child_by_field_name("name")
+                        .and_then(|name_node| node_text(&name_node, self.bytes))
+                        .map(str::to_owned)
+                    else {
+                        continue;
+                    };
+                    let Some(local) = child
+                        .child_by_field_name("alias")
+                        .and_then(|alias| node_text(&alias, self.bytes))
+                        .map(str::to_owned)
+                    else {
+                        continue;
+                    };
+                    self.imports.push(ImportBinding::Namespace {
+                        module,
+                        local: local.clone(),
+                    });
+                    self.record_python_opaque(local);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn extract_python_import_from(&mut self, node: tree_sitter::Node<'_>) {
+        let Some(module_node) = node.child_by_field_name("module_name") else {
+            return;
+        };
+        let Some(module) = node_text(&module_node, self.bytes).map(str::to_owned) else {
+            return;
+        };
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if child.id() == module_node.id() {
+                continue;
+            }
+            match child.kind() {
+                "wildcard_import" => {
+                    self.imports.push(ImportBinding::Star {
+                        module: module.clone(),
+                    });
+                    self.pending_exports.push(PendingExport::StarReExport {
+                        module: module.clone(),
+                    });
+                }
+                "dotted_name" => {
+                    let Some(exported) = node_text(&child, self.bytes).map(str::to_owned) else {
+                        continue;
+                    };
+                    let local = exported.clone();
+                    self.imports.push(ImportBinding::Named {
+                        module: module.clone(),
+                        local: local.clone(),
+                        exported: exported.clone(),
+                    });
+                    self.record_explicit_export(local.clone());
+                    self.pending_exports.push(PendingExport::ReExport {
+                        module: module.clone(),
+                        exported_name: local,
+                        source_name: exported,
+                    });
+                }
+                "aliased_import" => {
+                    let Some(exported) = child
+                        .child_by_field_name("name")
+                        .and_then(|name_node| node_text(&name_node, self.bytes))
+                        .map(str::to_owned)
+                    else {
+                        continue;
+                    };
+                    let Some(local) = child
+                        .child_by_field_name("alias")
+                        .and_then(|alias| node_text(&alias, self.bytes))
+                        .map(str::to_owned)
+                    else {
+                        continue;
+                    };
+                    self.imports.push(ImportBinding::Named {
+                        module: module.clone(),
+                        local: local.clone(),
+                        exported: exported.clone(),
+                    });
+                    self.record_explicit_export(local.clone());
+                    self.pending_exports.push(PendingExport::ReExport {
+                        module: module.clone(),
+                        exported_name: local,
+                        source_name: exported,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn record_python_expression(&mut self, node: tree_sitter::Node<'_>) {
+        match node.kind() {
+            "assignment" => self.record_python_assignment(node),
+            "augmented_assignment" => self.record_python_augmented(node),
+            "call" => self.record_python_all_mutation(node),
+            "named_expression" => {
+                if let Some(name) = node
+                    .child_by_field_name("name")
+                    .and_then(|name_node| node_text(&name_node, self.bytes))
+                    .map(str::to_owned)
+                {
+                    if name == "__all__" {
+                        self.mark_all_unresolved();
+                    }
+                    self.record_python_opaque(name);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record_python_assignment(&mut self, node: tree_sitter::Node<'_>) {
+        let Some(left) = node.child_by_field_name("left") else {
+            return;
+        };
+        if left.kind() == "subscript"
+            && let Some(object) = left.child_by_field_name("object")
+            && object.kind() == "identifier"
+            && node_text(&object, self.bytes) == Some("__all__")
+        {
+            self.mark_all_unresolved();
+            self.record_python_opaque("__all__".to_owned());
+            return;
+        }
+        if left.kind() == "identifier" {
+            let Some(name) = node_text(&left, self.bytes).map(str::to_owned) else {
+                return;
+            };
+            if name == "__all__" {
+                self.record_python_all_assignment(node);
+                self.record_python_opaque(name);
+                return;
+            }
+            // Chained assignment `a = b = value`: collect every target.
+            let mut targets = vec![name];
+            let mut value = node.child_by_field_name("right");
+            while let Some(current) = value {
+                if current.kind() != "assignment" {
+                    break;
+                }
+                if let Some(inner_left) = current.child_by_field_name("left")
+                    && inner_left.kind() == "identifier"
+                    && let Some(inner_name) = node_text(&inner_left, self.bytes).map(str::to_owned)
+                {
+                    targets.push(inner_name);
+                }
+                value = current.child_by_field_name("right");
+            }
+            let Some(value) = value else {
+                for target in targets {
+                    self.record_python_opaque(target);
+                }
+                return;
+            };
+            if targets.iter().any(|target| target == "__all__") {
+                self.mark_all_unresolved();
+            }
+            for target in targets {
+                self.record_python_value_binding(target, value);
+            }
+            return;
+        }
+        let mut names = Vec::new();
+        self.collect_pattern_names(left, &mut names);
+        for name in names {
+            if name == "__all__" {
+                self.mark_all_unresolved();
+            }
+            self.record_python_opaque(name);
+        }
+    }
+
+    fn record_python_value_binding(&mut self, name: String, right: tree_sitter::Node<'_>) {
+        self.record_explicit_export(name.clone());
+        let mut value = right;
+        while value.kind() == "parenthesized_expression"
+            && let Some(inner) = value.named_child(0)
+        {
+            value = inner;
+        }
+        match value.kind() {
+            "lambda" => {
+                let range = value.start_byte()..value.end_byte();
+                self.module_bindings.push((name.clone(), range.clone()));
+                self.pending_exports.push(PendingExport::LocalRange {
+                    exported_name: name,
+                    range,
+                });
+            }
+            "identifier" => {
+                let Some(source) = node_text(&value, self.bytes).map(str::to_owned) else {
+                    self.pending_exports.push(PendingExport::Opaque {
+                        exported_name: name,
+                    });
+                    return;
+                };
+                // Positional occupancy first: if the alias cannot be
+                // resolved to a callable provider, the name stays occupied.
+                self.record_python_opaque(name.clone());
+                self.pending_exports.push(PendingExport::LocalName {
+                    exported_name: name.clone(),
+                    local_name: source.clone(),
+                });
+                if let Some((_, range)) = self
+                    .module_bindings
+                    .iter()
+                    .rev()
+                    .find(|binding| binding.0 == source)
+                {
+                    let range = range.clone();
+                    self.module_bindings.push((name, range));
+                }
+            }
+            _ => {
+                self.pending_exports.push(PendingExport::Opaque {
+                    exported_name: name,
+                });
+            }
+        }
+    }
+
+    fn record_python_augmented(&mut self, node: tree_sitter::Node<'_>) {
+        let Some(left) = node.child_by_field_name("left") else {
+            return;
+        };
+        if left.kind() == "identifier"
+            && let Some(name) = node_text(&left, self.bytes).map(str::to_owned)
+        {
+            if name == "__all__" {
+                self.record_python_all_augmented(node);
+            } else {
+                self.record_python_opaque(name.clone());
+            }
+            if name == "__all__" {
+                self.record_python_opaque(name);
+            }
+            return;
+        }
+        if left.kind() == "subscript"
+            && let Some(object) = left.child_by_field_name("object")
+            && object.kind() == "identifier"
+            && node_text(&object, self.bytes) == Some("__all__")
+        {
+            self.mark_all_unresolved();
+            self.record_python_opaque("__all__".to_owned());
+            return;
+        }
+        let mut names = Vec::new();
+        self.collect_pattern_names(left, &mut names);
+        for name in names {
+            if name == "__all__" {
+                self.mark_all_unresolved();
+            }
+            self.record_python_opaque(name);
+        }
+    }
+
+    fn record_python_all_assignment(&mut self, node: tree_sitter::Node<'_>) {
+        match node
+            .child_by_field_name("right")
+            .and_then(|right| python_all_literal(right, self.bytes))
+        {
+            Some(names) => {
+                self.all_export_names = Some(names);
+                self.all_export_unresolved = false;
+            }
+            None => self.mark_all_unresolved(),
+        }
+    }
+
+    fn record_python_all_augmented(&mut self, node: tree_sitter::Node<'_>) {
+        let mut cursor = node.walk();
+        let is_plus_equals = node
+            .children(&mut cursor)
+            .any(|child| node_text(&child, self.bytes) == Some("+="));
+        let names = node
+            .child_by_field_name("right")
+            .and_then(|right| python_all_literal(right, self.bytes));
+        if !is_plus_equals || self.all_export_unresolved {
+            self.mark_all_unresolved();
+            return;
+        }
+        match (self.all_export_names.as_mut(), names) {
+            (Some(current), Some(extra)) => {
+                for name in extra {
+                    if !current.contains(&name) {
+                        current.push(name);
+                    }
+                }
+            }
+            _ => self.mark_all_unresolved(),
+        }
+    }
+
+    fn record_python_all_mutation(&mut self, node: tree_sitter::Node<'_>) {
+        let Some(function) = node.child_by_field_name("function") else {
+            return;
+        };
+        if function.kind() != "attribute" {
+            return;
+        }
+        let Some(object) = function.child_by_field_name("object") else {
+            return;
+        };
+        if object.kind() != "identifier" || node_text(&object, self.bytes) != Some("__all__") {
+            return;
+        }
+        let Some(method) = function
+            .child_by_field_name("attribute")
+            .and_then(|attribute| node_text(&attribute, self.bytes))
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        self.record_explicit_export("__all__".to_owned());
+        let Some(arguments) = node.child_by_field_name("arguments") else {
+            self.mark_all_unresolved();
+            return;
+        };
+        let mut cursor = arguments.walk();
+        let args: Vec<tree_sitter::Node<'_>> = arguments.named_children(&mut cursor).collect();
+        let literal_name = |index: usize| -> Option<String> {
+            args.get(index)
+                .and_then(|arg| python_plain_string(*arg, self.bytes))
+        };
+        let literal_names = |index: usize| -> Option<Vec<String>> {
+            args.get(index)
+                .and_then(|arg| python_all_literal(*arg, self.bytes))
+        };
+        let update: Option<Vec<String>> = match method.as_str() {
+            "append" => literal_name(0).map(|name| vec![name]),
+            "extend" => literal_names(0),
+            "insert" => literal_name(1).map(|name| vec![name]),
+            _ => None,
+        };
+        match update {
+            Some(names) if !self.all_export_unresolved => {
+                if let Some(current) = self.all_export_names.as_mut() {
+                    for name in names {
+                        if !current.contains(&name) {
+                            current.push(name);
+                        }
+                    }
+                } else {
+                    self.mark_all_unresolved();
+                }
+            }
+            _ => self.mark_all_unresolved(),
+        }
+    }
+
+    /// Collect module names bound anywhere inside a top-level compound
+    /// statement (conditional imports,defs, assignments, walrus, loop
+    /// targets...), without descending into nested function/class scopes.
+    fn collect_python_bound_names(&mut self, node: tree_sitter::Node<'_>, out: &mut Vec<String>) {
+        match node.kind() {
+            "function_definition" | "class_definition" => {
+                if let Some(name) = node
+                    .child_by_field_name("name")
+                    .and_then(|name_node| node_text(&name_node, self.bytes))
+                {
+                    out.push(name.to_owned());
+                }
+            }
+            "decorated_definition" => {
+                if let Some(definition) = node.child_by_field_name("definition") {
+                    self.collect_python_bound_names(definition, out);
+                }
+            }
+            "lambda" => {}
+            "import_statement" => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    match child.kind() {
+                        "dotted_name" => {
+                            if let Some(module) = node_text(&child, self.bytes)
+                                && let Some(first) = module.split('.').next()
+                            {
+                                out.push(first.to_owned());
+                            }
+                        }
+                        "aliased_import" => {
+                            if let Some(alias) = child
+                                .child_by_field_name("alias")
+                                .and_then(|alias| node_text(&alias, self.bytes))
+                            {
+                                out.push(alias.to_owned());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "import_from_statement" => {
+                let module_id = node
+                    .child_by_field_name("module_name")
+                    .map(|module_node| module_node.id());
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if Some(child.id()) == module_id {
+                        continue;
+                    }
+                    match child.kind() {
+                        "dotted_name" => {
+                            if let Some(name) = node_text(&child, self.bytes) {
+                                out.push(name.to_owned());
+                            }
+                        }
+                        "aliased_import" => {
+                            if let Some(alias) = child
+                                .child_by_field_name("alias")
+                                .and_then(|alias| node_text(&alias, self.bytes))
+                            {
+                                out.push(alias.to_owned());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "assignment" | "augmented_assignment" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    self.collect_pattern_names(left, out);
+                }
+                if let Some(right) = node.child_by_field_name("right") {
+                    self.collect_python_bound_names(right, out);
+                }
+            }
+            "named_expression" => {
+                if let Some(name) = node
+                    .child_by_field_name("name")
+                    .and_then(|name_node| node_text(&name_node, self.bytes))
+                {
+                    out.push(name.to_owned());
+                }
+                if let Some(value) = node.child_by_field_name("value") {
+                    self.collect_python_bound_names(value, out);
+                }
+            }
+            "for_statement" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    self.collect_pattern_names(left, out);
+                }
+                for field in ["right", "body", "alternative"] {
+                    if let Some(child) = node.child_by_field_name(field) {
+                        self.collect_python_bound_names(child, out);
+                    }
+                }
+            }
+            "except_clause" => {
+                if let Some(name) = node
+                    .child_by_field_name("name")
+                    .and_then(|name_node| node_text(&name_node, self.bytes))
+                {
+                    out.push(name.to_owned());
+                }
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    self.collect_python_bound_names(child, out);
+                }
+            }
+            "as_pattern" => {
+                if let Some(alias) = node
+                    .child_by_field_name("alias")
+                    .and_then(|alias| node_text(&alias, self.bytes))
+                {
+                    out.push(alias.to_owned());
+                }
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if child.kind() != "identifier" {
+                        self.collect_python_bound_names(child, out);
+                    }
+                }
+            }
+            "capture_pattern" => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if child.kind() == "identifier"
+                        && let Some(name) = node_text(&child, self.bytes)
+                    {
+                        out.push(name.to_owned());
+                    }
+                }
+            }
+            "delete_statement" => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    self.collect_pattern_names(child, out);
+                }
+            }
+            _ => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    self.collect_python_bound_names(child, out);
+                }
+            }
         }
     }
 

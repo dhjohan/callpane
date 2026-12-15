@@ -1,0 +1,323 @@
+//! Python import/export metadata extraction tests (S11C, ADR 0010).
+//! The extraction tier records module-level bindings only; conditional
+//! and nested bindings never become module exports.
+
+use std::path::Path;
+
+use fd_core::Language;
+use fd_flow::{ExportBinding, ImportBinding, NodeId, RevisionAnalysisInput, RevisionSide, analyze};
+
+fn py_input(path: &str, src: &str) -> RevisionAnalysisInput {
+    RevisionAnalysisInput {
+        side: RevisionSide::New,
+        path: path.as_bytes().to_vec(),
+        language: Language::from_path(Path::new(path)),
+        bytes: src.as_bytes().to_vec(),
+        changed_ranges: Vec::new(),
+        present: true,
+        suppression: None,
+    }
+}
+
+fn callable_id(result: &fd_flow::RevisionAnalysisResult, name: &str) -> NodeId {
+    result
+        .callables
+        .iter()
+        .find(|callable| callable.name.as_deref() == Some(name))
+        .unwrap_or_else(|| panic!("callable {name} must be extracted: {result:?}"))
+        .id
+        .clone()
+}
+
+#[test]
+fn extracts_plain_and_from_imports_with_relative_levels() {
+    let result = analyze(&py_input(
+        "pkg/main.py",
+        concat!(
+            "import os\n",
+            "import pkg.sub\n",
+            "import pkg.sub as sub\n",
+            "from pkg.sub import f, g as h\n",
+            "from . import sibling\n",
+            "from .mod import f\n",
+            "from ..pkg import f\n",
+            "from . import *\n",
+            "from pkg import *\n",
+        ),
+    ))
+    .expect("fixture must analyze");
+
+    assert_eq!(
+        result.imports,
+        vec![
+            ImportBinding::Namespace {
+                module: "os".to_owned(),
+                local: "os".to_owned(),
+            },
+            ImportBinding::Namespace {
+                module: "pkg.sub".to_owned(),
+                local: "pkg".to_owned(),
+            },
+            ImportBinding::Namespace {
+                module: "pkg.sub".to_owned(),
+                local: "sub".to_owned(),
+            },
+            ImportBinding::Named {
+                module: "pkg.sub".to_owned(),
+                local: "f".to_owned(),
+                exported: "f".to_owned(),
+            },
+            ImportBinding::Named {
+                module: "pkg.sub".to_owned(),
+                local: "h".to_owned(),
+                exported: "g".to_owned(),
+            },
+            ImportBinding::Named {
+                module: ".".to_owned(),
+                local: "sibling".to_owned(),
+                exported: "sibling".to_owned(),
+            },
+            ImportBinding::Named {
+                module: ".mod".to_owned(),
+                local: "f".to_owned(),
+                exported: "f".to_owned(),
+            },
+            ImportBinding::Named {
+                module: "..pkg".to_owned(),
+                local: "f".to_owned(),
+                exported: "f".to_owned(),
+            },
+            ImportBinding::Star {
+                module: ".".to_owned(),
+            },
+            ImportBinding::Star {
+                module: "pkg".to_owned(),
+            },
+        ]
+    );
+    // Plain imports occupy their local names; from-imports re-export.
+    assert!(result.explicit_export_names.contains(&"os".to_owned()));
+    assert!(result.explicit_export_names.contains(&"pkg".to_owned()));
+    assert!(result.explicit_export_names.contains(&"sub".to_owned()));
+    assert!(
+        result.exports.iter().any(|edge| matches!(
+            edge,
+            ExportBinding::ReExport { module, exported_name, source_name }
+                if module == "pkg.sub" && exported_name == "h" && source_name == "g"
+        )),
+        "{:?}",
+        result.exports
+    );
+    assert!(
+        result.exports.iter().any(|edge| matches!(
+            edge,
+            ExportBinding::StarReExport { module } if module == "pkg"
+        )),
+        "{:?}",
+        result.exports
+    );
+}
+
+#[test]
+fn extracts_top_level_functions_lambdas_aliases_and_class_occupancy() {
+    let src = concat!(
+        "@identity\n",
+        "def decorated():\n    return 1\n",
+        "async def aplain():\n    return 2\n",
+        "lam = lambda: 3\n",
+        "alias = decorated\n",
+        "value = 42\n",
+        "class Thing:\n    def method(self):\n        return 4\n",
+        "rebound = lam\n",
+    );
+    let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+
+    let local = |name: &str, id: NodeId| ExportBinding::Local {
+        exported_name: name.to_owned(),
+        callable: id,
+    };
+    let lambda_id = result
+        .callables
+        .iter()
+        .find(|callable| callable.kind == fd_flow::CallableKind::Closure)
+        .expect("lambda callable")
+        .id
+        .clone();
+    assert!(
+        result
+            .exports
+            .contains(&local("decorated", callable_id(&result, "decorated")))
+    );
+    assert!(
+        result
+            .exports
+            .contains(&local("aplain", callable_id(&result, "aplain")))
+    );
+    assert!(result.exports.contains(&local("lam", lambda_id.clone())));
+    assert!(
+        result
+            .exports
+            .contains(&local("alias", callable_id(&result, "decorated")))
+    );
+    assert!(result.exports.contains(&local("rebound", lambda_id)));
+    // Class and plain value occupy without callable edges; the method is
+    // never a module export.
+    assert!(result.exports.iter().any(|edge| matches!(
+        edge,
+        ExportBinding::Opaque { exported_name } if exported_name == "Thing"
+    )));
+    assert!(result.exports.iter().any(|edge| matches!(
+        edge,
+        ExportBinding::Opaque { exported_name } if exported_name == "value"
+    )));
+    assert!(
+        !result.exports.iter().any(|edge| matches!(
+            edge,
+            ExportBinding::Local { exported_name, .. } if exported_name == "method"
+        )),
+        "{:?}",
+        result.exports
+    );
+    for name in ["Thing", "value", "lam", "alias"] {
+        assert!(
+            result.explicit_export_names.contains(&name.to_owned()),
+            "{name} explicit: {:?}",
+            result.explicit_export_names
+        );
+    }
+}
+
+#[test]
+fn a_later_non_callable_rebinding_shadows_an_earlier_function() {
+    let src = "def f():\n    return 1\n\nf = 42\n";
+    let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+
+    // Ordered providers: Local(f) then Opaque(f) -- last binding wins.
+    let positions: Vec<&str> = result
+        .exports
+        .iter()
+        .filter_map(|edge| match edge {
+            ExportBinding::Local { exported_name, .. } if exported_name == "f" => Some("local"),
+            ExportBinding::Opaque { exported_name } if exported_name == "f" => Some("opaque"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(positions, vec!["local", "opaque"], "{:?}", result.exports);
+}
+
+#[test]
+fn literal_all_is_recorded_and_nonliteral_all_is_unresolved() {
+    let literal = analyze(&py_input(
+        "src/main.py",
+        "def f():\n    return 1\n\n__all__ = ['f', \"g\", 'f']\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(
+        literal.all_export_names,
+        Some(vec!["f".to_owned(), "g".to_owned()])
+    );
+    assert!(!literal.all_export_unresolved);
+
+    let tuple =
+        analyze(&py_input("src/main.py", "__all__ = ('a',)\n")).expect("fixture must analyze");
+    assert_eq!(tuple.all_export_names, Some(vec!["a".to_owned()]));
+
+    let empty = analyze(&py_input("src/main.py", "__all__ = []\n")).expect("fixture must analyze");
+    assert_eq!(empty.all_export_names, Some(Vec::new()));
+    assert!(!empty.all_export_unresolved);
+
+    let absent = analyze(&py_input("src/main.py", "def f():\n    return 1\n"))
+        .expect("fixture must analyze");
+    assert!(absent.all_export_names.is_none());
+    assert!(!absent.all_export_unresolved);
+
+    for src in [
+        "__all__ = NAMES\n",
+        "__all__ = ['a'] + ['b']\n",
+        "__all__ = [x for x in y]\n",
+        "__all__ = f'{x}'\n",
+        "__all__ = b'a'\n",
+        "__all__ = ['a\\n']\n",
+    ] {
+        let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+        assert!(result.all_export_names.is_none(), "{src:?}: {result:?}");
+        assert!(result.all_export_unresolved, "{src:?}");
+    }
+}
+
+#[test]
+fn augmented_and_mutated_all_extend_only_literal_forms() {
+    let extended = analyze(&py_input(
+        "src/main.py",
+        "__all__ = ['a']\n__all__ += ['b', 'a']\n__all__.append('c')\n__all__.extend(('d',))\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(
+        extended.all_export_names,
+        Some(vec![
+            "a".to_owned(),
+            "b".to_owned(),
+            "c".to_owned(),
+            "d".to_owned()
+        ])
+    );
+    assert!(!extended.all_export_unresolved);
+
+    let dynamic = analyze(&py_input(
+        "src/main.py",
+        "__all__ = ['a']\n__all__.append(name)\n",
+    ))
+    .expect("fixture must analyze");
+    assert!(dynamic.all_export_names.is_none());
+    assert!(dynamic.all_export_unresolved);
+}
+
+#[test]
+fn nested_and_conditional_imports_are_not_module_exports() {
+    let src = concat!(
+        "def outer():\n    from x import f\n    return f\n",
+        "if TYPE_CHECKING:\n    from y import T\n",
+        "from z import real\n",
+    );
+    let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+
+    assert_eq!(
+        result.imports,
+        vec![ImportBinding::Named {
+            module: "z".to_owned(),
+            local: "real".to_owned(),
+            exported: "real".to_owned(),
+        }]
+    );
+    assert!(
+        !result.exports.iter().any(|edge| matches!(
+            edge,
+            ExportBinding::Local { exported_name, .. } if exported_name == "f"
+        )),
+        "{:?}",
+        result.exports
+    );
+    // The conditional (TYPE_CHECKING) import binds `T` at module scope:
+    // recorded opaque, never a callable export.
+    assert!(result.exports.iter().any(|edge| matches!(
+        edge,
+        ExportBinding::Opaque { exported_name } if exported_name == "T"
+    )));
+}
+
+#[test]
+fn future_imports_record_nothing() {
+    let result = analyze(&py_input(
+        "src/main.py",
+        "from __future__ import annotations\ndef f():\n    return 1\n",
+    ))
+    .expect("fixture must analyze");
+    assert!(result.imports.is_empty(), "{:?}", result.imports);
+    assert!(
+        !result
+            .explicit_export_names
+            .contains(&"annotations".to_owned()),
+        "{:?}",
+        result.explicit_export_names
+    );
+}

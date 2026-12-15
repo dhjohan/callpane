@@ -552,11 +552,13 @@ fn an_escaped_star_reexport_records_incompleteness() {
 
 #[test]
 fn non_ts_families_extract_no_import_or_export_metadata() {
-    let src = "def g():\n    return 1\n\ndef f():\n    return g()\n";
+    // Go has no cross-file slice yet (S11E); Python does (S11C, see
+    // py_imports_exports.rs). This pins that Go extraction stays empty.
+    let src = "package main\n\nfunc g() int { return 1 }\nfunc f() { g() }\n";
     let result = analyze(&RevisionAnalysisInput {
         side: RevisionSide::New,
-        path: b"src/main.py".to_vec(),
-        language: Language::Python,
+        path: b"src/main.go".to_vec(),
+        language: Language::Go,
         bytes: src.as_bytes().to_vec(),
         changed_ranges: Vec::new(),
         present: true,
@@ -566,4 +568,7 @@ fn non_ts_families_extract_no_import_or_export_metadata() {
 
     assert!(result.imports.is_empty());
     assert!(result.exports.is_empty());
+    assert!(result.explicit_export_names.is_empty());
+    assert!(result.all_export_names.is_none());
+    assert!(!result.all_export_unresolved);
 }
