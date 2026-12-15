@@ -1598,3 +1598,156 @@ fn partially_parsed_old_and_new_sides_each_emit_one_exact_warning() {
     );
     handle.shutdown();
 }
+
+#[test]
+fn a_changed_dependency_impacts_its_importer_across_files() {
+    // b.ts changes (g's body); a.ts changes only its module-level
+    // tag line, so f is not itself changed: the rail must impact f through
+    // the cross-file PossibleCall edge, and the projection must carry the
+    // dependency node under its own path.
+    let fixture = Fixture::new();
+    fixture.write(
+        "a.ts",
+        "import { g } from \"./b\";\nexport function f() { g(); }\nexport const tag = 1;\n",
+    );
+    fixture.write("b.ts", "export function g() { return 1; }\n");
+    fixture.commit_all("c1");
+    fixture.write("b.ts", "export function g() { return 2; }\n");
+    fixture.write(
+        "a.ts",
+        "import { g } from \"./b\";\nexport function f() { g(); }\nexport const tag = 2;\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    let file = file_report(report, b"a.ts");
+    let SideOutcome::Analyzed {
+        changed,
+        impacted,
+        projection,
+        ..
+    } = &file.new
+    else {
+        panic!("the new side must be analyzed: {file:?}");
+    };
+    assert_eq!(impacted.len(), 1, "exactly f is impacted: {impacted:?}");
+    let impacted = &impacted[0];
+    assert_eq!(impacted.callable.path, b"a.ts".as_slice());
+    assert!(
+        !changed.contains(&impacted.callable),
+        "f is impacted, not changed: {impacted:?}"
+    );
+    // The evidence chain ends at the changed g in the dependency file.
+    let last = impacted.via.last().expect("chain ends at the seed");
+    assert_eq!(last.path, b"b.ts".as_slice(), "seed path: {last:?}");
+    assert!(last.side == RevisionSide::New);
+    // The projection carries the external node under its own path.
+    let projected = &projection.nodes[projection.impacted[0].via[1]];
+    assert_eq!(projected.path, b"b.ts".as_slice());
+    assert_eq!(projected.name.as_deref(), Some("g"));
+    assert_eq!(projected.kind, "callable");
+    // The call site hop is in the importer.
+    let site = &projection.nodes[projection.impacted[0].via[0]];
+    assert_eq!(site.path, b"a.ts".as_slice());
+    assert_eq!(site.callee.as_deref(), Some("g"));
+    handle.shutdown();
+}
+
+#[test]
+fn a_missing_dependency_is_a_notice_and_a_boundary_not_a_failure() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "a.ts",
+        "import { g } from \"./missing\";\nexport function f() { g(); return 1; }\n",
+    );
+    fixture.commit_all("c1");
+    fixture.write(
+        "a.ts",
+        "import { g } from \"./missing\";\nexport function f() { g(); return 2; }\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    assert!(
+        flow_failed(&events).is_empty(),
+        "a missing dependency must not fail the analysis: {events:?}"
+    );
+    let report = flow_ready(&events)[0];
+    assert!(
+        report
+            .notices
+            .iter()
+            .any(|notice| notice.message.contains("could not be resolved")),
+        "a notice must name the unresolved import: {report:?}"
+    );
+    let file = file_report(report, b"a.ts");
+    let SideOutcome::Analyzed { boundaries, .. } = &file.new else {
+        panic!("the new side must be analyzed: {file:?}");
+    };
+    assert_eq!(
+        boundaries.len(),
+        1,
+        "the call stays a boundary: {boundaries:?}"
+    );
+    assert_eq!(
+        boundaries[0].reason,
+        Some(fd_analysis::flow::UnresolvedReason::NoCandidateInFile)
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn an_oversized_dependency_is_unavailable_with_a_notice() {
+    let fixture = Fixture::new();
+    // Over the 1 MB per-file parser budget, with the export at the end.
+    let line = b"// pad pad pad pad pad pad pad pad pad pad\n";
+    let mut big = Vec::new();
+    while big.len() + line.len() <= MAX_PARSER_FILE_BYTES + 1 {
+        big.extend_from_slice(line);
+    }
+    big.extend_from_slice(b"export function g() { return 1; }\n");
+    assert!(big.len() > MAX_PARSER_FILE_BYTES);
+    fixture.write("big.ts", &big);
+    fixture.write(
+        "a.ts",
+        "import { g } from \"./big\";\nexport function f() { g(); return 1; }\n",
+    );
+    fixture.commit_all("c1");
+    fixture.write(
+        "a.ts",
+        "import { g } from \"./big\";\nexport function f() { g(); return 2; }\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 30000);
+    assert!(
+        !flow_ready(&events).is_empty(),
+        "an oversized dependency must not fail the analysis: {events:?}"
+    );
+    let report = flow_ready(&events)[0];
+    assert!(
+        report
+            .notices
+            .iter()
+            .any(|notice| notice.message.contains("big.ts")
+                && notice.message.contains("per-file parser budget")),
+        "a notice must name the oversized dependency: {report:?}"
+    );
+    let file = file_report(report, b"a.ts");
+    let SideOutcome::Analyzed { boundaries, .. } = &file.new else {
+        panic!("the new side must be analyzed: {file:?}");
+    };
+    assert_eq!(
+        boundaries.len(),
+        1,
+        "the call stays a boundary: {boundaries:?}"
+    );
+    handle.shutdown();
+}

@@ -536,3 +536,70 @@ fn the_cli_never_constructs_a_manifest_itself() {
         "the flow command must use the engine headless driver"
     );
 }
+
+#[test]
+fn flow_json_carries_cross_file_evidence_at_schema_version_1() {
+    // b.ts changes (g's body); a.ts changes only its module-level tag, so
+    // f is impacted through a cross-file PossibleCall. The wire shape is
+    // unchanged (schemaVersion 1, same fields); the dependency node simply
+    // carries its own path.
+    let fixture = Fixture::new();
+    fixture.write(
+        "a.ts",
+        b"import { g } from \"./b\";\nexport function f() { g(); }\nexport const tag = 1;\n",
+    );
+    fixture.write("b.ts", b"export function g() { return 1; }\n");
+    fixture.commit_all("c1");
+    fixture.write("b.ts", b"export function g() { return 2; }\n");
+    fixture.write(
+        "a.ts",
+        b"import { g } from \"./b\";\nexport function f() { g(); }\nexport const tag = 2;\n",
+    );
+
+    let output = cli(fixture.root(), &["flow", "--format", "json"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let doc = json(&output);
+    assert_eq!(doc["schemaVersion"], 1, "cross-file evidence keeps wire v1");
+
+    let files = doc["files"].as_array().expect("files array");
+    let a = files
+        .iter()
+        .find(|file| file["path"] == "a.ts")
+        .expect("a.ts entry present");
+    let new_side = &a["new"];
+    assert_eq!(
+        new_side.as_object().map(|map| map.len()),
+        Some(7),
+        "an analyzed side still carries exactly the seven wire fields"
+    );
+    let nodes = new_side["nodes"].as_array().expect("nodes array");
+    assert_eq!(new_side["impacted"].as_array().map(|v| v.len()), Some(1));
+    let impacted = &new_side["impacted"][0];
+    let caller = &nodes[impacted["callable"].as_u64().expect("index") as usize];
+    assert_eq!(caller["path"], "a.ts");
+    assert_eq!(caller["name"], "f");
+    let via = impacted["via"].as_array().expect("via chain");
+    assert_eq!(via.len(), 2, "site then external callee: {via:?}");
+    let seed = &nodes[via[1].as_u64().expect("index") as usize];
+    assert_eq!(seed["path"], "b.ts", "the seed node carries its own path");
+    assert_eq!(seed["pathHex"], "622e7473");
+    assert_eq!(seed["pathIsLossy"], false);
+    assert_eq!(seed["kind"], "callable");
+    assert_eq!(seed["name"], "g");
+    let site = &nodes[via[0].as_u64().expect("index") as usize];
+    assert_eq!(site["path"], "a.ts");
+    assert_eq!(site["callee"], "g");
+
+    // Text rendering of the same read carries the dependency path too.
+    let text_out = cli(fixture.root(), &["flow"]);
+    assert_eq!(text_out.status.code(), Some(0));
+    let text = stdout(&text_out);
+    assert!(
+        text.contains("name=g"),
+        "text output must carry the cross-file node: {text}"
+    );
+    assert!(
+        doc["counts"]["impactedCount"].as_u64().expect("count") >= 1,
+        "counts include the cross-file impact"
+    );
+}
