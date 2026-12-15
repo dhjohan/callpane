@@ -20,7 +20,8 @@ an explicit unimplemented error until its own slice lands. Local targets can als
 select their base and untracked policy explicitly (`--base <revision>`,
 `--no-untracked`); those flags reach the engine verbatim, so a local target the
 CLI can express is a local target the analysis answers. The CLI reaches manifests
-only through `fd_analysis::open_snapshot`, so there is exactly one analysis path.
+only through `fd_analysis::open_snapshot` and flow analysis only through
+`fd_analysis::headless::analyze_flow_headless`, so there is exactly one analysis path.
 `fd-flow` holds the pure syntax analysis for all six analyzable families, and
 `fd-analysis` resolves its call sites to callables with the exact truth levels
 and reports which callables' execution flow the diff may change. The engine's
@@ -39,10 +40,14 @@ with `present: false` (absence is never a suppression reason; a side is skipped
 only for a stated one). The headless driver `fd_analysis::headless::analyze_flow_headless`
 (S10b3, ADR 0009) runs one worker per read -- `Open { generation: 0 }` then
 `AnalyzeFlow`, exactly one `SessionOpened` then one terminal event, progress
-ignored, a private 120-second wait, and worker shutdown on every return path;
-a failure carries no snapshot and no partial report. Content hashing lands
-with the cache slice. The `flow` CLI (S10b4) and cross-file resolution and
-binding/constructor modelling are next.
+ignored, a private 120-second-per-phase wait, and worker shutdown on every
+return path; a failure carries no snapshot and no partial report. The
+`callpane flow` command (S10b4) renders that driver's read through one
+CLI-owned DTO (`flow_output.rs`): text and JSON share it, every path carries
+`path`/`pathHex`/`pathIsLossy`, counts are CLI-computed, exit 0 includes
+skipped/partial sides, exit 1 (no stdout on the primary error path) covers
+open/flow/engine failures, and the CLI never builds a manifest itself. Content hashing lands with the
+cache slice. Cross-file resolution and binding/constructor modelling are next.
 
 Dependency direction and the workspace's architectural rules are now enforced by
 tests, not only by review: `crates/fd-core/tests/architecture.rs` (workspace
@@ -77,7 +82,7 @@ Dependency direction is enforced by tooling (`dependency_direction_matches_the_d
 which reads `cargo metadata` for members, renamed dependencies, and every dependency kind):
 
 ```
-bin/callpane -> fd-analysis            (manifest workflow: open_snapshot)
+bin/callpane -> fd-analysis            (manifest: open_snapshot; flow: analyze_flow_headless)
 bin/callpane -> fd-git                 (discovery, typed errors, render DTOs)
 bin/callpane -> fd-core
 bin/callpane -> fd-ui -> fd-core
@@ -100,7 +105,8 @@ never build a manifest itself.
   `RevisionAnalysisResult`; putting it in `fd-core` would create a cycle).
 - Never hand-edit generated/frozen output directories; treat them as artifacts.
 - CLI is a thin dispatcher: target validation, then the engine's own workflow
-  (`fd_analysis::open_snapshot`). No command may build a manifest itself.
+  (`fd_analysis::open_snapshot` for manifests, `analyze_flow_headless` for
+  flow). No command may build a manifest itself.
 
 ## Invariants (non-obvious, load-bearing)
 
