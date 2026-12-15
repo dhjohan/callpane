@@ -380,6 +380,81 @@ fn suppressed_inputs_extract_no_import_or_export_metadata() {
 }
 
 #[test]
+fn explicit_export_names_include_non_callable_and_namespace_exports() {
+    let result = analyze(&ts_input(
+        "src/occupancy.ts",
+        concat!(
+            "export const value = 1;\n",
+            "export function callable() { return 1; }\n",
+            "export const arrow = () => 2;\n",
+            "export * as ns from \"./ns\";\n",
+            "export default 42;\n",
+            "export type OnlyType = string;\n",
+        ),
+    ))
+    .expect("fixture must analyze");
+
+    // Non-callable, namespace, and even non-callable default exports occupy
+    // their runtime names (shadowing stars); a type-only export does not.
+    assert_eq!(
+        result.explicit_export_names,
+        vec![
+            "value".to_owned(),
+            "callable".to_owned(),
+            "arrow".to_owned(),
+            "ns".to_owned(),
+            "default".to_owned(),
+        ]
+    );
+    // Only the callable exports produce callable edges.
+    assert_eq!(result.exports.len(), 2, "{:?}", result.exports);
+}
+
+#[test]
+fn an_imported_binding_in_an_export_list_becomes_a_reexport_edge() {
+    let result = analyze(&ts_input(
+        "src/indirect.ts",
+        concat!(
+            "import { g, h as localH } from \"./g\";\n",
+            "import fallback from \"./fallback\";\n",
+            "import * as ns from \"./ns\";\n",
+            "export { g, localH as renamed, fallback, ns };\n",
+        ),
+    ))
+    .expect("fixture must analyze");
+
+    assert_eq!(
+        result.exports,
+        vec![
+            ExportBinding::ReExport {
+                module: "./g".to_owned(),
+                exported_name: "g".to_owned(),
+                source_name: "g".to_owned(),
+            },
+            ExportBinding::ReExport {
+                module: "./g".to_owned(),
+                exported_name: "renamed".to_owned(),
+                source_name: "h".to_owned(),
+            },
+            ExportBinding::ReExport {
+                module: "./fallback".to_owned(),
+                exported_name: "fallback".to_owned(),
+                source_name: "default".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        result.explicit_export_names,
+        vec![
+            "g".to_owned(),
+            "renamed".to_owned(),
+            "fallback".to_owned(),
+            "ns".to_owned(),
+        ]
+    );
+}
+
+#[test]
 fn non_ts_families_extract_no_import_or_export_metadata() {
     let src = "def g():\n    return 1\n\ndef f():\n    return g()\n";
     let result = analyze(&RevisionAnalysisInput {

@@ -337,6 +337,13 @@ pub struct RevisionAnalysisResult {
     pub imports: Vec<ImportBinding>,
     /// Static export edges, in source order.
     pub exports: Vec<ExportBinding>,
+    /// Every explicitly exported runtime name, including non-callable
+    /// exports (for example `export const f = 1`) and namespace
+    /// re-exports. An explicit name shadows a same-named star re-export
+    /// (ESM semantics); the cross-file resolver consults this list before
+    /// following any `export *`. Type-only exports are excluded, as they
+    /// bind types rather than runtime values. Deduplicated, source order.
+    pub explicit_export_names: Vec<String>,
     /// Optional suppression carried from the input.
     pub suppression: Option<fd_core::RevisionSuppression>,
 }
@@ -406,6 +413,7 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
             callsites: Vec::new(),
             imports: Vec::new(),
             exports: Vec::new(),
+            explicit_export_names: Vec::new(),
             suppression: Some(suppression),
         });
     }
@@ -432,6 +440,7 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
         callsites: Vec::new(),
         imports: Vec::new(),
         pending_exports: Vec::new(),
+        explicit_export_names: Vec::new(),
         module_bindings: Vec::new(),
         ordinals: BTreeMap::new(),
         depth_limited: false,
@@ -452,6 +461,7 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
         extractor.pending_exports,
         &callables,
         &extractor.module_bindings,
+        &imports,
     );
     Ok(RevisionAnalysisResult {
         parse_status,
@@ -460,6 +470,7 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
         callsites,
         imports,
         exports,
+        explicit_export_names: extractor.explicit_export_names,
         suppression: input.suppression,
     })
 }
@@ -800,6 +811,7 @@ fn finalize_exports(
     pending_exports: Vec<PendingExport>,
     callables: &[Callable],
     module_bindings: &[(String, std::ops::Range<usize>)],
+    imports: &[ImportBinding],
 ) -> Vec<ExportBinding> {
     let mut exports: Vec<ExportBinding> = Vec::new();
     let push_export = |exports: &mut Vec<ExportBinding>, binding: ExportBinding| {
@@ -850,6 +862,36 @@ fn finalize_exports(
                     };
                     push_export(&mut exports, binding);
                 }
+                // `import { f } from "./x"; export { f };` re-exports the
+                // imported binding. It has no local callable range, so it
+                // becomes a re-export edge through the import's module.
+                // Namespace imports are not callable edges.
+                for import in imports {
+                    let binding = match import {
+                        ImportBinding::Named {
+                            module,
+                            local,
+                            exported: source_name,
+                        } if local == &local_name => Some(ExportBinding::ReExport {
+                            module: module.clone(),
+                            exported_name: exported_name.clone(),
+                            source_name: source_name.clone(),
+                        }),
+                        ImportBinding::Default { module, local }
+                            if local == &local_name =>
+                        {
+                            Some(ExportBinding::ReExport {
+                                module: module.clone(),
+                                exported_name: exported_name.clone(),
+                                source_name: "default".to_owned(),
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(binding) = binding {
+                        push_export(&mut exports, binding);
+                    }
+                }
             }
             PendingExport::ReExport {
                 module,
@@ -883,6 +925,7 @@ struct Extractor<'a> {
     callsites: Vec<CallSite>,
     imports: Vec<ImportBinding>,
     pending_exports: Vec<PendingExport>,
+    explicit_export_names: Vec<String>,
     module_bindings: Vec<(String, std::ops::Range<usize>)>,
     ordinals: BTreeMap<(NodeKind, usize, usize), u32>,
     depth_limited: bool,
@@ -1075,6 +1118,15 @@ impl Extractor<'_> {
         }
     }
 
+    /// Record one explicit runtime export name (deduplicated). Explicit
+    /// names shadow same-named star re-exports in the resolver, including
+    /// non-callable exports that produce no callable edge.
+    fn record_explicit_export(&mut self, name: String) {
+        if !self.explicit_export_names.contains(&name) {
+            self.explicit_export_names.push(name);
+        }
+    }
+
     fn extract_ts_export(&mut self, node: tree_sitter::Node<'_>) {
         if has_unnamed_child(node, "type") {
             return;
@@ -1105,14 +1157,23 @@ impl Extractor<'_> {
                         .child_by_field_name("alias")
                         .and_then(|alias| ts_symbol_text(alias, self.bytes))
                         .unwrap_or_else(|| source_name.clone());
+                    self.record_explicit_export(exported_name.clone());
                     self.pending_exports.push(PendingExport::ReExport {
                         module: module.clone(),
                         exported_name,
                         source_name,
                     });
                 }
-            } else if find_child(node, "namespace_export").is_none() && has_unnamed_child(node, "*")
-            {
+            } else if let Some(namespace_export) = find_child(node, "namespace_export") {
+                // `export * as ns from ...` occupies the runtime name `ns`
+                // (shadowing any star-provided `ns`) without being a
+                // callable edge.
+                if let Some(alias) = find_child(namespace_export, "identifier")
+                    .and_then(|id| node_text(&id, self.bytes))
+                {
+                    self.record_explicit_export(alias.to_owned());
+                }
+            } else if has_unnamed_child(node, "*") {
                 self.pending_exports
                     .push(PendingExport::StarReExport { module });
             }
@@ -1123,6 +1184,7 @@ impl Extractor<'_> {
 
         let default_export = has_unnamed_child(node, "default");
         if default_export {
+            self.record_explicit_export("default".to_owned());
             if let Some(declaration) = node.child_by_field_name("declaration") {
                 if is_function_like_declaration(declaration.kind()) {
                     self.pending_exports.push(PendingExport::LocalRange {
@@ -1153,6 +1215,7 @@ impl Extractor<'_> {
                 if let Some(name_node) = declaration.child_by_field_name("name")
                     && let Some(exported_name) = ts_symbol_text(name_node, self.bytes)
                 {
+                    self.record_explicit_export(exported_name.clone());
                     self.pending_exports.push(PendingExport::LocalRange {
                         exported_name,
                         range: declaration.start_byte()..declaration.end_byte(),
@@ -1162,12 +1225,30 @@ impl Extractor<'_> {
                 declaration.kind(),
                 "lexical_declaration" | "variable_declaration"
             ) {
+                // Every declarator name occupies its export name, callable
+                // or not; only callable initializers produce an edge.
+                for local_name in self.declarator_names(declaration) {
+                    self.record_explicit_export(local_name);
+                }
                 for (local_name, range) in self.callable_declarators(declaration) {
                     self.pending_exports.push(PendingExport::LocalRange {
                         exported_name: local_name,
                         range,
                     });
                 }
+            } else if matches!(
+                declaration.kind(),
+                "class_declaration"
+                    | "abstract_class_declaration"
+                    | "enum_declaration"
+            ) && let Some(name_node) = declaration.child_by_field_name("name")
+                && let Some(exported_name) = ts_symbol_text(name_node, self.bytes)
+            {
+                // Other named runtime declarations (for example a class)
+                // occupy their export name without producing a callable
+                // edge. Type-only declarations (type alias, interface)
+                // bind types, not runtime values, and are excluded.
+                self.record_explicit_export(exported_name);
             }
             return;
         }
@@ -1188,12 +1269,36 @@ impl Extractor<'_> {
                     .child_by_field_name("alias")
                     .and_then(|alias| ts_symbol_text(alias, self.bytes))
                     .unwrap_or_else(|| local_name.clone());
+                self.record_explicit_export(exported_name.clone());
                 self.pending_exports.push(PendingExport::LocalName {
                     exported_name,
                     local_name,
                 });
             }
         }
+    }
+
+    /// Every plain-identifier declarator name in a declaration, whether or
+    /// not its initializer is callable. Destructuring patterns contribute
+    /// no single name here.
+    fn declarator_names(&self, node: tree_sitter::Node<'_>) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if child.kind() != "variable_declarator" {
+                continue;
+            }
+            let Some(name) = child.child_by_field_name("name") else {
+                continue;
+            };
+            if name.kind() != "identifier" {
+                continue;
+            }
+            if let Some(local) = node_text(&name, self.bytes) {
+                out.push(local.to_owned());
+            }
+        }
+        out
     }
 
     fn callable_declarators(
