@@ -1,0 +1,832 @@
+//! Cross-file resolution and graph-impact tests (S11B, ADR 0010): real
+//! `fd_flow::analyze` inputs assembled into a per-side `ModuleGraph` by
+//! hand (no repositories, no I/O), fed to
+//! `fd_analysis::flow::resolve_file_with_graph` and
+//! `execution_impact_graph`.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use fd_analysis::flow::{
+    FileResolution, ImpactError, Resolution, TruthLevel, UnresolvedReason, execution_impact_graph,
+    resolve_file_with_graph,
+};
+use fd_analysis::module_graph::{ModuleGraph, specifier_candidates};
+use fd_core::{Language, SourceRange};
+use fd_flow::{NodeId, RevisionAnalysisInput, RevisionSide, analyze};
+
+fn analyzed(
+    side: RevisionSide,
+    path: &str,
+    src: &str,
+    changed_lines: &[(usize, usize)],
+) -> fd_flow::RevisionAnalysisResult {
+    let changed_ranges: Vec<SourceRange> = changed_lines
+        .iter()
+        .map(|(start, end)| SourceRange::new(0, src.len(), *start, *end).expect("valid range"))
+        .collect();
+    analyze(&RevisionAnalysisInput {
+        side,
+        path: path.as_bytes().to_vec(),
+        language: Language::from_path(Path::new(path)),
+        bytes: src.as_bytes().to_vec(),
+        changed_ranges,
+        present: true,
+        suppression: None,
+    })
+    .expect("fixture must analyze")
+}
+
+fn unchanged(side: RevisionSide, path: &str, src: &str) -> fd_flow::RevisionAnalysisResult {
+    analyzed(side, path, src, &[])
+}
+
+fn graph_of(side: RevisionSide, results: Vec<fd_flow::RevisionAnalysisResult>) -> ModuleGraph {
+    let mut graph = ModuleGraph::new(side);
+    for result in results {
+        graph.insert(result);
+    }
+    graph
+}
+
+fn site_by_callee(
+    result: &fd_flow::RevisionAnalysisResult,
+    resolution: &FileResolution,
+    callee: &str,
+) -> Resolution {
+    let sites: Vec<&fd_flow::CallSite> = result
+        .callsites
+        .iter()
+        .filter(|site| site.callee.as_deref() == Some(callee))
+        .collect();
+    assert_eq!(sites.len(), 1, "one site calling {callee:?} in fixture");
+    resolution
+        .resolutions
+        .iter()
+        .find(|resolved| resolved.site == sites[0].id)
+        .expect("every site has a resolution")
+        .clone()
+}
+
+fn callable_named(result: &fd_flow::RevisionAnalysisResult, name: &str) -> NodeId {
+    result
+        .callables
+        .iter()
+        .find(|callable| callable.name.as_deref() == Some(name))
+        .unwrap_or_else(|| panic!("callable {name} must exist: {result:?}"))
+        .id
+        .clone()
+}
+
+#[test]
+fn specifier_candidates_follow_adr_order_and_stay_in_root() {
+    let candidates = specifier_candidates(b"src/deep/main.ts", "../util");
+    assert_eq!(candidates[0], b"src/util".as_slice());
+    assert_eq!(candidates[1], b"src/util.ts".as_slice());
+    assert_eq!(candidates[2], b"src/util.tsx".as_slice());
+    assert_eq!(candidates[8], b"src/util.cjs".as_slice());
+    assert_eq!(candidates[9], b"src/util/index.ts".as_slice());
+    assert_eq!(candidates.len(), 17);
+
+    // Exact bytes win probing order for an explicit extension.
+    let explicit = specifier_candidates(b"src/main.ts", "./b.ts");
+    assert_eq!(explicit[0], b"src/b.ts".as_slice());
+
+    // Root-level importer and directory index.
+    let root = specifier_candidates(b"main.ts", "./lib");
+    assert_eq!(root[0], b"lib".as_slice());
+    assert_eq!(root[9], b"lib/index.ts".as_slice());
+
+    // Bare, absolute, and escaping specifiers resolve to nothing.
+    assert!(specifier_candidates(b"src/main.ts", "react").is_empty());
+    assert!(specifier_candidates(b"src/main.ts", "@scope/pkg").is_empty());
+    assert!(specifier_candidates(b"src/main.ts", "/abs/path").is_empty());
+    assert!(specifier_candidates(b"src/main.ts", "../../outside").is_empty());
+    assert!(specifier_candidates(b"main.ts", "../outside").is_empty());
+}
+
+#[test]
+fn a_named_import_resolves_to_the_exact_external_callable() {
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        "import { g } from \"./b\";\nexport function f() { g(); }\n",
+    );
+    let b = unchanged(
+        RevisionSide::New,
+        "src/b.ts",
+        "export function g() { return 1; }\n",
+    );
+    let expected = callable_named(&b, "g");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), b]);
+    let resolution = resolve_file_with_graph(&a, &graph);
+    let resolved = site_by_callee(&a, &resolution, "g");
+    assert_eq!(resolved.level, TruthLevel::PossibleCall);
+    assert_eq!(resolved.callee, Some(expected.clone()));
+    assert_eq!(resolved.candidates, vec![expected]);
+    assert_eq!(resolved.reason, None);
+    assert_eq!(resolved.callee.as_ref().expect("callee").path, b"src/b.ts");
+}
+
+#[test]
+fn an_aliased_import_binds_to_the_source_name() {
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        "import { g as h } from \"./b\";\nexport function f() { h(); }\n",
+    );
+    let b = unchanged(
+        RevisionSide::New,
+        "src/b.ts",
+        "export function g() { return 1; }\n",
+    );
+    let expected = callable_named(&b, "g");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), b]);
+    let resolution = resolve_file_with_graph(&a, &graph);
+    let resolved = site_by_callee(&a, &resolution, "h");
+    assert_eq!(resolved.level, TruthLevel::PossibleCall);
+    assert_eq!(resolved.callee, Some(expected));
+}
+
+#[test]
+fn a_default_import_resolves_named_and_anonymous_defaults() {
+    // Named default function.
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        "import chosen from \"./b\";\nexport function f() { chosen(); }\n",
+    );
+    let b = unchanged(
+        RevisionSide::New,
+        "src/b.ts",
+        "export default function impl() { return 1; }\n",
+    );
+    let expected = callable_named(&b, "impl");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), b]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "chosen");
+    assert_eq!(resolved.level, TruthLevel::PossibleCall);
+    assert_eq!(resolved.callee, Some(expected));
+
+    // Anonymous default arrow: no callable name, identity is the NodeId.
+    let a2 = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        "import fallback from \"./c\";\nexport function f() { fallback(); }\n",
+    );
+    let c = unchanged(RevisionSide::New, "src/c.ts", "export default () => 1;\n");
+    let anon = c
+        .exports
+        .iter()
+        .find_map(|edge| match edge {
+            fd_flow::ExportBinding::Local {
+                exported_name,
+                callable,
+            } if exported_name == "default" => Some(callable.clone()),
+            _ => None,
+        })
+        .expect("anonymous default must be a local export edge");
+    let graph2 = graph_of(RevisionSide::New, vec![a2.clone(), c]);
+    let resolved2 = site_by_callee(&a2, &resolve_file_with_graph(&a2, &graph2), "fallback");
+    assert_eq!(resolved2.level, TruthLevel::PossibleCall);
+    assert_eq!(resolved2.callee, Some(anon));
+}
+
+#[test]
+fn reexport_chains_forward_the_source_name() {
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        "import { renamed } from \"./barrel\";\nexport function f() { renamed(); }\n",
+    );
+    let barrel = unchanged(
+        RevisionSide::New,
+        "src/barrel.ts",
+        "export { g as renamed } from \"./b\";\n",
+    );
+    let b = unchanged(
+        RevisionSide::New,
+        "src/b.ts",
+        "export function g() { return 1; }\n",
+    );
+    let expected = callable_named(&b, "g");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), barrel, b]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "renamed");
+    assert_eq!(resolved.level, TruthLevel::PossibleCall);
+    assert_eq!(resolved.callee, Some(expected));
+}
+
+#[test]
+fn an_imported_binding_reexported_by_list_resolves_through() {
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        "import { g } from \"./barrel\";\nexport function f() { g(); }\n",
+    );
+    let barrel = unchanged(
+        RevisionSide::New,
+        "src/barrel.ts",
+        "import { g } from \"./b\";\nexport { g };\n",
+    );
+    let b = unchanged(
+        RevisionSide::New,
+        "src/b.ts",
+        "export function g() { return 1; }\n",
+    );
+    let expected = callable_named(&b, "g");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), barrel, b]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "g");
+    assert_eq!(resolved.level, TruthLevel::PossibleCall);
+    assert_eq!(resolved.callee, Some(expected));
+}
+
+#[test]
+fn a_unique_star_reexport_resolves_but_default_never_comes_through_a_star() {
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        "import { g } from \"./barrel\";\nexport function f() { g(); }\n",
+    );
+    let barrel = unchanged(
+        RevisionSide::New,
+        "src/barrel.ts",
+        "export * from \"./b\";\n",
+    );
+    let b = unchanged(
+        RevisionSide::New,
+        "src/b.ts",
+        "export function g() { return 1; }\nexport default function impl() { return 2; }\n",
+    );
+    let expected = callable_named(&b, "g");
+    let graph = graph_of(
+        RevisionSide::New,
+        vec![a.clone(), barrel.clone(), b.clone()],
+    );
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "g");
+    assert_eq!(resolved.level, TruthLevel::PossibleCall);
+    assert_eq!(resolved.callee, Some(expected));
+
+    // The barrel's star does not forward b's default.
+    let a2 = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        "import impl from \"./barrel\";\nexport function f() { impl(); }\n",
+    );
+    let graph2 = graph_of(RevisionSide::New, vec![a2.clone(), barrel.clone(), b]);
+    let resolved2 = site_by_callee(&a2, &resolve_file_with_graph(&a2, &graph2), "impl");
+    assert_eq!(resolved2.level, TruthLevel::Unresolved);
+    assert_eq!(resolved2.reason, Some(UnresolvedReason::NoCandidateInFile));
+    assert!(resolved2.candidates.is_empty());
+}
+
+#[test]
+fn explicit_exports_shadow_star_reexports_including_non_callable_ones() {
+    // Non-callable explicit `f` shadows the star's callable `f`: no edge.
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        "import { f } from \"./barrel\";\nexport function caller() { f(); }\n",
+    );
+    let barrel = unchanged(
+        RevisionSide::New,
+        "src/barrel.ts",
+        "export const f = 1;\nexport * from \"./b\";\n",
+    );
+    let b = unchanged(
+        RevisionSide::New,
+        "src/b.ts",
+        "export function f() { return 1; }\n",
+    );
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), barrel, b]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::Unresolved);
+    assert_eq!(resolved.reason, Some(UnresolvedReason::NoCandidateInFile));
+    assert!(resolved.candidates.is_empty(), "{resolved:?}");
+
+    // Callable explicit `f` wins over the star's different `f`, uniquely.
+    let barrel2 = unchanged(
+        RevisionSide::New,
+        "src/barrel.ts",
+        "export function f() { return 0; }\nexport * from \"./b\";\n",
+    );
+    let b2 = unchanged(
+        RevisionSide::New,
+        "src/b.ts",
+        "export function f() { return 1; }\n",
+    );
+    let expected = callable_named(&barrel2, "f");
+    let graph2 = graph_of(RevisionSide::New, vec![a.clone(), barrel2, b2]);
+    let resolved2 = site_by_callee(&a, &resolve_file_with_graph(&a, &graph2), "f");
+    assert_eq!(resolved2.level, TruthLevel::PossibleCall);
+    assert_eq!(resolved2.callee, Some(expected));
+}
+
+#[test]
+fn a_diamond_reexport_deduplicates_to_one_candidate() {
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        "import { g } from \"./top\";\nexport function f() { g(); }\n",
+    );
+    let top = unchanged(
+        RevisionSide::New,
+        "src/top.ts",
+        "export * from \"./left\";\nexport * from \"./right\";\n",
+    );
+    let left = unchanged(
+        RevisionSide::New,
+        "src/left.ts",
+        "export * from \"./base\";\n",
+    );
+    let right = unchanged(
+        RevisionSide::New,
+        "src/right.ts",
+        "export * from \"./base\";\n",
+    );
+    let base = unchanged(
+        RevisionSide::New,
+        "src/base.ts",
+        "export function g() { return 1; }\n",
+    );
+    let expected = callable_named(&base, "g");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), top, left, right, base]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "g");
+    assert_eq!(resolved.level, TruthLevel::PossibleCall);
+    assert_eq!(resolved.candidates, vec![expected]);
+}
+
+#[test]
+fn two_distinct_star_candidates_are_ambiguous_without_fanout() {
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        "import { g } from \"./top\";\nexport function f() { g(); }\n",
+    );
+    let top = unchanged(
+        RevisionSide::New,
+        "src/top.ts",
+        "export * from \"./left\";\nexport * from \"./right\";\n",
+    );
+    let left = unchanged(
+        RevisionSide::New,
+        "src/left.ts",
+        "export function g() { return 1; }\n",
+    );
+    let right = unchanged(
+        RevisionSide::New,
+        "src/right.ts",
+        "export function g() { return 2; }\n",
+    );
+    let mut expected = vec![callable_named(&left, "g"), callable_named(&right, "g")];
+    expected.sort();
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), top, left, right]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "g");
+    assert_eq!(resolved.level, TruthLevel::Ambiguous);
+    assert_eq!(resolved.callee, None);
+    assert_eq!(resolved.candidates, expected);
+}
+
+#[test]
+fn cyclic_reexports_terminate_without_a_candidate() {
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        "import { g } from \"./x\";\nexport function f() { g(); }\n",
+    );
+    let x = unchanged(RevisionSide::New, "src/x.ts", "export * from \"./y\";\n");
+    let y = unchanged(RevisionSide::New, "src/y.ts", "export * from \"./x\";\n");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), x, y]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "g");
+    assert_eq!(resolved.level, TruthLevel::Unresolved);
+    assert_eq!(resolved.reason, Some(UnresolvedReason::NoCandidateInFile));
+    assert!(resolved.candidates.is_empty());
+}
+
+#[test]
+fn missing_bare_and_unavailable_imports_stay_unresolved() {
+    // Missing file: not in the graph at all.
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        "import { g } from \"./missing\";\nexport function f() { g(); }\n",
+    );
+    let graph = graph_of(RevisionSide::New, vec![a.clone()]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "g");
+    assert_eq!(resolved.level, TruthLevel::Unresolved);
+    assert_eq!(resolved.reason, Some(UnresolvedReason::NoCandidateInFile));
+
+    // Bare specifier: never resolved in this slice.
+    let a_bare = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        "import { g } from \"react\";\nexport function f() { g(); }\n",
+    );
+    let graph_bare = graph_of(RevisionSide::New, vec![a_bare.clone()]);
+    let resolved_bare =
+        site_by_callee(&a_bare, &resolve_file_with_graph(&a_bare, &graph_bare), "g");
+    assert_eq!(resolved_bare.level, TruthLevel::Unresolved);
+    assert_eq!(
+        resolved_bare.reason,
+        Some(UnresolvedReason::NoCandidateInFile)
+    );
+
+    // Existing but unavailable target: incomplete, still unresolved.
+    let mut graph_un = graph_of(RevisionSide::New, vec![a.clone()]);
+    graph_un.mark_unavailable(b"src/missing.ts");
+    let resolved_un = site_by_callee(&a, &resolve_file_with_graph(&a, &graph_un), "g");
+    assert_eq!(resolved_un.level, TruthLevel::Unresolved);
+    assert_eq!(
+        resolved_un.reason,
+        Some(UnresolvedReason::NoCandidateInFile)
+    );
+}
+
+#[test]
+fn a_local_candidate_competing_with_an_import_is_ambiguous() {
+    // No lexical scope at this tier: a nested same-named callable and the
+    // imported binding are both candidates.
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        concat!(
+            "import { g } from \"./b\";\n",
+            "export function f() { function g() { return 0; } g(); }\n",
+        ),
+    );
+    let b = unchanged(
+        RevisionSide::New,
+        "src/b.ts",
+        "export function g() { return 1; }\n",
+    );
+    let local = callable_named(&a, "g");
+    let imported = callable_named(&b, "g");
+    let mut expected = vec![local, imported];
+    expected.sort();
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), b]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "g");
+    assert_eq!(resolved.level, TruthLevel::Ambiguous);
+    assert_eq!(resolved.callee, None);
+    assert_eq!(resolved.candidates, expected);
+}
+
+#[test]
+fn an_incomplete_import_poisons_a_unique_local_candidate() {
+    // The import cannot be searched (missing module), so the unique local
+    // candidate must not be claimed: uniqueness is unproven.
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        concat!(
+            "import { g } from \"./missing\";\n",
+            "export function f() { function g() { return 0; } g(); }\n",
+        ),
+    );
+    let local = callable_named(&a, "g");
+    let graph = graph_of(RevisionSide::New, vec![a.clone()]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "g");
+    assert_eq!(resolved.level, TruthLevel::Unresolved);
+    assert_eq!(resolved.reason, Some(UnresolvedReason::NoCandidateInFile));
+    assert_eq!(resolved.callee, None);
+    assert_eq!(resolved.candidates, vec![local]);
+}
+
+#[test]
+fn namespace_member_and_constructor_shapes_stay_boundaries_with_a_graph() {
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        concat!(
+            "import * as ns from \"./b\";\n",
+            "export function f() { ns.g(); }\n",
+            "export function h() { new ns.g(); }\n",
+        ),
+    );
+    let b = unchanged(
+        RevisionSide::New,
+        "src/b.ts",
+        "export function g() { return 1; }\n",
+    );
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), b]);
+    let resolution = resolve_file_with_graph(&a, &graph);
+    let by_kind = |kind: fd_flow::CallKind| {
+        let site = a
+            .callsites
+            .iter()
+            .find(|site| site.kind == kind)
+            .expect("fixture site of kind");
+        resolution
+            .resolutions
+            .iter()
+            .find(|resolved| resolved.site == site.id)
+            .expect("every site has a resolution")
+            .clone()
+    };
+    let member = by_kind(fd_flow::CallKind::NoncomputedMember);
+    assert_eq!(member.level, TruthLevel::Unresolved);
+    assert_eq!(member.reason, Some(UnresolvedReason::ReceiverUntyped));
+    let constructor = by_kind(fd_flow::CallKind::ConstructorCall);
+    assert_eq!(constructor.level, TruthLevel::Unresolved);
+    assert_eq!(
+        constructor.reason,
+        Some(UnresolvedReason::ConstructorDeferred)
+    );
+}
+
+#[test]
+fn resolution_never_crosses_sides_through_a_graph() {
+    let old_a = unchanged(
+        RevisionSide::Old,
+        "src/a.ts",
+        "import { g } from \"./b\";\nexport function f() { g(); }\n",
+    );
+    let new_b = unchanged(
+        RevisionSide::New,
+        "src/b.ts",
+        "export function g() { return 1; }\n",
+    );
+    let new_graph = graph_of(RevisionSide::New, vec![new_b]);
+    let resolution = resolve_file_with_graph(&old_a, &new_graph);
+    let resolved = site_by_callee(&old_a, &resolution, "g");
+    assert_eq!(resolved.level, TruthLevel::Unresolved);
+    assert_eq!(resolved.callee, None);
+}
+
+#[test]
+fn graph_impact_propagates_across_files_with_exact_chains() {
+    let c = analyzed(
+        RevisionSide::New,
+        "src/c.ts",
+        "export function helper() {\n  return 1;\n}\n",
+        &[(2, 2)],
+    );
+    let b = unchanged(
+        RevisionSide::New,
+        "src/b.ts",
+        "import { helper } from \"./c\";\nexport function gb() { helper(); }\n",
+    );
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        "import { gb } from \"./b\";\nexport function ga() { gb(); }\n",
+    );
+    let c_helper = callable_named(&c, "helper");
+    let gb = callable_named(&b, "gb");
+    let ga = callable_named(&a, "ga");
+    let site_b = b.callsites[0].id.clone();
+    let site_a = a.callsites[0].id.clone();
+
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), b.clone(), c.clone()]);
+    let mut resolutions: BTreeMap<Vec<u8>, FileResolution> = BTreeMap::new();
+    for result in [&a, &b, &c] {
+        resolutions.insert(
+            result.module.id.path.clone(),
+            resolve_file_with_graph(result, &graph),
+        );
+    }
+    let report = execution_impact_graph(&graph, &resolutions).expect("graph rail must compute");
+    assert!(report.changed.contains(&c_helper), "{report:?}");
+
+    let gb_impacted = report
+        .impacted
+        .iter()
+        .find(|impacted| impacted.callable == gb)
+        .expect("gb impacted through the cross-file edge");
+    assert_eq!(gb_impacted.via, vec![site_b.clone(), c_helper.clone()]);
+
+    let ga_impacted = report
+        .impacted
+        .iter()
+        .find(|impacted| impacted.callable == ga)
+        .expect("ga transitively impacted");
+    assert_eq!(
+        ga_impacted.via,
+        vec![site_a, gb.clone(), site_b, c_helper.clone()]
+    );
+    assert!(report.boundaries.is_empty(), "{report:?}");
+}
+
+#[test]
+fn graph_impact_rejects_cross_side_and_unknown_external_pairings() {
+    let a_new = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        "import { g } from \"./b\";\nexport function f() { g(); }\n",
+    );
+    let b_new = unchanged(
+        RevisionSide::New,
+        "src/b.ts",
+        "export function g() { return 1; }\n",
+    );
+    let a_old = unchanged(
+        RevisionSide::Old,
+        "src/a.ts",
+        "import { g } from \"./b\";\nexport function f() { g(); }\n",
+    );
+    let graph = graph_of(RevisionSide::New, vec![a_new.clone(), b_new.clone()]);
+    let mut resolutions: BTreeMap<Vec<u8>, FileResolution> = BTreeMap::new();
+    resolutions.insert(
+        b"src/a.ts".to_vec(),
+        resolve_file_with_graph(&a_old, &graph),
+    );
+    resolutions.insert(
+        b"src/b.ts".to_vec(),
+        resolve_file_with_graph(&b_new, &graph),
+    );
+    match execution_impact_graph(&graph, &resolutions) {
+        Err(ImpactError::MismatchedInputs { .. }) => {}
+        other => panic!("expected typed mismatch, got {other:?}"),
+    }
+
+    // A tampered same-side callee that does not exist in the graph fails
+    // too: side alone cannot catch it, graph membership must.
+    let mut resolutions2: BTreeMap<Vec<u8>, FileResolution> = BTreeMap::new();
+    resolutions2.insert(
+        b"src/a.ts".to_vec(),
+        resolve_file_with_graph(&a_new, &graph),
+    );
+    let mut b_resolution = resolutions2
+        .get(b"src/a.ts".as_slice())
+        .cloned()
+        .expect("a resolution present");
+    let foreign = NodeId {
+        side: RevisionSide::New,
+        path: b"src/foreign.ts".to_vec(),
+        kind: fd_flow::NodeKind::Callable(fd_flow::CallableKind::Function),
+        byte_range: 0..1,
+        ordinal: 0,
+    };
+    b_resolution.resolutions[0].callee = Some(foreign);
+    resolutions2.insert(b"src/a.ts".to_vec(), b_resolution);
+    resolutions2.insert(
+        b"src/b.ts".to_vec(),
+        resolve_file_with_graph(&b_new, &graph),
+    );
+    match execution_impact_graph(&graph, &resolutions2) {
+        Err(ImpactError::MismatchedInputs { .. }) => {}
+        other => panic!("expected typed mismatch for foreign callee, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_escaped_import_specifier_poisons_a_unique_local_candidate() {
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        concat!(
+            "import { g } from \"./b\\u0067\";\n",
+            "export function f() { function g() { return 0; } g(); }\n",
+        ),
+    );
+    let local = callable_named(&a, "g");
+    let graph = graph_of(RevisionSide::New, vec![a.clone()]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "g");
+    assert_eq!(resolved.level, TruthLevel::Unresolved);
+    assert_eq!(resolved.reason, Some(UnresolvedReason::NoCandidateInFile));
+    assert_eq!(resolved.callee, None);
+    assert_eq!(resolved.candidates, vec![local]);
+}
+
+#[test]
+fn a_destructured_export_shadows_a_star_of_the_same_name() {
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        "import { f } from \"./barrel\";\nexport function caller() { f(); }\n",
+    );
+    let barrel = unchanged(
+        RevisionSide::New,
+        "src/barrel.ts",
+        "export const { f } = { f: 1 };\nexport * from \"./b\";\n",
+    );
+    let b = unchanged(
+        RevisionSide::New,
+        "src/b.ts",
+        "export function f() { return 1; }\n",
+    );
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), barrel, b]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::Unresolved);
+    assert!(resolved.candidates.is_empty(), "{resolved:?}");
+}
+
+#[test]
+fn a_module_graph_refuses_a_foreign_side_module() {
+    let old_b = unchanged(
+        RevisionSide::Old,
+        "src/b.ts",
+        "export function g() { return 1; }\n",
+    );
+    let mut graph = ModuleGraph::new(RevisionSide::New);
+    graph.insert(old_b);
+    assert!(
+        graph.get(b"src/b.ts").is_none(),
+        "an Old module must never enter a New graph"
+    );
+    assert!(graph.modules().is_empty());
+}
+
+#[test]
+fn graph_impact_requires_a_resolution_for_every_site() {
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        "import { g } from \"./b\";\nexport function f() { g(); }\n",
+    );
+    let b = analyzed(
+        RevisionSide::New,
+        "src/b.ts",
+        "export function g() {\n  return 1;\n}\n",
+        &[(2, 2)],
+    );
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), b.clone()]);
+    let mut resolutions: BTreeMap<Vec<u8>, FileResolution> = BTreeMap::new();
+    // a's resolution omits its only site: the walk must fail closed
+    // instead of silently reporting no impact.
+    resolutions.insert(
+        b"src/a.ts".to_vec(),
+        FileResolution {
+            path: b"src/a.ts".to_vec(),
+            side: RevisionSide::New,
+            resolutions: Vec::new(),
+        },
+    );
+    resolutions.insert(b"src/b.ts".to_vec(), resolve_file_with_graph(&b, &graph));
+    match execution_impact_graph(&graph, &resolutions) {
+        Err(ImpactError::MismatchedInputs { node: None }) => {}
+        other => panic!("expected typed mismatch for missing site resolution, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_escaped_barrel_reexport_poisons_the_importers_local_candidate() {
+    // The barrel's explicit re-export source is escaped: occupancy stops
+    // the star, but the name's real source was never searched, so the
+    // importer's nested local f must not be claimed either.
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        concat!(
+            "import { f } from \"./barrel\";\n",
+            "export function caller() { function f() { return 0; } f(); }\n",
+        ),
+    );
+    let barrel = unchanged(
+        RevisionSide::New,
+        "src/barrel.ts",
+        "export { f } from \"./x\\u0079\";\nexport * from \"./b\";\n",
+    );
+    let b = unchanged(
+        RevisionSide::New,
+        "src/b.ts",
+        "export function f() { return 1; }\n",
+    );
+    let local = callable_named(&a, "f");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), barrel, b]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::Unresolved);
+    assert_eq!(resolved.reason, Some(UnresolvedReason::NoCandidateInFile));
+    assert_eq!(resolved.callee, None);
+    assert_eq!(resolved.candidates, vec![local]);
+}
+
+#[test]
+fn an_escaped_barrel_star_poisons_the_importers_local_candidate() {
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        concat!(
+            "import { f } from \"./barrel\";\n",
+            "export function caller() { function f() { return 0; } f(); }\n",
+        ),
+    );
+    let barrel = unchanged(
+        RevisionSide::New,
+        "src/barrel.ts",
+        "export * from \"./b\\u0067\";\n",
+    );
+    let local = callable_named(&a, "f");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), barrel]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::Unresolved);
+    assert_eq!(resolved.reason, Some(UnresolvedReason::NoCandidateInFile));
+    assert_eq!(resolved.callee, None);
+    assert_eq!(resolved.candidates, vec![local]);
+}
+
+#[test]
+fn graph_resolution_is_deterministic() {
+    let a = unchanged(
+        RevisionSide::New,
+        "src/a.ts",
+        "import { g } from \"./b\";\nexport function f() { g(); }\n",
+    );
+    let b = unchanged(
+        RevisionSide::New,
+        "src/b.ts",
+        "export function g() { return 1; }\n",
+    );
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), b]);
+    assert_eq!(
+        resolve_file_with_graph(&a, &graph),
+        resolve_file_with_graph(&a, &graph)
+    );
+}

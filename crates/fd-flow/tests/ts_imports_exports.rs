@@ -380,6 +380,177 @@ fn suppressed_inputs_extract_no_import_or_export_metadata() {
 }
 
 #[test]
+fn explicit_export_names_include_non_callable_and_namespace_exports() {
+    let result = analyze(&ts_input(
+        "src/occupancy.ts",
+        concat!(
+            "export const value = 1;\n",
+            "export function callable() { return 1; }\n",
+            "export const arrow = () => 2;\n",
+            "export * as ns from \"./ns\";\n",
+            "export default 42;\n",
+            "export type OnlyType = string;\n",
+        ),
+    ))
+    .expect("fixture must analyze");
+
+    // Non-callable, namespace, and even non-callable default exports occupy
+    // their runtime names (shadowing stars); a type-only export does not.
+    assert_eq!(
+        result.explicit_export_names,
+        vec![
+            "value".to_owned(),
+            "callable".to_owned(),
+            "arrow".to_owned(),
+            "ns".to_owned(),
+            "default".to_owned(),
+        ]
+    );
+    // Only the callable exports produce callable edges.
+    assert_eq!(result.exports.len(), 2, "{:?}", result.exports);
+}
+
+#[test]
+fn an_imported_binding_in_an_export_list_becomes_a_reexport_edge() {
+    let result = analyze(&ts_input(
+        "src/indirect.ts",
+        concat!(
+            "import { g, h as localH } from \"./g\";\n",
+            "import fallback from \"./fallback\";\n",
+            "import * as ns from \"./ns\";\n",
+            "export { g, localH as renamed, fallback, ns };\n",
+        ),
+    ))
+    .expect("fixture must analyze");
+
+    assert_eq!(
+        result.exports,
+        vec![
+            ExportBinding::ReExport {
+                module: "./g".to_owned(),
+                exported_name: "g".to_owned(),
+                source_name: "g".to_owned(),
+            },
+            ExportBinding::ReExport {
+                module: "./g".to_owned(),
+                exported_name: "renamed".to_owned(),
+                source_name: "h".to_owned(),
+            },
+            ExportBinding::ReExport {
+                module: "./fallback".to_owned(),
+                exported_name: "fallback".to_owned(),
+                source_name: "default".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        result.explicit_export_names,
+        vec![
+            "g".to_owned(),
+            "renamed".to_owned(),
+            "fallback".to_owned(),
+            "ns".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn destructured_namespace_and_declare_exports_occupy_their_names() {
+    let result = analyze(&ts_input(
+        "src/occupancy2.ts",
+        concat!(
+            "export const { f, g: h, ...rest } = obj;\n",
+            "export const { shorthand = 1 } = obj;\n",
+            "export const [i, , j] = arr;\n",
+            "export namespace ns { export function inner() { return 0; } }\n",
+            "export declare const declared: () => void;\n",
+            "export declare function declaredFn(): void;\n",
+            "export declare class DeclaredClass {}\n",
+            "export * as \"strange-name\" from \"./x\";\n",
+        ),
+    ))
+    .expect("fixture must analyze");
+
+    for name in [
+        "f",
+        "h",
+        "rest",
+        "shorthand",
+        "i",
+        "j",
+        "ns",
+        "declared",
+        "declaredFn",
+        "DeclaredClass",
+        "strange-name",
+    ] {
+        assert!(
+            result.explicit_export_names.iter().any(|n| n == name),
+            "{name} must occupy its export name: {:?}",
+            result.explicit_export_names
+        );
+    }
+    // None of these is a callable edge (destructured values are not direct
+    // callable expressions; declare signatures have no bodies; namespace
+    // inner functions are not module exports).
+    assert_eq!(
+        result.exports,
+        Vec::<ExportBinding>::new(),
+        "{:?}",
+        result.exports
+    );
+}
+
+#[test]
+fn escaped_specifiers_record_poisoning_locals_and_occupancy() {
+    let result = analyze(&ts_input(
+        "src/escaped.ts",
+        concat!(
+            "import { g } from \"./b\\u0067\";\n",
+            "import fallback from \"./x\\u0079\";\n",
+            "export { f } from \"./x\\u0079\";\n",
+            "export * as ns from \"./y\\u0079\";\n",
+        ),
+    ))
+    .expect("fixture must analyze");
+
+    // No edges are recorded for escaped specifiers...
+    assert_eq!(result.imports, Vec::<ImportBinding>::new());
+    assert_eq!(result.exports, Vec::<ExportBinding>::new());
+    // ...but the import locals are recorded so resolution must poison
+    // uniqueness for calls to them instead of claiming a local candidate.
+    assert_eq!(
+        result.unresolved_import_locals,
+        vec!["g".to_owned(), "fallback".to_owned()]
+    );
+    // And the escaped re-export names still occupy against stars.
+    assert_eq!(
+        result.explicit_export_names,
+        vec!["f".to_owned(), "ns".to_owned()]
+    );
+    // Their sources were unsearchable: lookup must report incomplete.
+    assert_eq!(
+        result.unresolved_export_names,
+        vec!["f".to_owned(), "ns".to_owned()]
+    );
+    assert!(!result.unresolved_star_export);
+}
+
+#[test]
+fn an_escaped_star_reexport_records_incompleteness() {
+    let result = analyze(&ts_input(
+        "src/escaped-star.ts",
+        "export * from \"./b\\u0067\";\n",
+    ))
+    .expect("fixture must analyze");
+
+    assert_eq!(result.exports, Vec::<ExportBinding>::new());
+    assert!(result.explicit_export_names.is_empty());
+    assert!(result.unresolved_star_export);
+    assert!(result.unresolved_export_names.is_empty());
+}
+
+#[test]
 fn non_ts_families_extract_no_import_or_export_metadata() {
     let src = "def g():\n    return 1\n\ndef f():\n    return g()\n";
     let result = analyze(&RevisionAnalysisInput {

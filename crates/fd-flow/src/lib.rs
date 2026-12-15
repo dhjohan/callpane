@@ -337,6 +337,29 @@ pub struct RevisionAnalysisResult {
     pub imports: Vec<ImportBinding>,
     /// Static export edges, in source order.
     pub exports: Vec<ExportBinding>,
+    /// Every explicitly exported runtime name, including non-callable
+    /// exports (for example `export const f = 1`) and namespace
+    /// re-exports. An explicit name shadows a same-named star re-export
+    /// (ESM semantics); the cross-file resolver consults this list before
+    /// following any `export *`. Type-only exports are excluded, as they
+    /// bind types rather than runtime values. Deduplicated, source order.
+    pub explicit_export_names: Vec<String>,
+    /// Local names bound by named/default imports whose specifier was not
+    /// a single static string literal (escaped or dynamic), so no import
+    /// edge could be recorded. The resolver treats a call to such a name
+    /// as unsearchable (poisoning uniqueness) instead of silently falling
+    /// back to same-file candidates. Deduplicated, source order.
+    pub unresolved_import_locals: Vec<String>,
+    /// Explicit export names whose re-export source was escaped/dynamic,
+    /// so no re-export edge could be recorded. Export lookup reaching one
+    /// of these names is incomplete (the resolver poisons uniqueness)
+    /// rather than complete-empty. Deduplicated, source order.
+    pub unresolved_export_names: Vec<String>,
+    /// Whether this module has a star re-export whose source was
+    /// escaped/dynamic (`export * from "./x\u{75}"`): no star edge could
+    /// be recorded, so star traversal is incomplete for every
+    /// non-explicit name.
+    pub unresolved_star_export: bool,
     /// Optional suppression carried from the input.
     pub suppression: Option<fd_core::RevisionSuppression>,
 }
@@ -406,6 +429,10 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
             callsites: Vec::new(),
             imports: Vec::new(),
             exports: Vec::new(),
+            explicit_export_names: Vec::new(),
+            unresolved_import_locals: Vec::new(),
+            unresolved_export_names: Vec::new(),
+            unresolved_star_export: false,
             suppression: Some(suppression),
         });
     }
@@ -432,6 +459,10 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
         callsites: Vec::new(),
         imports: Vec::new(),
         pending_exports: Vec::new(),
+        explicit_export_names: Vec::new(),
+        unresolved_import_locals: Vec::new(),
+        unresolved_export_names: Vec::new(),
+        unresolved_star_export: false,
         module_bindings: Vec::new(),
         ordinals: BTreeMap::new(),
         depth_limited: false,
@@ -452,6 +483,7 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
         extractor.pending_exports,
         &callables,
         &extractor.module_bindings,
+        &imports,
     );
     Ok(RevisionAnalysisResult {
         parse_status,
@@ -460,6 +492,10 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
         callsites,
         imports,
         exports,
+        explicit_export_names: extractor.explicit_export_names,
+        unresolved_import_locals: extractor.unresolved_import_locals,
+        unresolved_export_names: extractor.unresolved_export_names,
+        unresolved_star_export: extractor.unresolved_star_export,
         suppression: input.suppression,
     })
 }
@@ -757,6 +793,21 @@ fn ts_module_specifier(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<Stri
     ts_static_string(source, bytes)
 }
 
+/// The alias of an `export * as <alias> from ...` statement: an identifier
+/// or a static string literal (`export * as "strange-name" from ...`).
+fn namespace_export_alias(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<String> {
+    let namespace_export = find_child(node, "namespace_export")?;
+    let mut cursor = namespace_export.walk();
+    for child in namespace_export.named_children(&mut cursor) {
+        if matches!(child.kind(), "identifier" | "string")
+            && let Some(alias) = ts_symbol_text(child, bytes)
+        {
+            return Some(alias);
+        }
+    }
+    None
+}
+
 fn ts_symbol_text(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<String> {
     match node.kind() {
         "identifier" | "property_identifier" | "type_identifier" => {
@@ -800,6 +851,7 @@ fn finalize_exports(
     pending_exports: Vec<PendingExport>,
     callables: &[Callable],
     module_bindings: &[(String, std::ops::Range<usize>)],
+    imports: &[ImportBinding],
 ) -> Vec<ExportBinding> {
     let mut exports: Vec<ExportBinding> = Vec::new();
     let push_export = |exports: &mut Vec<ExportBinding>, binding: ExportBinding| {
@@ -850,6 +902,34 @@ fn finalize_exports(
                     };
                     push_export(&mut exports, binding);
                 }
+                // `import { f } from "./x"; export { f };` re-exports the
+                // imported binding. It has no local callable range, so it
+                // becomes a re-export edge through the import's module.
+                // Namespace imports are not callable edges.
+                for import in imports {
+                    let binding = match import {
+                        ImportBinding::Named {
+                            module,
+                            local,
+                            exported: source_name,
+                        } if local == &local_name => Some(ExportBinding::ReExport {
+                            module: module.clone(),
+                            exported_name: exported_name.clone(),
+                            source_name: source_name.clone(),
+                        }),
+                        ImportBinding::Default { module, local } if local == &local_name => {
+                            Some(ExportBinding::ReExport {
+                                module: module.clone(),
+                                exported_name: exported_name.clone(),
+                                source_name: "default".to_owned(),
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(binding) = binding {
+                        push_export(&mut exports, binding);
+                    }
+                }
             }
             PendingExport::ReExport {
                 module,
@@ -883,6 +963,10 @@ struct Extractor<'a> {
     callsites: Vec<CallSite>,
     imports: Vec<ImportBinding>,
     pending_exports: Vec<PendingExport>,
+    explicit_export_names: Vec<String>,
+    unresolved_import_locals: Vec<String>,
+    unresolved_export_names: Vec<String>,
+    unresolved_star_export: bool,
     module_bindings: Vec<(String, std::ops::Range<usize>)>,
     ordinals: BTreeMap<(NodeKind, usize, usize), u32>,
     depth_limited: bool,
@@ -1018,6 +1102,47 @@ impl Extractor<'_> {
             return;
         }
         let Some(module) = ts_module_specifier(node, self.bytes) else {
+            // Escaped/dynamic specifier: no edge can be recorded, but the
+            // local bindings still exist and must poison resolver
+            // uniqueness instead of vanishing from the analysis.
+            if let Some(clause) = find_child(node, "import_clause") {
+                let mut cursor = clause.walk();
+                for child in clause.named_children(&mut cursor) {
+                    match child.kind() {
+                        "identifier" => {
+                            if let Some(local) = node_text(&child, self.bytes)
+                                && !self.unresolved_import_locals.contains(&local.to_owned())
+                            {
+                                self.unresolved_import_locals.push(local.to_owned());
+                            }
+                        }
+                        "named_imports" => {
+                            let mut named = child.walk();
+                            for specifier in child.named_children(&mut named) {
+                                if specifier.kind() != "import_specifier"
+                                    || has_unnamed_child(specifier, "type")
+                                {
+                                    continue;
+                                }
+                                let Some(name_node) = specifier.child_by_field_name("name") else {
+                                    continue;
+                                };
+                                let Some(exported) = ts_symbol_text(name_node, self.bytes) else {
+                                    continue;
+                                };
+                                let local = specifier
+                                    .child_by_field_name("alias")
+                                    .and_then(|alias| ts_symbol_text(alias, self.bytes))
+                                    .unwrap_or(exported);
+                                if !self.unresolved_import_locals.contains(&local) {
+                                    self.unresolved_import_locals.push(local);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             return;
         };
         let Some(clause) = find_child(node, "import_clause") else {
@@ -1075,6 +1200,23 @@ impl Extractor<'_> {
         }
     }
 
+    /// Record one explicit runtime export name (deduplicated). Explicit
+    /// names shadow same-named star re-exports in the resolver, including
+    /// non-callable exports that produce no callable edge.
+    fn record_explicit_export(&mut self, name: String) {
+        if !self.explicit_export_names.contains(&name) {
+            self.explicit_export_names.push(name);
+        }
+    }
+
+    /// Record one escaped-source explicit export name (deduplicated) so
+    /// export lookup reaching it reports incomplete instead of empty.
+    fn record_unresolved_export(&mut self, name: String) {
+        if !self.unresolved_export_names.contains(&name) {
+            self.unresolved_export_names.push(name);
+        }
+    }
+
     fn extract_ts_export(&mut self, node: tree_sitter::Node<'_>) {
         if has_unnamed_child(node, "type") {
             return;
@@ -1083,7 +1225,36 @@ impl Extractor<'_> {
         let source = ts_module_specifier(node, self.bytes);
         if has_source && source.is_none() {
             // An escaped or otherwise non-static source cannot be followed
-            // safely; do not reinterpret this as a local export.
+            // safely; do not reinterpret this as a local export. The
+            // exported names are still explicit runtime names and occupy
+            // them against star re-exports, even though no edge is recorded.
+            if let Some(clause) = find_child(node, "export_clause") {
+                let mut cursor = clause.walk();
+                for specifier in clause.named_children(&mut cursor) {
+                    if specifier.kind() != "export_specifier"
+                        || has_unnamed_child(specifier, "type")
+                    {
+                        continue;
+                    }
+                    let Some(name) = specifier.child_by_field_name("name") else {
+                        continue;
+                    };
+                    let Some(source_name) = ts_symbol_text(name, self.bytes) else {
+                        continue;
+                    };
+                    let exported_name = specifier
+                        .child_by_field_name("alias")
+                        .and_then(|alias| ts_symbol_text(alias, self.bytes))
+                        .unwrap_or(source_name);
+                    self.record_unresolved_export(exported_name.clone());
+                    self.record_explicit_export(exported_name);
+                }
+            } else if let Some(alias) = namespace_export_alias(node, self.bytes) {
+                self.record_unresolved_export(alias.clone());
+                self.record_explicit_export(alias);
+            } else if has_unnamed_child(node, "*") {
+                self.unresolved_star_export = true;
+            }
             return;
         }
         if let Some(module) = source {
@@ -1105,14 +1276,21 @@ impl Extractor<'_> {
                         .child_by_field_name("alias")
                         .and_then(|alias| ts_symbol_text(alias, self.bytes))
                         .unwrap_or_else(|| source_name.clone());
+                    self.record_explicit_export(exported_name.clone());
                     self.pending_exports.push(PendingExport::ReExport {
                         module: module.clone(),
                         exported_name,
                         source_name,
                     });
                 }
-            } else if find_child(node, "namespace_export").is_none() && has_unnamed_child(node, "*")
-            {
+            } else if find_child(node, "namespace_export").is_some() {
+                // `export * as ns from ...` occupies the runtime name `ns`
+                // (shadowing any star-provided `ns`) without being a
+                // callable edge.
+                if let Some(alias) = namespace_export_alias(node, self.bytes) {
+                    self.record_explicit_export(alias);
+                }
+            } else if has_unnamed_child(node, "*") {
                 self.pending_exports
                     .push(PendingExport::StarReExport { module });
             }
@@ -1123,6 +1301,7 @@ impl Extractor<'_> {
 
         let default_export = has_unnamed_child(node, "default");
         if default_export {
+            self.record_explicit_export("default".to_owned());
             if let Some(declaration) = node.child_by_field_name("declaration") {
                 if is_function_like_declaration(declaration.kind()) {
                     self.pending_exports.push(PendingExport::LocalRange {
@@ -1148,11 +1327,21 @@ impl Extractor<'_> {
             return;
         }
 
-        if let Some(declaration) = node.child_by_field_name("declaration") {
+        if let Some(mut declaration) = node.child_by_field_name("declaration") {
+            // `export declare const f ...` wraps the real declaration in an
+            // ambient_declaration; unwrap it so occupancy (and only
+            // occupancy -- ambient signatures have no bodies to call) sees
+            // the same shapes as a plain declaration.
+            while declaration.kind() == "ambient_declaration"
+                && let Some(inner) = declaration.named_child(0)
+            {
+                declaration = inner;
+            }
             if is_function_like_declaration(declaration.kind()) {
                 if let Some(name_node) = declaration.child_by_field_name("name")
                     && let Some(exported_name) = ts_symbol_text(name_node, self.bytes)
                 {
+                    self.record_explicit_export(exported_name.clone());
                     self.pending_exports.push(PendingExport::LocalRange {
                         exported_name,
                         range: declaration.start_byte()..declaration.end_byte(),
@@ -1162,12 +1351,33 @@ impl Extractor<'_> {
                 declaration.kind(),
                 "lexical_declaration" | "variable_declaration"
             ) {
+                // Every declarator name occupies its export name, callable
+                // or not; only callable initializers produce an edge.
+                for local_name in self.declarator_names(declaration) {
+                    self.record_explicit_export(local_name);
+                }
                 for (local_name, range) in self.callable_declarators(declaration) {
                     self.pending_exports.push(PendingExport::LocalRange {
                         exported_name: local_name,
                         range,
                     });
                 }
+            } else if matches!(
+                declaration.kind(),
+                "class_declaration"
+                    | "abstract_class_declaration"
+                    | "enum_declaration"
+                    | "internal_module"
+                    | "module"
+                    | "function_signature"
+            ) && let Some(name_node) = declaration.child_by_field_name("name")
+                && let Some(exported_name) = ts_symbol_text(name_node, self.bytes)
+            {
+                // Other named runtime declarations (for example a class)
+                // occupy their export name without producing a callable
+                // edge. Type-only declarations (type alias, interface)
+                // bind types, not runtime values, and are excluded.
+                self.record_explicit_export(exported_name);
             }
             return;
         }
@@ -1188,11 +1398,66 @@ impl Extractor<'_> {
                     .child_by_field_name("alias")
                     .and_then(|alias| ts_symbol_text(alias, self.bytes))
                     .unwrap_or_else(|| local_name.clone());
+                self.record_explicit_export(exported_name.clone());
                 self.pending_exports.push(PendingExport::LocalName {
                     exported_name,
                     local_name,
                 });
             }
+        }
+    }
+
+    /// Every bound name in a declaration's declarators, whether or not
+    /// its initializer is callable: plain identifiers plus every name a
+    /// destructuring pattern binds (`export const { f, g: h } = ...`
+    /// occupies both `f` and `h`).
+    fn declarator_names(&self, node: tree_sitter::Node<'_>) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if child.kind() != "variable_declarator" {
+                continue;
+            }
+            let Some(name) = child.child_by_field_name("name") else {
+                continue;
+            };
+            self.collect_pattern_names(name, &mut out);
+        }
+        out
+    }
+
+    /// Collect every identifier bound by one binding pattern node.
+    fn collect_pattern_names(&self, node: tree_sitter::Node<'_>, out: &mut Vec<String>) {
+        match node.kind() {
+            "identifier" | "shorthand_property_identifier_pattern" => {
+                if let Some(local) = node_text(&node, self.bytes) {
+                    out.push(local.to_owned());
+                }
+            }
+            "object_pattern" | "array_pattern" => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    self.collect_pattern_names(child, out);
+                }
+            }
+            "pair_pattern" => {
+                if let Some(value) = node.child_by_field_name("value") {
+                    self.collect_pattern_names(value, out);
+                }
+            }
+            "rest_pattern" => {
+                if let Some(inner) = node.named_child(0) {
+                    self.collect_pattern_names(inner, out);
+                }
+            }
+            "assignment_pattern" | "object_assignment_pattern" => {
+                // `{ f = 1 }` shorthand-default: grammar kind is
+                // object_assignment_pattern with @left/@right fields.
+                if let Some(left) = node.child_by_field_name("left") {
+                    self.collect_pattern_names(left, out);
+                }
+            }
+            _ => {}
         }
     }
 

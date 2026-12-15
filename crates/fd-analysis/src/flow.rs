@@ -16,9 +16,22 @@
 //! [`TruthLevel`]: static syntax analysis never claims them, and no result of
 //! this module may claim them either.
 //!
+//! Cross-file resolution (S11B, ADR 0010) is an extension of this tier, not
+//! a replacement: [`resolve_file_with_graph`] unions the same-file
+//! candidates with candidates reached through static import bindings in
+//! the per-side [`ModuleGraph`](crate::module_graph::ModuleGraph) (named
+//! and default imports, following re-export chains), and
+//! [`execution_impact_graph`] runs the same impact walk over every loaded
+//! module. [`resolve_file`] and [`execution_impact`] keep their strict
+//! single-file contracts unchanged. An import lookup that cannot be
+//! completed (missing/unavailable target, exhausted bound) poisons
+//! uniqueness: the site stays `Unresolved` with no edge rather than
+//! claiming a possibly wrong unique candidate.
+//!
 //! What this tier deliberately does NOT resolve:
 //!
-//! - cross-file references: candidates are drawn from this file only;
+//! - bare (non-relative) module specifiers and namespace member calls
+//!   (`ns.g()` stays `ReceiverUntyped`);
 //! - lexical scope: the syntax tier models no scope, so a name matches every
 //!   same-named callable in the file (several matches become `Ambiguous`);
 //! - receiver types: `obj.m()` stays [`UnresolvedReason::ReceiverUntyped`];
@@ -30,8 +43,8 @@
 //!   binding the syntax tier does not track.
 //!
 //! Resolution never crosses revision sides: every [`fd_flow::NodeId`] carries
-//! its side, and candidates come only from the same result, so resolving the
-//! old side can never produce a new-side id (invariant 2).
+//! its side, and candidates come only from the same side's result or graph,
+//! so resolving the old side can never produce a new-side id (invariant 2).
 //!
 //! Ordering is deterministic by contract: resolutions are sorted by site
 //! NodeId, candidates by NodeId, and edges by (caller, site). No hash
@@ -52,8 +65,9 @@
 //! propagates upward along resolved `PossibleCall` edges and downward into
 //! nested callables, so a caller of changed code and a closure inside changed
 //! code are both reported as impacted, each with the evidence chain that
-//! connects it back to the seed. The rail deliberately does NOT resolve
-//! cross-file propagation, receiver-typed member calls, constructor identity,
+//! connects it back to the seed. The graph rail propagates the same way
+//! across module boundaries within one side. The rail deliberately does NOT
+//! resolve receiver-typed member calls, constructor identity,
 //! or bindings: those are exactly the [`TruthLevel::Ambiguous`] /
 //! [`TruthLevel::Unresolved`] outcomes of this tier, and the rail never fans
 //! out such a site — each becomes a visible [`ImpactBoundary`] instead. A walk
@@ -63,7 +77,9 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use fd_flow::{CallKind, Callable, CallableKind, NodeId, RevisionSide};
+use fd_flow::{CallKind, Callable, CallableKind, ImportBinding, NodeId, RevisionSide};
+
+use crate::module_graph::{ModuleGraph, SpecTarget};
 
 /// The truth levels this tier may claim. `SemanticCall` and `RuntimeExecution`
 /// are later phases and are deliberately absent from this enum: static syntax
@@ -170,6 +186,43 @@ pub fn resolve_file(result: &fd_flow::RevisionAnalysisResult) -> FileResolution 
     }
 }
 
+/// Resolve every call site of one analyzed file-revision against its own
+/// callables plus the imported candidates reachable in `graph` (ADR 0010).
+/// Pure.
+///
+/// For a `Direct` call, same-file candidates and candidates reached
+/// through matching named/default import bindings are unioned (this tier
+/// has no lexical scope, so competing bindings become `Ambiguous` rather
+/// than a guessed winner). If any matching import cannot be searched
+/// completely -- the target module is missing or unavailable in the graph,
+/// the specifier is bare/escaping, or an export lookup is incomplete --
+/// uniqueness is poisoned and the site stays `Unresolved` with the known
+/// candidates reported and no edge. A graph for the other revision side
+/// is never consulted for candidates.
+pub fn resolve_file_with_graph(
+    result: &fd_flow::RevisionAnalysisResult,
+    graph: &ModuleGraph,
+) -> FileResolution {
+    let graph = if graph.side() == result.module.id.side {
+        Some(graph)
+    } else {
+        None
+    };
+    let resolutions = result
+        .callsites
+        .iter()
+        .map(|site| {
+            let caller = innermost_caller(&result.module, &result.callables, site);
+            resolve_site_with_graph(site, caller, result, graph)
+        })
+        .collect();
+    FileResolution {
+        path: result.module.id.path.clone(),
+        side: result.module.id.side,
+        resolutions,
+    }
+}
+
 /// Project the resolutions into the call graph. Pure.
 pub fn call_graph(resolution: &FileResolution) -> CallGraph {
     let mut edges: Vec<CallEdge> = resolution
@@ -224,18 +277,22 @@ fn contains(callable: &Callable, site: &fd_flow::CallSite) -> bool {
         && site.id.byte_range.end <= callable.id.byte_range.end
 }
 
-/// Resolve one call site against the callables of its own file side.
-fn resolve_site(site: &fd_flow::CallSite, caller: NodeId, callables: &[Callable]) -> Resolution {
-    // Kind-specific boundaries first: a constructor call is deferred (classes
-    // are not callables in the syntax tier), a member call on an untyped
-    // receiver stays unresolved, and computed access is a boundary shape.
-    let boundary = match site.kind {
+/// The kind-specific boundary reason for a site, if its shape is refused
+/// before any name matching: a constructor call is deferred (classes are
+/// not callables in the syntax tier), a member call on an untyped receiver
+/// stays unresolved, and computed access is a boundary shape.
+fn boundary_reason(site: &fd_flow::CallSite) -> Option<UnresolvedReason> {
+    match site.kind {
         CallKind::ConstructorCall => Some(UnresolvedReason::ConstructorDeferred),
         CallKind::NoncomputedMember => Some(UnresolvedReason::ReceiverUntyped),
         CallKind::Computed => Some(UnresolvedReason::BoundaryShape),
         CallKind::Direct | CallKind::ThisMethod | CallKind::Unsupported => None,
-    };
-    if let Some(reason) = boundary {
+    }
+}
+
+/// Resolve one call site against the callables of its own file side.
+fn resolve_site(site: &fd_flow::CallSite, caller: NodeId, callables: &[Callable]) -> Resolution {
+    if let Some(reason) = boundary_reason(site) {
         return unresolved(site, caller, reason);
     }
     // A site with no statically known callee: the callee node is anonymous
@@ -253,16 +310,82 @@ fn resolve_site(site: &fd_flow::CallSite, caller: NodeId, callables: &[Callable]
     if site.kind == CallKind::Unsupported {
         return unresolved(site, caller, UnresolvedReason::BoundaryShape);
     }
-    resolve_named(site, caller, name, callables)
+    let candidates = local_candidate_ids(site, name, callables);
+    outcome_from_candidates(site, caller, candidates, true)
 }
 
-/// Resolve a named direct or this-method call against the file's callables.
-fn resolve_named(
+/// Resolve one call site against its own file plus, for direct calls, the
+/// imported candidates of a same-side module graph. Boundary precedence
+/// and anonymous handling are identical to [`resolve_site`].
+fn resolve_site_with_graph(
     site: &fd_flow::CallSite,
     caller: NodeId,
+    result: &fd_flow::RevisionAnalysisResult,
+    graph: Option<&ModuleGraph>,
+) -> Resolution {
+    if let Some(reason) = boundary_reason(site) {
+        return unresolved(site, caller, reason);
+    }
+    let Some(name) = site.callee.as_deref() else {
+        return unresolved(site, caller, UnresolvedReason::AnonymousCallee);
+    };
+    if site.kind == CallKind::Unsupported {
+        return unresolved(site, caller, UnresolvedReason::BoundaryShape);
+    }
+    let mut candidates: BTreeSet<NodeId> = local_candidate_ids(site, name, &result.callables)
+        .into_iter()
+        .collect();
+    // Completeness starts true and is poisoned by any matching import that
+    // cannot be fully searched. With no graph (wrong-side graph supplied),
+    // every matching import poisons: a same-file unique candidate must not
+    // be claimed while an imported binding of the same name is unsearched.
+    let mut complete = true;
+    // An escaped/dynamic import binding of this name was never searchable:
+    // absence of a recorded edge must not leave uniqueness provable.
+    if result
+        .unresolved_import_locals
+        .iter()
+        .any(|local| local == name)
+    {
+        complete = false;
+    }
+    if site.kind == CallKind::Direct && !name.contains("::") {
+        for import in &result.imports {
+            let (module_specifier, exported_name) = match import {
+                ImportBinding::Named {
+                    module,
+                    local,
+                    exported,
+                } if local == name => (module, exported.as_str()),
+                ImportBinding::Default { module, local } if local == name => (module, "default"),
+                _ => continue,
+            };
+            let Some(graph) = graph else {
+                complete = false;
+                continue;
+            };
+            match graph.resolve_spec(&result.module.id.path, module_specifier) {
+                SpecTarget::Found(target_path) => {
+                    let lookup = graph.resolve_export(&target_path, exported_name);
+                    candidates.extend(lookup.candidates);
+                    complete = complete && lookup.complete;
+                }
+                SpecTarget::Unavailable | SpecTarget::Missing => {
+                    complete = false;
+                }
+            }
+        }
+    }
+    outcome_from_candidates(site, caller, candidates.into_iter().collect(), complete)
+}
+
+/// The same-file candidate ids for a named direct or this-method call,
+/// sorted by NodeId.
+fn local_candidate_ids(
+    site: &fd_flow::CallSite,
     name: &str,
     callables: &[Callable],
-) -> Resolution {
+) -> Vec<NodeId> {
     let matches: Vec<&Callable> = if site.kind == CallKind::ThisMethod {
         // `this.m()` / `self.f()`: method callables named `m`. There is no
         // class scoping yet (a later slice), so every same-named method in
@@ -305,6 +428,31 @@ fn resolve_named(
     // so the contract does not depend on the extractor's ordering.
     let mut candidates: Vec<NodeId> = matches.iter().map(|callable| callable.id.clone()).collect();
     candidates.sort();
+    candidates.dedup();
+    candidates
+}
+
+/// The shared zero/one/many outcome for a deduplicated, sorted candidate
+/// set. An incomplete search (`complete == false`) always stays
+/// `Unresolved` with the known candidates reported and no edge: claiming
+/// the sole known candidate could be a wrong edge, which is worse than a
+/// visible non-resolution (ADR 0010).
+fn outcome_from_candidates(
+    site: &fd_flow::CallSite,
+    caller: NodeId,
+    candidates: Vec<NodeId>,
+    complete: bool,
+) -> Resolution {
+    if !complete {
+        return Resolution {
+            site: site.id.clone(),
+            caller,
+            level: TruthLevel::Unresolved,
+            callee: None,
+            reason: Some(UnresolvedReason::NoCandidateInFile),
+            candidates,
+        };
+    }
     match candidates.len() {
         0 => Resolution {
             site: site.id.clone(),
@@ -469,44 +617,143 @@ pub fn execution_impact(
         }
     }
 
-    // The changed seed: every changed callable, plus the module container
-    // when it is changed. Sorted by NodeId.
-    let mut changed: Vec<NodeId> = result
-        .callables
+    let path = result.module.id.path.clone();
+    let mut modules: BTreeMap<Vec<u8>, &fd_flow::RevisionAnalysisResult> = BTreeMap::new();
+    modules.insert(path.clone(), result);
+    let mut resolutions: BTreeMap<Vec<u8>, &FileResolution> = BTreeMap::new();
+    resolutions.insert(path, resolution);
+    impact_walk(&modules, &resolutions)
+}
+
+/// Compute the execution-impact rail over every module of one side's
+/// graph (ADR 0010, S11B). Pure.
+///
+/// Resolutions must cover exactly the graph's modules: each resolution's
+/// sites and callers must belong to its own module, while callees and
+/// ambiguous candidates may name any same-side node in the graph. A
+/// pairing that violates this -- cross-side ids, ids from modules outside
+/// the graph, or a module without a resolution -- returns
+/// [`ImpactError::MismatchedInputs`] instead of a silently incomplete
+/// report, exactly as the single-file rail does for its pairing. The
+/// combined report is grouped back into per-file outcomes by the caller.
+pub fn execution_impact_graph(
+    graph: &ModuleGraph,
+    resolutions: &BTreeMap<Vec<u8>, FileResolution>,
+) -> Result<ImpactReport, ImpactError> {
+    let modules: BTreeMap<Vec<u8>, &fd_flow::RevisionAnalysisResult> = graph
+        .modules()
         .iter()
-        .filter(|callable| callable.changed)
-        .map(|callable| callable.id.clone())
+        .map(|(path, result)| (path.clone(), result))
         .collect();
-    if result.module.changed {
-        changed.push(result.module.id.clone());
+    if resolutions.len() != modules.len()
+        || !resolutions.keys().all(|path| modules.contains_key(path))
+    {
+        return Err(ImpactError::MismatchedInputs { node: None });
+    }
+    let graph_node_ids = graph.node_ids();
+    let mut resolution_refs: BTreeMap<Vec<u8>, &FileResolution> = BTreeMap::new();
+    for (path, resolution) in resolutions {
+        let Some(module) = modules.get(path) else {
+            return Err(ImpactError::MismatchedInputs { node: None });
+        };
+        if resolution.side != graph.side() || &resolution.path != path {
+            return Err(ImpactError::MismatchedInputs { node: None });
+        }
+        let site_ids: BTreeSet<NodeId> = module
+            .callsites
+            .iter()
+            .map(|site| site.id.clone())
+            .collect();
+        let own_ids: BTreeSet<NodeId> = std::iter::once(module.module.id.clone())
+            .chain(module.callables.iter().map(|callable| callable.id.clone()))
+            .collect();
+        // Every call site must have exactly one resolution: a missing or
+        // duplicated entry would silently drop edges from the walk.
+        let mut seen_sites: BTreeSet<NodeId> = BTreeSet::new();
+        for resolved in &resolution.resolutions {
+            if !seen_sites.insert(resolved.site.clone()) {
+                return Err(ImpactError::MismatchedInputs {
+                    node: Some(resolved.site.clone()),
+                });
+            }
+        }
+        if seen_sites != site_ids {
+            return Err(ImpactError::MismatchedInputs { node: None });
+        }
+        for resolved in &resolution.resolutions {
+            if !site_ids.contains(&resolved.site) {
+                return Err(ImpactError::MismatchedInputs {
+                    node: Some(resolved.site.clone()),
+                });
+            }
+            if !own_ids.contains(&resolved.caller) {
+                return Err(ImpactError::MismatchedInputs {
+                    node: Some(resolved.caller.clone()),
+                });
+            }
+            for node in resolved.callee.iter().chain(resolved.candidates.iter()) {
+                if node.side != graph.side() || !graph_node_ids.contains(node) {
+                    return Err(ImpactError::MismatchedInputs {
+                        node: Some(node.clone()),
+                    });
+                }
+            }
+        }
+        resolution_refs.insert(path.clone(), resolution);
+    }
+    impact_walk(&modules, &resolution_refs)
+}
+
+/// The shared deterministic fixpoint behind [`execution_impact`] and
+/// [`execution_impact_graph`]: seeds are every changed callable (plus each
+/// changed module container in `changed`, never propagating), propagation
+/// runs upward along `PossibleCall` edges across modules and downward
+/// into callables contained in the same module, and every
+/// Ambiguous/Unresolved site in a changed or impacted caller is reported
+/// as a boundary. Callers validate their pairings before delegating here.
+fn impact_walk(
+    modules: &BTreeMap<Vec<u8>, &fd_flow::RevisionAnalysisResult>,
+    resolutions: &BTreeMap<Vec<u8>, &FileResolution>,
+) -> Result<ImpactReport, ImpactError> {
+    // The changed seed: every changed callable in every module, plus each
+    // changed module container. Sorted by NodeId.
+    let mut changed: Vec<NodeId> = Vec::new();
+    let mut work: BTreeSet<NodeId> = BTreeSet::new();
+    let mut module_ids: BTreeSet<NodeId> = BTreeSet::new();
+    for result in modules.values() {
+        module_ids.insert(result.module.id.clone());
+        for callable in &result.callables {
+            if callable.changed {
+                changed.push(callable.id.clone());
+                work.insert(callable.id.clone());
+            }
+        }
+        if result.module.changed {
+            changed.push(result.module.id.clone());
+        }
     }
     changed.sort();
+    changed.dedup();
     let changed_set: BTreeSet<NodeId> = changed.iter().cloned().collect();
 
-    // Propagation seeds: the changed callables ONLY. The module is reported
-    // in `changed` but never propagates.
-    let mut work: BTreeSet<NodeId> = result
-        .callables
-        .iter()
-        .filter(|callable| callable.changed)
-        .map(|callable| callable.id.clone())
-        .collect();
-
-    // callee -> [(caller, site)] from the PossibleCall resolutions only.
-    // Ambiguous and Unresolved never contribute an edge (invariant 4).
+    // callee -> [(caller, site)] from the PossibleCall resolutions of every
+    // module. Ambiguous and Unresolved never contribute an edge.
     let mut callers_of: BTreeMap<NodeId, Vec<(NodeId, NodeId)>> = BTreeMap::new();
-    for resolved in &resolution.resolutions {
-        if resolved.level == TruthLevel::PossibleCall
-            && let Some(callee) = &resolved.callee
-        {
-            callers_of
-                .entry(callee.clone())
-                .or_default()
-                .push((resolved.caller.clone(), resolved.site.clone()));
+    for resolution in resolutions.values() {
+        for resolved in &resolution.resolutions {
+            if resolved.level == TruthLevel::PossibleCall
+                && let Some(callee) = &resolved.callee
+            {
+                callers_of
+                    .entry(callee.clone())
+                    .or_default()
+                    .push((resolved.caller.clone(), resolved.site.clone()));
+            }
         }
     }
     for edges in callers_of.values_mut() {
         edges.sort();
+        edges.dedup();
     }
 
     // Impacted callable -> its evidence chain. Seeds carry an empty chain.
@@ -514,17 +761,16 @@ pub fn execution_impact(
     let mut visits: usize = 0;
 
     while let Some(node) = work.pop_first() {
-        // The module container never propagates, even when module-level code
+        // A module container never propagates, even when module-level code
         // reaches a changed callable through a resolved edge.
-        if node == result.module.id {
+        if module_ids.contains(&node) {
             continue;
         }
         let via_node: Vec<NodeId> = impacted.get(&node).cloned().unwrap_or_default();
 
         // Upward along resolved edges: each candidate caller examined is one
         // visit. The chain contributed by the edge is the site's NodeId then
-        // the callee's NodeId, prepended to the callee's own chain, so it
-        // reads from the impacted caller down to the changed seed.
+        // the callee's NodeId, prepended to the callee's own chain.
         if let Some(edges) = callers_of.get(&node) {
             for (caller, site) in edges {
                 if visits >= MAX_IMPACT_VISITS {
@@ -535,7 +781,6 @@ pub fn execution_impact(
                 }
                 visits += 1;
                 if changed_set.contains(caller) {
-                    // Already reported in `changed`; the two lists stay disjoint.
                     continue;
                 }
                 let mut chain = Vec::with_capacity(via_node.len() + 2);
@@ -546,12 +791,13 @@ pub fn execution_impact(
             }
         }
 
-        // Downward into nesting: each containment hop is one visit, the
-        // innermost callables first. The hop contributes the inner callable's
-        // NodeId, prepended to the enclosing callable's chain. Downward only:
-        // a changed closure never impacts its enclosing callable this way.
-        let node_range = callable_range(result, &node);
-        let mut contained: Vec<&Callable> = result
+        // Downward into nesting within the node's own module only: each
+        // containment hop is one visit, innermost callables first.
+        let Some(owning) = modules.get(&node.path) else {
+            continue;
+        };
+        let node_range = callable_range(owning, &node);
+        let mut contained: Vec<&Callable> = owning
             .callables
             .iter()
             .filter(|callable| {
@@ -583,25 +829,24 @@ pub fn execution_impact(
     }
 
     // Boundaries: every Ambiguous/Unresolved site whose enclosing callable is
-    // in changed ∪ impacted (the module counts through `changed`). A site in
-    // an unchanged, unimpacted callable is not interesting yet and is NOT
-    // emitted. No boundary ever propagates impact.
+    // in changed union impacted. No boundary ever propagates impact.
     let mut boundaries: Vec<ImpactBoundary> = Vec::new();
-    for resolved in &resolution.resolutions {
-        if (resolved.level == TruthLevel::Ambiguous || resolved.level == TruthLevel::Unresolved)
-            && (changed_set.contains(&resolved.caller) || impacted.contains_key(&resolved.caller))
-        {
-            boundaries.push(ImpactBoundary {
-                site: resolved.site.clone(),
-                level: resolved.level,
-                reason: resolved.reason,
-            });
+    for resolution in resolutions.values() {
+        for resolved in &resolution.resolutions {
+            if (resolved.level == TruthLevel::Ambiguous || resolved.level == TruthLevel::Unresolved)
+                && (changed_set.contains(&resolved.caller)
+                    || impacted.contains_key(&resolved.caller))
+            {
+                boundaries.push(ImpactBoundary {
+                    site: resolved.site.clone(),
+                    level: resolved.level,
+                    reason: resolved.reason,
+                });
+            }
         }
     }
     boundaries.sort_by(|a, b| a.site.cmp(&b.site));
 
-    // BTreeMap iteration is NodeId order, so `impacted` comes out sorted and
-    // no callable appears twice.
     let impacted: Vec<Impacted> = impacted
         .into_iter()
         .map(|(callable, via)| Impacted { callable, via })

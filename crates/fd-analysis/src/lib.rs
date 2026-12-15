@@ -33,8 +33,10 @@
 
 pub mod flow;
 pub mod headless;
+pub mod module_graph;
 pub mod projection;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,7 +47,11 @@ use std::time::{Duration, Instant};
 use fd_core::{
     DiffTarget, Language, Notice, NoticeLevel, RevisionSide, RevisionSuppression, SourceRange,
 };
-use fd_flow::{FlowError, RevisionAnalysisInput, RevisionSide as FlowSide};
+use fd_flow::{
+    ExportBinding, FlowError, ImportBinding, RevisionAnalysisInput, RevisionSide as FlowSide,
+};
+
+use crate::module_graph::{ModuleGraph, specifier_candidates};
 use fd_git::diff::TextConversion;
 use fd_git::manifest::{
     ChangeStatus, EngineSessionSnapshot, SessionManifest, language_for_path_bytes,
@@ -1048,19 +1054,53 @@ fn run_flow_analysis_with_deadline(
         total_read: 0,
         notices: Vec::new(),
     };
-    let mut files = Vec::with_capacity(entries.len());
+    // Phase one: read and parse every changed entry (deadline checkpoints
+    // between entries and sides are preserved from the single-file flow).
+    let mut prepared: Vec<PreparedEntry> = Vec::with_capacity(entries.len());
     for entry in &entries {
         state.deadline.check()?;
-        let impact = analyze_flow_entry(
+        prepared.push(prepare_flow_entry(
             repo,
             pinned,
             &session.target,
             entry,
             &conversion,
             &mut state,
-        )?;
+        )?);
         state.deadline.check()?;
-        files.push(impact);
+    }
+    // Phase two: build each side's module graph (changed results are seeds
+    // and are never re-read), resolve and run impact once per side, then
+    // group the combined evidence back into the per-file report.
+    let old_graph = build_side_graph(
+        FlowSide::Old,
+        &prepared,
+        repo,
+        pinned,
+        &session.target,
+        &mut state,
+    )?;
+    let old_impact = graph_impact(&old_graph, state.deadline)?;
+    let new_graph = build_side_graph(
+        FlowSide::New,
+        &prepared,
+        repo,
+        pinned,
+        &session.target,
+        &mut state,
+    )?;
+    let new_impact = graph_impact(&new_graph, state.deadline)?;
+    let mut files = Vec::with_capacity(prepared.len());
+    for entry in &prepared {
+        state.deadline.check()?;
+        files.push(FileImpact {
+            path: entry.path.clone(),
+            language: entry.language,
+            status: entry.status,
+            old_path: entry.old_path.clone(),
+            old: side_outcome(&entry.old, &old_graph, &old_impact)?,
+            new: side_outcome(&entry.new, &new_graph, &new_impact)?,
+        });
     }
     Ok(FileImpactReport {
         generation,
@@ -1075,6 +1115,27 @@ struct FlowAnalysisState<'a> {
     deadline: &'a dyn AnalysisClock,
     total_read: usize,
     notices: Vec<Notice>,
+}
+
+/// One prepared side of a changed entry: parsed and ready to seed its
+/// side's module graph, or skipped for a stated reason. Resolution and
+/// impact run later, once per side over the whole graph.
+enum PreparedSide {
+    Skipped(RevisionSuppression),
+    Analyzed {
+        result: Box<fd_flow::RevisionAnalysisResult>,
+        present: bool,
+    },
+}
+
+/// A manifest entry after the read/parse phase, before graph resolution.
+struct PreparedEntry {
+    path: Vec<u8>,
+    old_path: Option<Vec<u8>>,
+    status: ChangeStatus,
+    language: Language,
+    old: PreparedSide,
+    new: PreparedSide,
 }
 
 /// What reading one side produced. `Skipped` carries the suppression; its
@@ -1100,18 +1161,18 @@ impl SideRead {
     }
 }
 
-/// Analyze one manifest entry: read both sides through the pinned revisions,
-/// compute the changed ranges, and run the analysis tiers per side.
-fn analyze_flow_entry(
+/// Prepare one manifest entry: read both sides through the pinned
+/// revisions, compute the changed ranges, and parse each side. Resolution
+/// and impact wait for the per-side module graphs.
+fn prepare_flow_entry(
     repo: &RepoContext,
     pinned: PinnedSides,
     target: &DiffTarget,
     entry: &FlowEntry,
     conversion: &TextConversion,
     state: &mut FlowAnalysisState<'_>,
-) -> Result<FileImpact, FlowFailureReason> {
+) -> Result<PreparedEntry, FlowFailureReason> {
     let label = crate::projection::display_path(&entry.path);
-    let skipped = |suppression: RevisionSuppression| SideOutcome::Skipped { suppression };
     let old_present = entry.status != ChangeStatus::Added;
     let new_present = entry.status != ChangeStatus::Deleted;
     // Every local entry is validated before ANY manifest-based shortcut
@@ -1126,13 +1187,13 @@ fn analyze_flow_entry(
             level: NoticeLevel::Info,
             message: format!("{label}: binary content is not analyzed"),
         });
-        return Ok(FileImpact {
+        return Ok(PreparedEntry {
             path: entry.path.clone(),
-            language: entry.language,
-            status: entry.status,
             old_path: entry.old_path.clone(),
-            old: skipped(RevisionSuppression::Binary),
-            new: skipped(RevisionSuppression::Binary),
+            status: entry.status,
+            language: entry.language,
+            old: PreparedSide::Skipped(RevisionSuppression::Binary),
+            new: PreparedSide::Skipped(RevisionSuppression::Binary),
         });
     }
 
@@ -1183,19 +1244,19 @@ fn analyze_flow_entry(
                 level: NoticeLevel::Warning,
                 message: format!("{label}: changed ranges are suppressed ({})", reason.code()),
             });
-            return Ok(FileImpact {
+            return Ok(PreparedEntry {
                 path: entry.path.clone(),
-                language: entry.language,
-                status: entry.status,
                 old_path: entry.old_path.clone(),
-                old: skipped(reason),
-                new: skipped(reason),
+                status: entry.status,
+                language: entry.language,
+                old: PreparedSide::Skipped(reason),
+                new: PreparedSide::Skipped(reason),
             });
         }
         (RangeSet::Ranges(old), RangeSet::Ranges(new)) => (old, new),
     };
 
-    let old_outcome = analyze_side(
+    let old_prepared = prepare_side(
         FlowSide::Old,
         old_path,
         entry.language,
@@ -1203,9 +1264,9 @@ fn analyze_flow_entry(
         old_ranges,
         &entry.path,
         &mut state.notices,
-    )?;
+    );
     state.deadline.check()?;
-    let new_outcome = analyze_side(
+    let new_prepared = prepare_side(
         FlowSide::New,
         &entry.path,
         entry.language,
@@ -1213,15 +1274,15 @@ fn analyze_flow_entry(
         new_ranges,
         &entry.path,
         &mut state.notices,
-    )?;
+    );
     state.deadline.check()?;
-    Ok(FileImpact {
+    Ok(PreparedEntry {
         path: entry.path.clone(),
-        language: entry.language,
-        status: entry.status,
         old_path: entry.old_path.clone(),
-        old: old_outcome,
-        new: new_outcome,
+        status: entry.status,
+        language: entry.language,
+        old: old_prepared,
+        new: new_prepared,
     })
 }
 
@@ -1365,12 +1426,11 @@ fn read_worktree_side(
     }
 }
 
-/// Run the syntax, resolution, and impact tiers for one side. Per-side
-/// problems (unsupported language, invalid UTF-8, sniffed binary) are a
-/// Skipped outcome plus a notice, never a terminal failure; only the impact
-/// walk budget is terminal, because a partial graph would be a lie (ADR
-/// 0002).
-fn analyze_side(
+/// Run the syntax tier for one side of a changed entry. Per-side problems
+/// (unsupported language, invalid UTF-8, sniffed binary) are a Skipped
+/// prepared side plus a notice, never a terminal failure; resolution and
+/// impact run later over the whole module graph.
+fn prepare_side(
     side: FlowSide,
     side_path: &[u8],
     language: Language,
@@ -1378,7 +1438,7 @@ fn analyze_side(
     changed_ranges: Vec<SourceRange>,
     entry_path: &[u8],
     notices: &mut Vec<Notice>,
-) -> Result<SideOutcome, FlowFailureReason> {
+) -> PreparedSide {
     let label = crate::projection::display_path(entry_path);
     let (present, bytes, suppression) = match read {
         // An absent side carries empty bytes and present = false; fd-flow
@@ -1387,9 +1447,7 @@ fn analyze_side(
         // The read step already classified this side; the ranges step
         // emitted the notice that suppresses both sides.
         SideRead::Skipped(reason) => {
-            return Ok(SideOutcome::Skipped {
-                suppression: reason,
-            });
+            return PreparedSide::Skipped(reason);
         }
         SideRead::Bytes(bytes) => {
             let suppression = if fd_git::diff::is_binary(&bytes) {
@@ -1424,27 +1482,21 @@ fn analyze_side(
                     language.grammar_id()
                 ),
             });
-            return Ok(SideOutcome::Skipped {
-                suppression: RevisionSuppression::UnsupportedTarget,
-            });
+            return PreparedSide::Skipped(RevisionSuppression::UnsupportedTarget);
         }
         Err(FlowError::InvalidUtf8) => {
             notices.push(Notice {
                 level: NoticeLevel::Warning,
                 message: format!("{label}: bytes are not valid UTF-8; refusing lossy conversion"),
             });
-            return Ok(SideOutcome::Skipped {
-                suppression: RevisionSuppression::UnsupportedTarget,
-            });
+            return PreparedSide::Skipped(RevisionSuppression::UnsupportedTarget);
         }
         Err(FlowError::Internal(message)) => {
             notices.push(Notice {
                 level: NoticeLevel::Warning,
                 message: format!("{label}: flow analysis failed internally: {message}"),
             });
-            return Ok(SideOutcome::Skipped {
-                suppression: RevisionSuppression::UnsupportedTarget,
-            });
+            return PreparedSide::Skipped(RevisionSuppression::UnsupportedTarget);
         }
     };
     if let Some(suppression) = result.suppression {
@@ -1455,7 +1507,7 @@ fn analyze_side(
                 suppression.code()
             ),
         });
-        return Ok(SideOutcome::Skipped { suppression });
+        return PreparedSide::Skipped(suppression);
     }
     if result.parse_status == fd_flow::ParseStatus::PartialParse {
         let side_label = match side {
@@ -1472,41 +1524,523 @@ fn analyze_side(
             ),
         });
     }
-    let resolution = crate::flow::resolve_file(&result);
-    match crate::flow::execution_impact(&result, &resolution) {
-        Ok(report) => {
-            // The projection is built from the same result and report the
-            // raw fields carry, so the headless wire can share node metadata
-            // without re-parsing and without re-deriving evidence. Indices
-            // are local to one file side; the raw NodeIds stay authoritative.
-            let projection = crate::projection::project_side(
-                &result,
-                side_path,
-                &report.changed,
-                &report.impacted,
-                &report.boundaries,
-            )?;
-            Ok(SideOutcome::Analyzed {
-                parse_status: result.parse_status,
-                present,
-                changed: report.changed,
-                impacted: report.impacted,
-                boundaries: report.boundaries,
-                projection,
-            })
+    PreparedSide::Analyzed {
+        result: Box::new(result),
+        present,
+    }
+}
+
+/// The outcome of probing one import-target candidate. `Missing` and
+/// `Directory` let probing continue to the next candidate; every other
+/// outcome is first-hit terminal for that specifier.
+enum ProbeOutcome {
+    Missing,
+    Directory,
+    Oversized,
+    Failed(String),
+    Bytes(Vec<u8>),
+}
+
+fn flow_side_label(side: FlowSide) -> &'static str {
+    match side {
+        FlowSide::Old => "old",
+        FlowSide::New => "new",
+    }
+}
+
+/// Probe one candidate in a pinned committed revision. The blob header is
+/// inspected before decoding, exactly as for changed sides: over the
+/// per-file parser budget is `Oversized` without a read, and a blob that
+/// would exhaust the shared 16 MB budget is the terminal `Truncated`.
+/// No revision name is resolved; `revision` is a pinned OID.
+fn probe_committed_target(
+    repo: &RepoContext,
+    revision: gix::ObjectId,
+    path: &[u8],
+    total_read: &mut usize,
+) -> Result<ProbeOutcome, FlowFailureReason> {
+    let Ok(relative) = gix::path::from_byte_slice(path) else {
+        return Ok(ProbeOutcome::Failed(
+            "path is not representable in the pinned revision".to_owned(),
+        ));
+    };
+    let failed = |reason: String| Ok(ProbeOutcome::Failed(reason));
+    let Ok(repository) = repo.open() else {
+        return failed("could not open the repository".to_owned());
+    };
+    let Ok(commit) = repository.find_commit(revision) else {
+        return failed("pinned revision is not a commit".to_owned());
+    };
+    let Ok(tree) = commit.tree() else {
+        return failed("pinned revision has no readable tree".to_owned());
+    };
+    let entry = match tree.lookup_entry(
+        relative
+            .components()
+            .map(|c| c.as_os_str().as_encoded_bytes()),
+    ) {
+        Ok(entry) => entry,
+        Err(error) => return failed(format!("{error:#}")),
+    };
+    let Some(entry) = entry else {
+        return Ok(ProbeOutcome::Missing);
+    };
+    if entry.mode().is_tree() {
+        return Ok(ProbeOutcome::Directory);
+    }
+    if entry.mode().kind() == gix::objs::tree::EntryKind::Link {
+        // A symlink blob's bytes are a target path, not source: parsing
+        // them as a phantom module would fabricate a complete lookup.
+        return Ok(ProbeOutcome::Failed(
+            "symlink import targets are not followed".to_owned(),
+        ));
+    }
+    let Ok(header) = repository.objects.header(entry.oid().as_ref()) else {
+        return failed("blob header could not be read".to_owned());
+    };
+    let size = header.size();
+    if size > MAX_PARSER_FILE_BYTES as u64 {
+        return Ok(ProbeOutcome::Oversized);
+    }
+    let remaining = MAX_MANIFEST_REVISION_BYTES.saturating_sub(*total_read) as u64;
+    if size > remaining {
+        return Err(FlowFailureReason::Truncated {
+            reason: "manifest revision-byte budget (16 MB) exceeded".to_owned(),
+        });
+    }
+    let Ok(object) = entry.object() else {
+        return failed("blob object could not be read".to_owned());
+    };
+    let Ok(blob) = object.try_into_blob() else {
+        return failed("blob could not be decoded".to_owned());
+    };
+    *total_read += blob.data.len();
+    if *total_read > MAX_MANIFEST_REVISION_BYTES {
+        return Err(FlowFailureReason::Truncated {
+            reason: "manifest revision-byte budget (16 MB) exceeded".to_owned(),
+        });
+    }
+    Ok(ProbeOutcome::Bytes(blob.data.clone()))
+}
+
+/// Probe one candidate in the local worktree, bracketed by before/after
+/// fingerprint captures that must agree (bounded retries, then terminal
+/// `Stale`): bytes paired with a fingerprint from a different worktree
+/// state are a correctness lie. Symlinks are never followed.
+fn probe_worktree_target(
+    repo: &RepoContext,
+    path: &[u8],
+    total_read: &mut usize,
+) -> Result<ProbeOutcome, FlowFailureReason> {
+    let Ok(relative) = gix::path::from_byte_slice(path) else {
+        return Ok(ProbeOutcome::Failed(
+            "path is not representable in the worktree".to_owned(),
+        ));
+    };
+    for _attempt in 0..3 {
+        let before = match repo.fingerprint(relative) {
+            Ok(fingerprint) => fingerprint,
+            Err(error) => return Ok(ProbeOutcome::Failed(error.to_string())),
+        };
+        // A directory read fails inside fd-git; distinguish it (typed, by
+        // metadata) from a genuine read failure so probing falls through
+        // to `index.*` candidates exactly as on committed sides.
+        enum Content {
+            Entry(WorktreeContent),
+            Directory,
         }
+        let content = match repo.read_worktree_entry(relative, MAX_PARSER_FILE_BYTES) {
+            Ok(content) => Content::Entry(content),
+            Err(error) => match repo.worktree_is_directory(relative) {
+                Ok(true) => Content::Directory,
+                _ => return Ok(ProbeOutcome::Failed(error.to_string())),
+            },
+        };
+        let after = match repo.fingerprint(relative) {
+            Ok(fingerprint) => fingerprint,
+            Err(error) => return Ok(ProbeOutcome::Failed(error.to_string())),
+        };
+        if before.is_stale(&after) {
+            continue;
+        }
+        return match content {
+            Content::Directory => Ok(ProbeOutcome::Directory),
+            Content::Entry(WorktreeContent::Missing) => Ok(ProbeOutcome::Missing),
+            Content::Entry(WorktreeContent::TooLarge) => Ok(ProbeOutcome::Oversized),
+            Content::Entry(WorktreeContent::Symlink(_)) => Ok(ProbeOutcome::Failed(
+                "symlink import targets are not followed".to_owned(),
+            )),
+            Content::Entry(WorktreeContent::File(bytes)) => {
+                if bytes.len() > MAX_MANIFEST_REVISION_BYTES.saturating_sub(*total_read) {
+                    return Err(FlowFailureReason::Truncated {
+                        reason: "manifest revision-byte budget (16 MB) exceeded".to_owned(),
+                    });
+                }
+                *total_read += bytes.len();
+                Ok(ProbeOutcome::Bytes(bytes))
+            }
+        };
+    }
+    Err(FlowFailureReason::Stale {
+        path: path.to_vec(),
+    })
+}
+
+/// Probe one import-target candidate on the correct side source: pinned
+/// OID for committed sides, the bracketed worktree read for a local new
+/// side. Never a revision name, never HEAD/index substitution.
+fn probe_side_target(
+    repo: &RepoContext,
+    pinned: PinnedSides,
+    target: &DiffTarget,
+    side: FlowSide,
+    path: &[u8],
+    total_read: &mut usize,
+) -> Result<ProbeOutcome, FlowFailureReason> {
+    match side {
+        FlowSide::Old => probe_committed_target(repo, pinned.old, path, total_read),
+        FlowSide::New => match target {
+            DiffTarget::Range { .. } => match pinned.new {
+                Some(new_oid) => probe_committed_target(repo, new_oid, path, total_read),
+                None => Ok(ProbeOutcome::Failed(
+                    "range session has no pinned new revision".to_owned(),
+                )),
+            },
+            DiffTarget::Local { .. } => probe_worktree_target(repo, path, total_read),
+        },
+    }
+}
+
+/// The specifiers whose targets a loaded module needs for direct-call
+/// resolution: named/default imports and re-export/star sources.
+/// Namespace and side-effect imports create no direct callable candidate
+/// in this slice and are not loaded.
+fn collect_specifiers(result: &fd_flow::RevisionAnalysisResult) -> Vec<String> {
+    let mut specifiers = Vec::new();
+    for import in &result.imports {
+        match import {
+            ImportBinding::Named { module, .. } | ImportBinding::Default { module, .. } => {
+                specifiers.push(module.clone());
+            }
+            ImportBinding::Namespace { .. } | ImportBinding::SideEffect { .. } => {}
+        }
+    }
+    for export in &result.exports {
+        match export {
+            ExportBinding::ReExport { module, .. } | ExportBinding::StarReExport { module } => {
+                specifiers.push(module.clone());
+            }
+            ExportBinding::Local { .. } => {}
+        }
+    }
+    specifiers
+}
+
+/// Parse one loaded dependency with no changed ranges. Any per-file
+/// problem is a warning notice plus `None` (the target is recorded
+/// unavailable and its dependent calls stay unresolved), never terminal.
+fn analyze_dependency(
+    side: FlowSide,
+    path: &[u8],
+    bytes: Vec<u8>,
+    notices: &mut Vec<Notice>,
+) -> Option<fd_flow::RevisionAnalysisResult> {
+    let label = crate::projection::display_path(path);
+    if fd_git::diff::is_binary(&bytes) {
+        notices.push(Notice {
+            level: NoticeLevel::Warning,
+            message: format!("{label}: import target is binary and was not analyzed"),
+        });
+        return None;
+    }
+    let language = language_for_path_bytes(path);
+    // The module graph is the TS/JS family slice: an exact-path target in
+    // another analyzable family (for example `./b.py`) is unsupported for
+    // graph purposes and must stay an incomplete lookup, not load as a
+    // complete-but-empty module.
+    if !matches!(
+        language,
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+    ) {
+        notices.push(Notice {
+            level: NoticeLevel::Warning,
+            message: format!(
+                "{label}: language {} is outside the families supported by flow analysis",
+                language.grammar_id()
+            ),
+        });
+        return None;
+    }
+    let result = match fd_flow::analyze(&RevisionAnalysisInput {
+        side,
+        path: path.to_vec(),
+        language,
+        bytes,
+        changed_ranges: Vec::new(),
+        present: true,
+        suppression: None,
+    }) {
+        Ok(result) => result,
+        Err(FlowError::UnsupportedLanguage) => {
+            notices.push(Notice {
+                level: NoticeLevel::Warning,
+                message: format!(
+                    "{label}: language {} is outside the families supported by flow analysis",
+                    language.grammar_id()
+                ),
+            });
+            return None;
+        }
+        Err(FlowError::InvalidUtf8) => {
+            notices.push(Notice {
+                level: NoticeLevel::Warning,
+                message: format!("{label}: bytes are not valid UTF-8; refusing lossy conversion"),
+            });
+            return None;
+        }
+        Err(FlowError::Internal(message)) => {
+            notices.push(Notice {
+                level: NoticeLevel::Warning,
+                message: format!("{label}: flow analysis failed internally: {message}"),
+            });
+            return None;
+        }
+    };
+    if result.parse_status == fd_flow::ParseStatus::PartialParse {
+        notices.push(Notice {
+            level: NoticeLevel::Warning,
+            message: format!(
+                "{label} ({}): parsed partially; nodes in error subtrees or beyond the extraction depth limit are omitted",
+                flow_side_label(side)
+            ),
+        });
+    }
+    Some(result)
+}
+
+fn prepared_side(entry: &PreparedEntry, side: FlowSide) -> &PreparedSide {
+    match side {
+        FlowSide::Old => &entry.old,
+        FlowSide::New => &entry.new,
+    }
+}
+
+/// Build one side's module graph: the prepared (present) changed results
+/// seed it and are never re-read; every other reachable target is probed
+/// in ADR candidate order, parsed once, and recorded unavailable (with
+/// one notice) when it cannot be analyzed. The shared byte budget and
+/// the cooperative deadline apply across loading exactly as across
+/// changed files.
+fn build_side_graph(
+    side: FlowSide,
+    prepared: &[PreparedEntry],
+    repo: &RepoContext,
+    pinned: PinnedSides,
+    target: &DiffTarget,
+    state: &mut FlowAnalysisState<'_>,
+) -> Result<ModuleGraph, FlowFailureReason> {
+    let mut graph = ModuleGraph::new(side);
+    let mut queue: BTreeSet<(Vec<u8>, String)> = BTreeSet::new();
+    for entry in prepared {
+        match prepared_side(entry, side) {
+            PreparedSide::Analyzed {
+                result,
+                present: true,
+            } => {
+                let importer = result.module.id.path.clone();
+                for specifier in collect_specifiers(result) {
+                    queue.insert((importer.clone(), specifier));
+                }
+                graph.insert((**result).clone());
+            }
+            // A skipped changed side already produced its phase-one notice;
+            // record it unavailable so dependency probing neither re-reads
+            // (and re-charges) it nor notices it a second time.
+            PreparedSide::Skipped(_) => {
+                // Only a present side is an existing-but-unanalyzable
+                // target. An absent side of a both-sides-skipped entry
+                // (added file's old side, deleted file's new side) does
+                // not exist on this side at all and must not block
+                // first-hit fall-through to a later existing candidate.
+                let present = match side {
+                    FlowSide::Old => entry.status != ChangeStatus::Added,
+                    FlowSide::New => entry.status != ChangeStatus::Deleted,
+                };
+                if present {
+                    let side_path = match side {
+                        FlowSide::Old => entry.old_path.as_deref().unwrap_or(&entry.path),
+                        FlowSide::New => &entry.path,
+                    };
+                    graph.mark_unavailable(side_path);
+                }
+            }
+            PreparedSide::Analyzed { present: false, .. } => {}
+        }
+    }
+    while let Some((importer, specifier)) = queue.pop_first() {
+        state.deadline.check()?;
+        let candidates = specifier_candidates(&importer, &specifier);
+        if candidates.is_empty() {
+            continue;
+        }
+        let importer_label = crate::projection::display_path(&importer);
+        let mut decided = false;
+        for candidate in &candidates {
+            // First-hit in probe order: a candidate already in the graph
+            // (a changed seed or a module loaded through another specifier)
+            // wins only once every earlier candidate has been probed and
+            // found missing/a directory in this same pass. Skipping the
+            // specifier whenever any candidate is present would let a
+            // later-extension seed shadow an existing earlier file.
+            if graph.get(candidate).is_some() || graph.is_unavailable(candidate) {
+                decided = true;
+                break;
+            }
+            match probe_side_target(repo, pinned, target, side, candidate, &mut state.total_read)? {
+                ProbeOutcome::Missing | ProbeOutcome::Directory => continue,
+                ProbeOutcome::Oversized => {
+                    graph.mark_unavailable(candidate);
+                    state.notices.push(Notice {
+                        level: NoticeLevel::Warning,
+                        message: format!(
+                            "{}: import target exceeds the per-file parser budget and was not analyzed",
+                            crate::projection::display_path(candidate)
+                        ),
+                    });
+                    decided = true;
+                }
+                ProbeOutcome::Failed(reason) => {
+                    graph.mark_unavailable(candidate);
+                    state.notices.push(Notice {
+                        level: NoticeLevel::Warning,
+                        message: format!(
+                            "{}: import target could not be read ({reason})",
+                            crate::projection::display_path(candidate)
+                        ),
+                    });
+                    decided = true;
+                }
+                ProbeOutcome::Bytes(bytes) => {
+                    match analyze_dependency(side, candidate, bytes, &mut state.notices) {
+                        Some(result) => {
+                            let loaded_path = result.module.id.path.clone();
+                            for nested in collect_specifiers(&result) {
+                                queue.insert((loaded_path.clone(), nested));
+                            }
+                            graph.insert(result);
+                        }
+                        None => graph.mark_unavailable(candidate),
+                    }
+                    decided = true;
+                }
+            }
+            if decided {
+                break;
+            }
+        }
+        if !decided {
+            state.notices.push(Notice {
+                level: NoticeLevel::Warning,
+                message: format!(
+                    "{importer_label}: import {specifier:?} could not be resolved on the {} side",
+                    flow_side_label(side)
+                ),
+            });
+        }
+    }
+    Ok(graph)
+}
+
+/// Resolve every graph module and run the graph impact walk once.
+/// Whole-graph budget exhaustion is terminal; pairing defects are
+/// defensive and unreachable by construction (the engine resolves the
+/// graph's own results), so they fail closed as a `Read`.
+fn graph_impact(
+    graph: &ModuleGraph,
+    deadline: &dyn AnalysisClock,
+) -> Result<crate::flow::ImpactReport, FlowFailureReason> {
+    // Deadline checkpoints between bounded work units also cover phase
+    // two: resolution per module and the walk itself must not publish a
+    // report after expiry just because graph loading finished in time.
+    deadline.check()?;
+    if graph.modules().is_empty() {
+        return Ok(crate::flow::ImpactReport {
+            changed: Vec::new(),
+            impacted: Vec::new(),
+            boundaries: Vec::new(),
+        });
+    }
+    let mut resolutions: BTreeMap<Vec<u8>, crate::flow::FileResolution> = BTreeMap::new();
+    for (path, result) in graph.modules() {
+        deadline.check()?;
+        resolutions.insert(
+            path.clone(),
+            crate::flow::resolve_file_with_graph(result, graph),
+        );
+    }
+    deadline.check()?;
+    match crate::flow::execution_impact_graph(graph, &resolutions) {
+        Ok(report) => Ok(report),
         Err(crate::flow::ImpactError::BudgetExhausted { .. }) => {
             Err(FlowFailureReason::Truncated {
                 reason: "impact walk exceeded MAX_IMPACT_VISITS".to_owned(),
             })
         }
-        Err(crate::flow::ImpactError::MismatchedInputs { .. }) => {
-            // Defensive and unreachable by construction: the engine pairs each
-            // result with its own resolution just above, so a mismatch here
-            // means the pairing invariant itself was broken. Fail closed.
-            Err(FlowFailureReason::Read {
-                path: entry_path.to_vec(),
-                reason: "flow resolution did not match its analysis result".to_owned(),
+        Err(crate::flow::ImpactError::MismatchedInputs { .. }) => Err(FlowFailureReason::Read {
+            path: Vec::new(),
+            reason: "flow resolution did not match its module graph".to_owned(),
+        }),
+    }
+}
+
+/// Group one side of the combined graph report back into its file's
+/// outcome: `changed`/`impacted`/`boundaries` entries naming this file's
+/// own nodes, projected through the whole graph so cross-file evidence
+/// carries each node's own path.
+fn side_outcome(
+    prepared: &PreparedSide,
+    graph: &ModuleGraph,
+    report: &crate::flow::ImpactReport,
+) -> Result<SideOutcome, FlowFailureReason> {
+    match prepared {
+        PreparedSide::Skipped(suppression) => Ok(SideOutcome::Skipped {
+            suppression: *suppression,
+        }),
+        PreparedSide::Analyzed { result, present } => {
+            let own_path = &result.module.id.path;
+            let changed: Vec<fd_flow::NodeId> = report
+                .changed
+                .iter()
+                .filter(|id| &id.path == own_path)
+                .cloned()
+                .collect();
+            let impacted: Vec<crate::flow::Impacted> = report
+                .impacted
+                .iter()
+                .filter(|impacted| &impacted.callable.path == own_path)
+                .cloned()
+                .collect();
+            let boundaries: Vec<crate::flow::ImpactBoundary> = report
+                .boundaries
+                .iter()
+                .filter(|boundary| &boundary.site.path == own_path)
+                .cloned()
+                .collect();
+            let projection = crate::projection::project_side_with_graph(
+                graph,
+                result,
+                own_path,
+                &changed,
+                &impacted,
+                &boundaries,
+            )?;
+            Ok(SideOutcome::Analyzed {
+                parse_status: result.parse_status,
+                present: *present,
+                changed,
+                impacted,
+                boundaries,
+                projection,
             })
         }
     }
@@ -1708,6 +2242,48 @@ mod deadline_tests {
             clock.checks.get(),
             6,
             "the second entry must not start once the first entry's checks have expired"
+        );
+    }
+
+    #[test]
+    fn deadline_is_checked_during_graph_resolution() {
+        // One added entry with no imports: phase one uses checks 1-5
+        // (initial, before entry, after old side, after new side, after
+        // entry). Check 6 is the first phase-two checkpoint, at the start
+        // of graph resolution for the old side. Expiry there must still
+        // truncate the whole analysis instead of publishing a report
+        // whose resolution/impact/projection ran past the deadline.
+        let temp = tempfile::tempdir().expect("create fixture directory");
+        gix::init(temp.path()).expect("initialize repository");
+        let repo = RepoContext::discover(temp.path()).expect("discover fixture repository");
+        let base = null_base();
+        let session = synthetic_session(
+            &repo,
+            local_target(),
+            base,
+            LocalManifest {
+                base,
+                entries: vec![added_entry(&repo, "main.ts")],
+                notices: Vec::new(),
+            },
+        );
+        let clock = FailAtCheck {
+            checks: Cell::new(0),
+            fail_at: 6,
+        };
+
+        let failure = run_flow_analysis_with_deadline(&repo, &session, 0, &clock)
+            .expect_err("the graph-resolution deadline check must stop the analysis");
+        assert_eq!(
+            failure,
+            FlowFailureReason::Truncated {
+                reason: "analysis deadline exceeded".to_owned(),
+            }
+        );
+        assert_eq!(
+            clock.checks.get(),
+            6,
+            "exactly the phase-one checkpoints plus the first graph checkpoint ran"
         );
     }
 }
