@@ -621,7 +621,7 @@ fn graph_impact_rejects_cross_side_and_unknown_external_pairings() {
         "src/a.ts",
         "import { g } from \"./b\";\nexport function f() { g(); }\n",
     );
-    let graph = graph_of(RevisionSide::New, vec![a_new.clone(), b_new]);
+    let graph = graph_of(RevisionSide::New, vec![a_new.clone(), b_new.clone()]);
     let mut resolutions: BTreeMap<Vec<u8>, FileResolution> = BTreeMap::new();
     resolutions.insert(
         b"src/a.ts".to_vec(),
@@ -629,14 +629,15 @@ fn graph_impact_rejects_cross_side_and_unknown_external_pairings() {
     );
     resolutions.insert(
         b"src/b.ts".to_vec(),
-        resolve_file_with_graph(&a_new, &graph),
+        resolve_file_with_graph(&b_new, &graph),
     );
     match execution_impact_graph(&graph, &resolutions) {
         Err(ImpactError::MismatchedInputs { .. }) => {}
         other => panic!("expected typed mismatch, got {other:?}"),
     }
 
-    // A tampered external callee that does not exist in the graph fails too.
+    // A tampered same-side callee that does not exist in the graph fails
+    // too: side alone cannot catch it, graph membership must.
     let mut resolutions2: BTreeMap<Vec<u8>, FileResolution> = BTreeMap::new();
     resolutions2.insert(
         b"src/a.ts".to_vec(),
@@ -646,11 +647,18 @@ fn graph_impact_rejects_cross_side_and_unknown_external_pairings() {
         .get(b"src/a.ts".as_slice())
         .cloned()
         .expect("a resolution present");
-    b_resolution.resolutions[0].callee = Some(a_old.module.id.clone());
+    let foreign = NodeId {
+        side: RevisionSide::New,
+        path: b"src/foreign.ts".to_vec(),
+        kind: fd_flow::NodeKind::Callable(fd_flow::CallableKind::Function),
+        byte_range: 0..1,
+        ordinal: 0,
+    };
+    b_resolution.resolutions[0].callee = Some(foreign);
     resolutions2.insert(b"src/a.ts".to_vec(), b_resolution);
     resolutions2.insert(
         b"src/b.ts".to_vec(),
-        resolve_file_with_graph(&a_new, &graph),
+        resolve_file_with_graph(&b_new, &graph),
     );
     match execution_impact_graph(&graph, &resolutions2) {
         Err(ImpactError::MismatchedInputs { .. }) => {}
