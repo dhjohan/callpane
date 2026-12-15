@@ -18,8 +18,8 @@
 //!    read as [`HeadlessFlowError::Engine`], never as an answer.
 //!
 //! The I/O and the validation are separate on purpose. [`run_headless`],
-//! [`wait_for_events`], and the two `validate_*` functions perform all side
-//! effects, while the validators are pure functions over an event slice, so
+//! [`drive_headless`], and [`wait_for_events`] perform all side effects, while
+//! the two `validate_*` functions are pure functions over an event slice, so
 //! the protocol rules are unit-testable without a worker. Anything the
 //! validators cannot place -- a duplicated, missing, unexpected, stale, or
 //! unsupported event -- or a command that cannot be enqueued, or a wait that
@@ -120,9 +120,9 @@ impl std::error::Error for HeadlessFlowError {
 
 /// Analyze `target` and return the session snapshot and flow report.
 ///
-/// This is the headless entry point the CLI's `flow` command uses: one
-/// bounded worker, one session, one report. See [module docs](self) for the
-/// protocol. On failure there is no snapshot and no partial report.
+/// This is the headless entry point the S10b4 `callpane flow` command will
+/// use: one bounded worker, one session, one report. See [module docs](self)
+/// for the protocol. On failure there is no snapshot and no partial report.
 pub fn analyze_flow_headless(
     repo: &RepoContext,
     target: &DiffTarget,
