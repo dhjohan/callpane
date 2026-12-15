@@ -526,3 +526,107 @@ fn a_conditional_star_import_is_recorded_and_marks_the_module() {
         ExportBinding::ConditionalStar { module } if module == "c"
     )));
 }
+
+#[test]
+fn an_alias_after_intervening_rebinding_never_claims_the_stale_def() {
+    let src = "def f():\n    return 1\n\nf = 42\n\ng = f\n";
+    let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+    assert_eq!(
+        provider_positions(&result, "g"),
+        vec!["opaque"],
+        "{:?}",
+        result.exports
+    );
+
+    let src2 = "from b import f\n\nf = 42\n\ng = f\n";
+    let result2 = analyze(&py_input("src/main.py", src2)).expect("fixture must analyze");
+    assert_eq!(provider_positions(&result2, "g"), vec!["opaque"]);
+
+    let src3 = "def f():\n    return 1\n\nif x:\n    f = 42\n\ng = f\n";
+    let result3 = analyze(&py_input("src/main.py", src3)).expect("fixture must analyze");
+    assert_eq!(provider_positions(&result3, "g"), vec!["opaque"]);
+}
+
+#[test]
+fn all_subscript_targets_through_tuples_and_chains_are_unresolved() {
+    for src in [
+        "__all__ = ['f', 'g']\n__all__[1], x = 'h', 1\n",
+        "__all__ = ['f']\nx = __all__[0] = 'h'\n",
+        "__all__ = ['f']\n(__all__[0]) = 'h'\n",
+    ] {
+        let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+        assert!(result.all_export_names.is_none(), "{src:?}: {result:?}");
+        assert!(result.all_export_unresolved, "{src:?}");
+    }
+}
+
+#[test]
+fn embedded_all_mutations_and_augmented_walrus_are_seen() {
+    let embedded = analyze(&py_input(
+        "src/main.py",
+        "__all__ = ['f', 'g']\nprint(__all__.pop())\n",
+    ))
+    .expect("fixture must analyze");
+    assert!(embedded.all_export_unresolved, "{embedded:?}");
+
+    let walrus_value = analyze(&py_input(
+        "src/main.py",
+        "def f():\n    return 1\n\ny = (f := __all__.pop())\n",
+    ))
+    .expect("fixture must analyze");
+    assert!(walrus_value.all_export_unresolved);
+    assert_eq!(
+        provider_positions(&walrus_value, "f"),
+        vec!["local", "opaque"]
+    );
+
+    let augmented = analyze(&py_input(
+        "src/main.py",
+        "def f():\n    return 1\n\nx = 0\nx += (f := 42)\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&augmented, "f"), vec!["local", "opaque"]);
+
+    let all_walrus = analyze(&py_input(
+        "src/main.py",
+        "__all__ = ['f']\n__all__ = (g := ['x'])\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&all_walrus, "g"), vec!["opaque"]);
+}
+
+#[test]
+fn list_pattern_splat_keyword_capture_and_generic_alias_shadow() {
+    let list_pat = analyze(&py_input(
+        "src/main.py",
+        "def f():\n    return 1\n\n[*f, b] = vals\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&list_pat, "f"), vec!["local", "opaque"]);
+    assert_eq!(provider_positions(&list_pat, "b"), vec!["opaque"]);
+
+    let keyword = analyze(&py_input(
+        "src/main.py",
+        "def f():\n    return 1\n\nmatch v:\n    case Point(x=f):\n        pass\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&keyword, "f"), vec!["local", "opaque"]);
+
+    let generic = analyze(&py_input(
+        "src/main.py",
+        "def f():\n    return 1\n\ntype f[T] = list[T]\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&generic, "f"), vec!["local", "opaque"]);
+    assert_eq!(provider_positions(&generic, "T"), Vec::<&str>::new());
+
+    let conditional = analyze(&py_input(
+        "src/main.py",
+        "def f():\n    return 1\n\nif x:\n    type f = int\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(
+        provider_positions(&conditional, "f"),
+        vec!["local", "opaque"]
+    );
+}

@@ -315,6 +315,15 @@ pub enum ExportBinding {
     },
 }
 
+/// The provider live for one Python module name at a point in the scan.
+/// Identifier aliases resolve only against providers live at the alias
+/// statement; any intervening rebinding (opaque event) invalidates them.
+#[derive(Debug, Clone)]
+enum LiveProvider {
+    Range(std::ops::Range<usize>),
+    Import { module: String, exported: String },
+}
+
 /// A binding recorded while export declarations are walked. Local ranges are
 /// resolved to callables after the walk so argument evaluation order does not
 /// matter.
@@ -511,6 +520,7 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
         all_export_names: None,
         all_export_unresolved: false,
         module_bindings: Vec::new(),
+        live_providers: Vec::new(),
         ordinals: BTreeMap::new(),
         depth_limited: false,
     };
@@ -1107,6 +1117,7 @@ struct Extractor<'a> {
     all_export_names: Option<Vec<String>>,
     all_export_unresolved: bool,
     module_bindings: Vec<(String, std::ops::Range<usize>)>,
+    live_providers: Vec<(String, LiveProvider)>,
     ordinals: BTreeMap<(NodeKind, usize, usize), u32>,
     depth_limited: bool,
 }
@@ -1584,11 +1595,38 @@ impl Extractor<'_> {
             | "list_splat_pattern"
             | "splat_pattern"
             | "capture_pattern"
-            | "type"
+            | "list_pattern"
             | "as_pattern_target" => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
                     self.collect_pattern_names(child, out);
+                }
+            }
+            "type" => {
+                // A type alias's left side: a plain identifier, or a
+                // generic_type whose first identifier is the alias name
+                // (type parameters are not runtime bindings).
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    match child.kind() {
+                        "identifier" => {
+                            if let Some(name) = node_text(&child, self.bytes) {
+                                out.push(name.to_owned());
+                            }
+                        }
+                        "generic_type" => {
+                            let mut inner = child.walk();
+                            for part in child.named_children(&mut inner) {
+                                if part.kind() == "identifier" {
+                                    if let Some(name) = node_text(&part, self.bytes) {
+                                        out.push(name.to_owned());
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             "pair_pattern" => {
@@ -1667,10 +1705,16 @@ impl Extractor<'_> {
     /// Record one explicit non-callable Python binding at its source
     /// position: occupancy plus an ordered `Opaque` provider event.
     fn record_python_opaque(&mut self, name: String) {
+        self.live_providers.retain(|(live, _)| live != &name);
         self.record_explicit_export(name.clone());
         self.pending_exports.push(PendingExport::Opaque {
             exported_name: name,
         });
+    }
+
+    fn set_live_provider(&mut self, name: &str, provider: LiveProvider) {
+        self.live_providers.retain(|(live, _)| live != name);
+        self.live_providers.push((name.to_owned(), provider));
     }
 
     fn mark_all_unresolved(&mut self) {
@@ -1775,11 +1819,13 @@ impl Extractor<'_> {
         if has_body {
             let range = node.start_byte()..node.end_byte();
             self.module_bindings.push((name.clone(), range.clone()));
+            self.set_live_provider(&name, LiveProvider::Range(range.clone()));
             self.pending_exports.push(PendingExport::LocalRange {
                 exported_name: name,
                 range,
             });
         } else {
+            self.live_providers.retain(|(live, _)| live != &name);
             self.pending_exports.push(PendingExport::Opaque {
                 exported_name: name,
             });
@@ -1868,6 +1914,13 @@ impl Extractor<'_> {
                         local: local.clone(),
                         exported: exported.clone(),
                     });
+                    self.set_live_provider(
+                        &local,
+                        LiveProvider::Import {
+                            module: module.clone(),
+                            exported: exported.clone(),
+                        },
+                    );
                     self.record_explicit_export(local.clone());
                     self.pending_exports.push(PendingExport::ReExport {
                         module: module.clone(),
@@ -1895,6 +1948,13 @@ impl Extractor<'_> {
                         local: local.clone(),
                         exported: exported.clone(),
                     });
+                    self.set_live_provider(
+                        &local,
+                        LiveProvider::Import {
+                            module: module.clone(),
+                            exported: exported.clone(),
+                        },
+                    );
                     self.record_explicit_export(local.clone());
                     self.pending_exports.push(PendingExport::ReExport {
                         module: module.clone(),
@@ -1917,7 +1977,25 @@ impl Extractor<'_> {
         match node.kind() {
             "assignment" => self.record_python_assignment(node),
             "augmented_assignment" => self.record_python_augmented(node),
-            "call" => self.record_python_all_mutation(node),
+            "call" => {
+                let is_direct_all_call =
+                    node.child_by_field_name("function")
+                        .is_some_and(|function| {
+                            function.kind() == "attribute"
+                                && function
+                                    .child_by_field_name("object")
+                                    .is_some_and(|object| {
+                                        object.kind() == "identifier"
+                                            && node_text(&object, self.bytes) == Some("__all__")
+                                    })
+                        });
+                if is_direct_all_call {
+                    self.record_python_all_mutation(node);
+                } else {
+                    // Nested `__all__` mutations / walrus in arguments.
+                    self.record_python_embedded(node);
+                }
+            }
             "named_expression" => {
                 if let Some(name) = node
                     .child_by_field_name("name")
@@ -1929,8 +2007,26 @@ impl Extractor<'_> {
                     }
                     self.record_python_opaque(name);
                 }
+                if let Some(value) = node.child_by_field_name("value") {
+                    self.record_python_embedded(value);
+                }
             }
-            _ => {}
+            _ => self.record_python_embedded(node),
+        }
+    }
+
+    /// Scan a generic top-level expression for embedded walrus bindings
+    /// and `__all__` method mutations (`print(__all__.pop())`,
+    /// `x = __all__.append(...)` shapes reach here when the call is not
+    /// the statement's direct call).
+    fn record_python_embedded(&mut self, node: tree_sitter::Node<'_>) {
+        let mut names = Vec::new();
+        self.collect_walrus_names(node, &mut names);
+        for name in names {
+            if name == "__all__" {
+                self.mark_all_unresolved();
+            }
+            self.record_python_opaque(name);
         }
     }
 
@@ -1938,6 +2034,18 @@ impl Extractor<'_> {
         let Some(mut left) = node.child_by_field_name("left") else {
             return;
         };
+        if self.subtree_has_all_subscript(left) {
+            self.mark_all_unresolved();
+            self.record_python_opaque("__all__".to_owned());
+            let mut names = Vec::new();
+            self.collect_pattern_names(left, &mut names);
+            for name in names {
+                if name != "__all__" {
+                    self.record_python_opaque(name);
+                }
+            }
+            return;
+        }
         while left.kind() == "parenthesized_expression"
             && let Some(inner) = left.named_child(0)
         {
@@ -1958,6 +2066,17 @@ impl Extractor<'_> {
             };
             if name == "__all__" {
                 self.record_python_all_assignment(node);
+                if let Some(right) = node.child_by_field_name("right") {
+                    let mut walrus = Vec::new();
+                    self.collect_walrus_names(right, &mut walrus);
+                    for walrus_name in walrus {
+                        if walrus_name == "__all__" {
+                            self.mark_all_unresolved();
+                        } else {
+                            self.record_python_opaque(walrus_name);
+                        }
+                    }
+                }
                 self.record_python_opaque(name);
                 return;
             }
@@ -1969,6 +2088,10 @@ impl Extractor<'_> {
                     break;
                 }
                 if let Some(inner_left) = current.child_by_field_name("left") {
+                    if self.subtree_has_all_subscript(inner_left) {
+                        self.mark_all_unresolved();
+                        self.record_python_opaque("__all__".to_owned());
+                    }
                     self.collect_pattern_names(inner_left, &mut targets);
                 }
                 value = current.child_by_field_name("right");
@@ -2024,6 +2147,10 @@ impl Extractor<'_> {
     }
 
     fn record_python_value_binding(&mut self, name: String, right: tree_sitter::Node<'_>) {
+        // Any value assignment rebinds the name: clear its live provider
+        // first (lambda/alias arms re-establish one below). Without this,
+        // `f = 42; g = f` would still claim the stale def's range.
+        self.live_providers.retain(|(live, _)| live != &name);
         self.record_explicit_export(name.clone());
         let mut value = right;
         while value.kind() == "parenthesized_expression"
@@ -2035,6 +2162,7 @@ impl Extractor<'_> {
             "lambda" => {
                 let range = value.start_byte()..value.end_byte();
                 self.module_bindings.push((name.clone(), range.clone()));
+                self.set_live_provider(&name, LiveProvider::Range(range.clone()));
                 self.pending_exports.push(PendingExport::LocalRange {
                     exported_name: name,
                     range,
@@ -2049,46 +2177,40 @@ impl Extractor<'_> {
                 };
                 // Positional occupancy first: if the alias cannot be
                 // resolved to a callable provider, the name stays occupied.
-                // Resolution is point-in-time: only bindings live at this
-                // statement (module_bindings/imports recorded so far) may
-                // supply the alias target -- re-resolving by name at
-                // finalize time would claim whichever later def/import
-                // happens to share the source name.
+                // Resolution is point-in-time against LIVE providers only:
+                // a def/import recorded earlier but since rebound (opaque
+                // event cleared it) must never be claimed for this alias.
                 self.record_python_opaque(name.clone());
-                if let Some((_, range)) = self
-                    .module_bindings
+                let live = self
+                    .live_providers
                     .iter()
                     .rev()
                     .find(|binding| binding.0 == source)
-                {
-                    let range = range.clone();
-                    self.module_bindings.push((name.clone(), range.clone()));
-                    self.pending_exports.push(PendingExport::LocalRange {
-                        exported_name: name,
-                        range,
-                    });
-                } else if let Some(reexport) =
-                    self.imports.iter().rev().find_map(|import| match import {
-                        ImportBinding::Named {
-                            module,
-                            local,
-                            exported,
-                        } if local == &source => Some(PendingExport::ReExport {
-                            module: module.clone(),
-                            exported_name: name.clone(),
-                            source_name: exported.clone(),
-                        }),
-                        ImportBinding::Default { module, local } if local == &source => {
-                            Some(PendingExport::ReExport {
+                    .map(|binding| binding.1.clone());
+                match live {
+                    Some(LiveProvider::Range(range)) => {
+                        self.module_bindings.push((name.clone(), range.clone()));
+                        self.set_live_provider(&name, LiveProvider::Range(range.clone()));
+                        self.pending_exports.push(PendingExport::LocalRange {
+                            exported_name: name,
+                            range,
+                        });
+                    }
+                    Some(LiveProvider::Import { module, exported }) => {
+                        self.set_live_provider(
+                            &name,
+                            LiveProvider::Import {
                                 module: module.clone(),
-                                exported_name: name.clone(),
-                                source_name: "default".to_owned(),
-                            })
-                        }
-                        _ => None,
-                    })
-                {
-                    self.pending_exports.push(reexport);
+                                exported: exported.clone(),
+                            },
+                        );
+                        self.pending_exports.push(PendingExport::ReExport {
+                            module,
+                            exported_name: name,
+                            source_name: exported,
+                        });
+                    }
+                    None => {}
                 }
             }
             _ => {
@@ -2103,6 +2225,30 @@ impl Extractor<'_> {
         let Some(left) = node.child_by_field_name("left") else {
             return;
         };
+        if self.subtree_has_all_subscript(left) {
+            self.mark_all_unresolved();
+            self.record_python_opaque("__all__".to_owned());
+            let mut names = Vec::new();
+            self.collect_pattern_names(left, &mut names);
+            for name in names {
+                if name != "__all__" {
+                    self.record_python_opaque(name);
+                }
+            }
+            return;
+        }
+        // Walrus bindings / `__all__` mutations hiding in the RHS bind
+        // module names too (`x += (f := 42)`).
+        let mut walrus = Vec::new();
+        if let Some(right) = node.child_by_field_name("right") {
+            self.collect_walrus_names(right, &mut walrus);
+        }
+        for name in walrus {
+            if name == "__all__" {
+                self.mark_all_unresolved();
+            }
+            self.record_python_opaque(name);
+        }
         if left.kind() == "identifier"
             && let Some(name) = node_text(&left, self.bytes).map(str::to_owned)
         {
@@ -2504,12 +2650,26 @@ impl Extractor<'_> {
                 }
             }
             "keyword_pattern" => {
-                // (key identifier, value pattern): skip the key.
+                // (key identifier, value pattern): skip the key. A bare
+                // single-segment dotted value is a capture.
                 let mut cursor = node.walk();
                 let children: Vec<tree_sitter::Node<'_>> =
                     node.named_children(&mut cursor).collect();
                 for child in children.iter().skip(1) {
-                    self.collect_python_bound_names(*child, out);
+                    if child.kind() == "dotted_name" {
+                        if let Some(text) = node_text(child, self.bytes)
+                            && !text.contains('.')
+                        {
+                            out.push(text.to_owned());
+                        }
+                    } else {
+                        self.collect_python_bound_names(*child, out);
+                    }
+                }
+            }
+            "type_alias_statement" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    self.collect_pattern_names(left, out);
                 }
             }
             "call" => {

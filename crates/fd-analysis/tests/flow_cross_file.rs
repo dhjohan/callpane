@@ -1244,3 +1244,39 @@ fn a_submodule_file_alone_is_not_star_bound_without_all() {
     assert_eq!(resolved.level, TruthLevel::Unresolved);
     assert!(resolved.candidates.is_empty(), "{resolved:?}");
 }
+
+#[test]
+fn an_alias_bound_after_a_rebinding_never_claims_the_stale_def_e2e() {
+    let m = unchanged(
+        RevisionSide::New,
+        "m.py",
+        "def f():\n    return 1\n\nf = 42\n\ng = f\n",
+    );
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from m import g\ndef caller():\n    g()\n",
+    );
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), m]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "g");
+    assert_eq!(resolved.level, TruthLevel::Unresolved);
+    assert!(resolved.candidates.is_empty(), "{resolved:?}");
+}
+
+#[test]
+fn a_star_import_after_a_subscript_rebinding_is_unresolved_e2e() {
+    let b = unchanged(
+        RevisionSide::New,
+        "b.py",
+        "def f():\n    return 1\n\ndef g():\n    return 2\n\n__all__ = ['f', 'g']\n__all__[1] = 'h'\n",
+    );
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from b import *\ndef caller():\n    g()\n",
+    );
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), b]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "g");
+    assert_eq!(resolved.level, TruthLevel::Unresolved);
+    assert!(resolved.candidates.is_empty(), "{resolved:?}");
+}
