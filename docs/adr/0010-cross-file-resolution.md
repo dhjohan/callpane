@@ -47,7 +47,10 @@ contract changes.
 ### TypeScript/JavaScript import and export rules
 
 Supported sources are `.ts`, `.tsx`, `.js`, `.jsx`, `.mts`, `.cts`, `.mjs`,
-and `.cjs`. Resolution is relative-only in this slice:
+and `.cjs`. Extraction records ES module import/export syntax; CommonJS
+`require` and `module.exports`, as well as TypeScript `import = require(...)`
+and `export =`, produce no callable edge in this slice. Resolution is
+relative-only in this slice:
 
 - `./mod` and `../mod` resolve relative to the importing file's canonical
   directory.
@@ -66,8 +69,14 @@ Extraction records, per file-revision:
   specifier text for the resolver.
 - exports: local named exports (direct declarations, export lists, re-export
   lists from another module, star re-exports), default exports, and exported
-  function-valued `const`/`let` bindings. A callable's identity stays its
-  `NodeId`.
+  function-valued `const`/`let`/`var` bindings when the initializer is
+  directly a callable expression, optionally wrapped in parentheses, `as`, or
+  `satisfies`. Conditional callable expressions are not exported edges. A
+  callable's identity stays its `NodeId`.
+
+`export * as ns from "..."` creates a namespace binding rather than an
+individual callable candidate and is deliberately not recorded as a
+callable export edge.
 
 Type-only imports and exports (`import type`, inline `type` specifiers, and
 `export type`) bind types rather than callables and produce no import or

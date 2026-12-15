@@ -31,6 +31,19 @@ fn callable_id(result: &fd_flow::RevisionAnalysisResult, name: &str) -> NodeId {
         .clone()
 }
 
+fn callable_at(result: &fd_flow::RevisionAnalysisResult, src: &str, needle: &str) -> NodeId {
+    let start = src
+        .find(needle)
+        .unwrap_or_else(|| panic!("fixture must contain {needle:?}"));
+    result
+        .callables
+        .iter()
+        .find(|callable| callable.id.byte_range.start == start)
+        .unwrap_or_else(|| panic!("callable at {needle:?} must be extracted: {result:?}"))
+        .id
+        .clone()
+}
+
 #[test]
 fn extracts_named_default_namespace_and_side_effect_imports() {
     let result = analyze(&ts_input(
@@ -74,64 +87,42 @@ fn extracts_named_default_namespace_and_side_effect_imports() {
 
 #[test]
 fn extracts_local_named_default_and_function_value_exports() {
-    let result = analyze(&ts_input(
-        "src/exports.ts",
-        concat!(
-            "export function named() { return 1; }\n",
-            "export const arrow = () => 2;\n",
-            "const listed = () => 3;\n",
-            "export { listed as alias };\n",
-            "export function* generated() { yield 1; }\n",
-            "export default function chosen() { return chosenLeftUndisturbed(); }\n",
-            "function chosenLeftUndisturbed() { return 0; }\n",
-        ),
-    ))
-    .expect("fixture must analyze");
-
-    let named = callable_id(&result, "named");
-    // const arrow callables have no name field; find their ids by excluded names
-    // through the export bindings themselves below.
-    let listed = result
-        .callables
-        .iter()
-        .filter(|callable| callable.name.is_none())
-        .map(|callable| callable.id.clone())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        listed.len(),
-        2,
-        "arrow const and listed const are anonymous callables"
+    let src = concat!(
+        "export function named() { return 1; }\n",
+        "export const arrow = () => 2;\n",
+        "const listed = () => 3;\n",
+        "export { listed as alias };\n",
+        "export function* generated() { yield 1; }\n",
+        "export default function chosen() { return chosenLeftUndisturbed(); }\n",
+        "function chosenLeftUndisturbed() { return 0; }\n",
     );
-    let generated = callable_id(&result, "generated");
-    let chosen = callable_id(&result, "chosen");
+    let result = analyze(&ts_input("src/exports.ts", src)).expect("fixture must analyze");
 
-    assert!(result.exports.contains(&ExportBinding::Local {
-        exported_name: "named".to_owned(),
-        callable: named,
-    }));
-    assert!(result.exports.contains(&ExportBinding::Local {
-        exported_name: "generated".to_owned(),
-        callable: generated,
-    }));
-    assert!(result.exports.contains(&ExportBinding::Local {
-        exported_name: "default".to_owned(),
-        callable: chosen,
-    }));
-    let local_names: Vec<&ExportBinding> = result
-        .exports
-        .iter()
-        .filter(|binding| matches!(binding, ExportBinding::Local { .. }))
-        .collect();
-    assert!(local_names.iter().any(|binding| matches!(
-        binding,
-        ExportBinding::Local { exported_name, callable }
-            if exported_name == "arrow" && listed.contains(callable)
-    )));
-    assert!(local_names.iter().any(|binding| matches!(
-        binding,
-        ExportBinding::Local { exported_name, callable }
-            if exported_name == "alias" && listed.contains(callable)
-    )));
+    assert_eq!(
+        result.exports,
+        vec![
+            ExportBinding::Local {
+                exported_name: "named".to_owned(),
+                callable: callable_id(&result, "named"),
+            },
+            ExportBinding::Local {
+                exported_name: "arrow".to_owned(),
+                callable: callable_at(&result, src, "() => 2"),
+            },
+            ExportBinding::Local {
+                exported_name: "alias".to_owned(),
+                callable: callable_at(&result, src, "() => 3"),
+            },
+            ExportBinding::Local {
+                exported_name: "generated".to_owned(),
+                callable: callable_id(&result, "generated"),
+            },
+            ExportBinding::Local {
+                exported_name: "default".to_owned(),
+                callable: callable_id(&result, "chosen"),
+            },
+        ]
+    );
 }
 
 #[test]
@@ -192,10 +183,19 @@ fn extracts_default_anonymous_and_identifier_exports() {
     ))
     .expect("fixture must analyze");
     let chosen = callable_id(&named, "chosen");
-    assert!(named.exports.contains(&ExportBinding::Local {
-        exported_name: "default".to_owned(),
-        callable: chosen,
-    }));
+    assert_eq!(
+        named.exports,
+        vec![
+            ExportBinding::Local {
+                exported_name: "chosen".to_owned(),
+                callable: chosen.clone(),
+            },
+            ExportBinding::Local {
+                exported_name: "default".to_owned(),
+                callable: chosen,
+            },
+        ]
+    );
 }
 
 #[test]
@@ -218,22 +218,22 @@ fn escaped_specifiers_produce_no_import_edge() {
 
     let escaped_reexport = analyze(&ts_input(
         "src/escaped-export.ts",
-        "export { h } from \"./h\\u0069\";\nexport function local() { return 1; }\n",
+        concat!(
+            "export { h } from \"./h\\u0069\";\n",
+            "function h() { return 1; }\n",
+            "export function local() { return 2; }\n",
+        ),
     ))
     .expect("fixture must analyze");
-    assert!(
-        !escaped_reexport
-            .exports
-            .iter()
-            .any(|binding| matches!(binding, ExportBinding::ReExport { .. })),
+    assert_eq!(
+        escaped_reexport.exports,
+        vec![ExportBinding::Local {
+            exported_name: "local".to_owned(),
+            callable: callable_id(&escaped_reexport, "local"),
+        }],
         "an escaped re-export source must not be reinterpreted as a local export: {:?}",
         escaped_reexport.exports
     );
-    let local = callable_id(&escaped_reexport, "local");
-    assert!(escaped_reexport.exports.contains(&ExportBinding::Local {
-        exported_name: "local".to_owned(),
-        callable: local,
-    }));
 }
 
 #[test]
@@ -297,6 +297,86 @@ fn type_only_imports_and_exports_are_not_callable_edges() {
             source_name: "u".to_owned(),
         }]
     );
+}
+
+#[test]
+fn export_lists_resolve_only_module_scope_bindings() {
+    let src = concat!(
+        "const listed = () => 3;\n",
+        "export { listed as alias };\n",
+        "function outer() { function listed() { return 4; } return listed(); }\n",
+        "class C { listed() { return 5; } }\n",
+        "const obj = { listed() { return 6; } };\n",
+    );
+    let result = analyze(&ts_input("src/scope.ts", src)).expect("fixture must analyze");
+
+    assert_eq!(
+        result.exports,
+        vec![ExportBinding::Local {
+            exported_name: "alias".to_owned(),
+            callable: callable_at(&result, src, "() => 3"),
+        }],
+        "only the module-scope listed binding may be exported"
+    );
+}
+
+#[test]
+fn a_method_name_alone_is_not_a_module_export() {
+    let result = analyze(&ts_input(
+        "src/method.ts",
+        "class C { m() { return 1; } }\nexport { m };\n",
+    ))
+    .expect("fixture must analyze");
+
+    assert_eq!(result.exports, Vec::<ExportBinding>::new());
+}
+
+#[test]
+fn nested_import_and_export_statements_are_not_file_level_edges() {
+    let result = analyze(&ts_input(
+        "src/nested.ts",
+        concat!(
+            "namespace N { export function f() { return 1; } export const g = () => 2; }\n",
+            "declare module \"x\" { export function h() { return 3; } }\n",
+            "function outer() { import { i } from \"./i\"; return i; }\n",
+            "export { f, g, h };\n",
+            "export default f;\n",
+        ),
+    ))
+    .expect("fixture must analyze");
+
+    assert_eq!(result.imports, Vec::<ImportBinding>::new());
+    assert_eq!(result.exports, Vec::<ExportBinding>::new());
+}
+
+#[test]
+fn duplicate_local_exports_are_deduplicated() {
+    let result = analyze(&ts_input(
+        "src/duplicate.ts",
+        "export function f() { return 1; }\nexport { f };\n",
+    ))
+    .expect("fixture must analyze");
+
+    assert_eq!(
+        result.exports,
+        vec![ExportBinding::Local {
+            exported_name: "f".to_owned(),
+            callable: callable_id(&result, "f"),
+        }]
+    );
+}
+
+#[test]
+fn suppressed_inputs_extract_no_import_or_export_metadata() {
+    let mut input = ts_input(
+        "src/suppressed.ts",
+        "import { g } from \"./g\";\nexport function h() { return g(); }\n",
+    );
+    input.suppression = Some(fd_core::RevisionSuppression::Binary);
+    let result = analyze(&input).expect("fixture must analyze");
+
+    assert!(result.imports.is_empty());
+    assert!(result.exports.is_empty());
 }
 
 #[test]

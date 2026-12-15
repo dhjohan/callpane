@@ -432,11 +432,11 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
         callsites: Vec::new(),
         imports: Vec::new(),
         pending_exports: Vec::new(),
-        const_bindings: Vec::new(),
+        module_bindings: Vec::new(),
         ordinals: BTreeMap::new(),
         depth_limited: false,
     };
-    extractor.visit(root, 0);
+    extractor.visit(root, 0, false, false);
     let module = extractor.module_callable(root);
     let parse_status = if root.has_error() || extractor.depth_limited {
         ParseStatus::PartialParse
@@ -451,7 +451,7 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
     let exports = finalize_exports(
         extractor.pending_exports,
         &callables,
-        &extractor.const_bindings,
+        &extractor.module_bindings,
     );
     Ok(RevisionAnalysisResult {
         parse_status,
@@ -799,9 +799,14 @@ fn find_callable_expression(node: tree_sitter::Node<'_>) -> Option<std::ops::Ran
 fn finalize_exports(
     pending_exports: Vec<PendingExport>,
     callables: &[Callable],
-    const_bindings: &[(String, std::ops::Range<usize>)],
+    module_bindings: &[(String, std::ops::Range<usize>)],
 ) -> Vec<ExportBinding> {
-    let mut exports = Vec::new();
+    let mut exports: Vec<ExportBinding> = Vec::new();
+    let push_export = |exports: &mut Vec<ExportBinding>, binding: ExportBinding| {
+        if !exports.contains(&binding) {
+            exports.push(binding);
+        }
+    };
     for pending in pending_exports {
         match pending {
             PendingExport::LocalRange {
@@ -812,24 +817,23 @@ fn finalize_exports(
                     .iter()
                     .filter(|callable| callable.id.byte_range == range)
                 {
-                    exports.push(ExportBinding::Local {
+                    let binding = ExportBinding::Local {
                         exported_name: exported_name.clone(),
                         callable: callable.id.clone(),
-                    });
+                    };
+                    push_export(&mut exports, binding);
                 }
             }
             PendingExport::LocalName {
                 exported_name,
                 local_name,
             } => {
+                // Resolve through the module-scope binding table by range
+                // only. Matching by callable name would also claim nested
+                // functions and methods with the same name, which are not
+                // module exports.
                 let mut ids = BTreeSet::new();
-                for callable in callables
-                    .iter()
-                    .filter(|callable| callable.name.as_deref() == Some(local_name.as_str()))
-                {
-                    ids.insert(callable.id.clone());
-                }
-                for (name, range) in const_bindings {
+                for (name, range) in module_bindings {
                     if name == &local_name {
                         for callable in callables
                             .iter()
@@ -840,23 +844,28 @@ fn finalize_exports(
                     }
                 }
                 for callable in ids {
-                    exports.push(ExportBinding::Local {
+                    let binding = ExportBinding::Local {
                         exported_name: exported_name.clone(),
                         callable,
-                    });
+                    };
+                    push_export(&mut exports, binding);
                 }
             }
             PendingExport::ReExport {
                 module,
                 exported_name,
                 source_name,
-            } => exports.push(ExportBinding::ReExport {
-                module,
-                exported_name,
-                source_name,
-            }),
+            } => {
+                let binding = ExportBinding::ReExport {
+                    module,
+                    exported_name,
+                    source_name,
+                };
+                push_export(&mut exports, binding);
+            }
             PendingExport::StarReExport { module } => {
-                exports.push(ExportBinding::StarReExport { module });
+                let binding = ExportBinding::StarReExport { module };
+                push_export(&mut exports, binding);
             }
         }
     }
@@ -874,13 +883,19 @@ struct Extractor<'a> {
     callsites: Vec<CallSite>,
     imports: Vec<ImportBinding>,
     pending_exports: Vec<PendingExport>,
-    const_bindings: Vec<(String, std::ops::Range<usize>)>,
+    module_bindings: Vec<(String, std::ops::Range<usize>)>,
     ordinals: BTreeMap<(NodeKind, usize, usize), u32>,
     depth_limited: bool,
 }
 
 impl Extractor<'_> {
-    fn visit(&mut self, node: tree_sitter::Node<'_>, depth: usize) {
+    fn visit(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+        depth: usize,
+        parent_is_program: bool,
+        parent_is_top_level_export: bool,
+    ) {
         // ERROR/MISSING subtrees of a partial parse are skipped entirely.
         if node.is_error() || node.is_missing() {
             return;
@@ -890,20 +905,46 @@ impl Extractor<'_> {
             return;
         }
         match self.family {
-            Family::Ts => self.visit_ts(node),
+            Family::Ts => self.visit_ts(node, parent_is_program, parent_is_top_level_export),
             Family::Python => self.visit_python(node),
             Family::Rust => self.visit_rust(node),
             Family::Go => self.visit_go(node),
         }
+        // Thread ancestry through the recursion instead of calling
+        // `node.parent()` per node: on comment-heavy files tree-sitter's
+        // parent lookup is not O(1), which made extraction quadratic.
+        let child_parent_is_program = node.kind() == "program";
+        let child_parent_is_top_level_export =
+            node.kind() == "export_statement" && parent_is_program;
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
-            self.visit(child, depth + 1);
+            self.visit(
+                child,
+                depth + 1,
+                child_parent_is_program,
+                child_parent_is_top_level_export,
+            );
         }
     }
 
     /// TS/JSX/JS node kinds.
-    fn visit_ts(&mut self, node: tree_sitter::Node<'_>) {
-        self.record_ts_statement(node);
+    fn visit_ts(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+        parent_is_program: bool,
+        parent_is_top_level_export: bool,
+    ) {
+        if matches!(
+            node.kind(),
+            "import_statement"
+                | "export_statement"
+                | "function_declaration"
+                | "generator_function_declaration"
+                | "lexical_declaration"
+                | "variable_declaration"
+        ) {
+            self.record_ts_statement(node, parent_is_program, parent_is_top_level_export);
+        }
         match node.kind() {
             "function_declaration" => self.push_callable(node, CallableKind::Function),
             "generator_function_declaration" => self.push_callable(node, CallableKind::Generator),
@@ -932,19 +973,40 @@ impl Extractor<'_> {
 
     /// Record TypeScript/JavaScript import/export binding metadata without
     /// changing call/callable extraction.
-    fn record_ts_statement(&mut self, node: tree_sitter::Node<'_>) {
+    fn record_ts_statement(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+        parent_is_program: bool,
+        parent_is_top_level_export: bool,
+    ) {
+        // A declaration directly under a top-level export statement is
+        // module-scope; one under a nested export statement is not, even
+        // though its immediate parent is also an export statement.
+        let module_scope = parent_is_program || parent_is_top_level_export;
         match node.kind() {
-            "import_statement" => self.extract_ts_import(node),
-            "export_statement" => self.extract_ts_export(node),
+            // Import/export statements are module-level declarations; a
+            // grammar-recovered or ambient-module nested statement is not a
+            // file-level edge.
+            "import_statement" if parent_is_program => {
+                self.extract_ts_import(node);
+            }
+            "export_statement" if parent_is_program => {
+                self.extract_ts_export(node);
+            }
+            "function_declaration" | "generator_function_declaration" if module_scope => {
+                if let Some(name_node) = node.child_by_field_name("name")
+                    && let Some(local_name) = ts_symbol_text(name_node, self.bytes)
+                {
+                    self.module_bindings
+                        .push((local_name, node.start_byte()..node.end_byte()));
+                }
+            }
             "lexical_declaration" | "variable_declaration" => {
                 // Only module-scope bindings can be exported by name; a nested
                 // declaration with the same name is a different binding.
-                let top_level = node
-                    .parent()
-                    .is_some_and(|parent| matches!(parent.kind(), "program" | "export_statement"));
-                if top_level {
+                if module_scope {
                     let bindings = self.callable_declarators(node);
-                    self.const_bindings.extend(bindings);
+                    self.module_bindings.extend(bindings);
                 }
             }
             _ => {}
