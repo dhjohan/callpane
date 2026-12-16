@@ -1146,6 +1146,37 @@ fn a_python_importer_uses_only_the_last_binding_of_a_name() {
 }
 
 #[test]
+fn an_unsearchable_nested_star_never_becomes_complete_empty() {
+    // b has no `__all__` and only an unsearchable star source, so whether it
+    // binds `f` is unknowable: the lookup must stay incomplete, never turn
+    // into a complete "b exports nothing".
+    let b = unchanged(RevisionSide::New, "b.py", "from missing import *\n");
+    let barrel = unchanged(RevisionSide::New, "barrel.py", "from b import *\n");
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "def f():\n    return 2\nfrom barrel import f\nf()\n",
+    );
+    let local = callable_named(&a, "f");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), barrel, b]);
+    let star = graph.resolve_star_import(b"b.py", "f");
+    assert!(
+        !star.complete,
+        "an unsearchable star source is not complete: {star:?}"
+    );
+    let imported = graph.resolve_python_import(b"a.py", "barrel", "f");
+    assert!(
+        !imported.complete,
+        "incompleteness must propagate through the barrel: {imported:?}"
+    );
+    // The module-level `f` was rebound by the import, so the earlier local
+    // definition is shadowed and must never be claimed as the callee.
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::Unresolved, "{resolved:?}");
+    assert_eq!(resolved.candidates, vec![local], "{resolved:?}");
+}
+
+#[test]
 fn python_member_calls_stay_receiver_untyped_and_plain_imports_poison() {
     let a = unchanged(RevisionSide::New, "a.py", "import b\ndef f():\n    b.g()\n");
     let b = unchanged(RevisionSide::New, "b.py", "def g():\n    return 1\n");
