@@ -2063,6 +2063,32 @@ impl Extractor<'_> {
         }
     }
 
+    /// Collect the nested targets of a chained assignment (`a = b = value`,
+    /// or a pattern outer target `(a, b) = f = value`) into `targets`, and
+    /// return the terminal value node. Every nested identifier target is a
+    /// rebinding, whichever outer-target shape the chain starts from.
+    fn collect_chained_assignment_targets<'tree>(
+        &mut self,
+        node: tree_sitter::Node<'tree>,
+        targets: &mut Vec<String>,
+    ) -> Option<tree_sitter::Node<'tree>> {
+        let mut value = node.child_by_field_name("right");
+        while let Some(current) = value {
+            if current.kind() != "assignment" {
+                break;
+            }
+            if let Some(inner_left) = current.child_by_field_name("left") {
+                if self.subtree_has_all_subscript(inner_left) {
+                    self.mark_all_unresolved();
+                    self.record_python_opaque("__all__".to_owned());
+                }
+                self.collect_pattern_names(inner_left, targets);
+            }
+            value = current.child_by_field_name("right");
+        }
+        value
+    }
+
     fn record_python_assignment(&mut self, node: tree_sitter::Node<'_>) {
         let Some(mut left) = node.child_by_field_name("left") else {
             return;
@@ -2078,6 +2104,18 @@ impl Extractor<'_> {
                 }
             }
             self.scan_rhs_walrus(node);
+            let mut chained_targets = Vec::new();
+            if let Some(terminal) =
+                self.collect_chained_assignment_targets(node, &mut chained_targets)
+            {
+                for target in chained_targets {
+                    if target == "__all__" {
+                        self.mark_all_unresolved();
+                    } else {
+                        self.record_python_value_binding(target, terminal);
+                    }
+                }
+            }
             return;
         }
         while left.kind() == "parenthesized_expression"
@@ -2093,6 +2131,18 @@ impl Extractor<'_> {
             self.mark_all_unresolved();
             self.record_python_opaque("__all__".to_owned());
             self.scan_rhs_walrus(node);
+            let mut chained_targets = Vec::new();
+            if let Some(terminal) =
+                self.collect_chained_assignment_targets(node, &mut chained_targets)
+            {
+                for target in chained_targets {
+                    if target == "__all__" {
+                        self.mark_all_unresolved();
+                    } else {
+                        self.record_python_value_binding(target, terminal);
+                    }
+                }
+            }
             return;
         }
         if left.kind() == "identifier" {
@@ -2113,24 +2163,23 @@ impl Extractor<'_> {
                     }
                 }
                 self.record_python_opaque(name);
+                let mut chained_targets = Vec::new();
+                if let Some(terminal) =
+                    self.collect_chained_assignment_targets(node, &mut chained_targets)
+                {
+                    for target in chained_targets {
+                        if target == "__all__" {
+                            self.mark_all_unresolved();
+                        } else {
+                            self.record_python_value_binding(target, terminal);
+                        }
+                    }
+                }
                 return;
             }
             // Chained assignment `a = b = value`: collect every target.
             let mut targets = vec![name];
-            let mut value = node.child_by_field_name("right");
-            while let Some(current) = value {
-                if current.kind() != "assignment" {
-                    break;
-                }
-                if let Some(inner_left) = current.child_by_field_name("left") {
-                    if self.subtree_has_all_subscript(inner_left) {
-                        self.mark_all_unresolved();
-                        self.record_python_opaque("__all__".to_owned());
-                    }
-                    self.collect_pattern_names(inner_left, &mut targets);
-                }
-                value = current.child_by_field_name("right");
-            }
+            let value = self.collect_chained_assignment_targets(node, &mut targets);
             let Some(value) = value else {
                 // A bare annotation (`x: int`) binds nothing at runtime.
                 if node.child_by_field_name("type").is_some() {
@@ -2180,27 +2229,18 @@ impl Extractor<'_> {
             }
         }
         // A chained assignment whose OUTER target is a pattern still has
-        // nested identifier targets (`(a, b) = f = (1, 2)`); each one rebinds.
-        let mut chained = node.child_by_field_name("right");
-        while let Some(current) = chained {
-            if current.kind() != "assignment" {
-                break;
-            }
-            if let Some(inner_left) = current.child_by_field_name("left") {
-                if self.subtree_has_all_subscript(inner_left) {
+        // nested identifier targets (`(a, b) = f = (1, 2)`); each one rebinds
+        // with value-binding semantics (a lambda/alias value stays callable).
+        let mut chained_targets = Vec::new();
+        if let Some(terminal) = self.collect_chained_assignment_targets(node, &mut chained_targets)
+        {
+            for target in chained_targets {
+                if target == "__all__" {
                     self.mark_all_unresolved();
-                    self.record_python_opaque("__all__".to_owned());
-                }
-                let mut names = Vec::new();
-                self.collect_pattern_names(inner_left, &mut names);
-                for name in names {
-                    if name == "__all__" {
-                        self.mark_all_unresolved();
-                    }
-                    self.record_python_opaque(name);
+                } else {
+                    self.record_python_value_binding(target, terminal);
                 }
             }
-            chained = current.child_by_field_name("right");
         }
     }
 
@@ -2538,8 +2578,8 @@ impl Extractor<'_> {
                     && !out.iter().any(|existing| existing == "__all__")
                 {
                     out.push("__all__".to_owned());
-                    return;
                 }
+                // Arguments can still bind names (`__all__.append((f := 42))`).
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
                     self.collect_walrus_names(child, out);

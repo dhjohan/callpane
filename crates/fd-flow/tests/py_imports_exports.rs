@@ -254,6 +254,17 @@ fn assert_chain_lambda_defaults_and_mutation_arguments_all_rebind() {
         positions("__all__ = ['g']\n__all__.append((f := 42))\n", "f"),
         vec!["opaque"]
     );
+
+    // A lambda in a chained pattern-tail position stays a callable binding.
+    assert_eq!(positions("(a, b) = f = lambda: 1\n", "f"), vec!["local"]);
+    // Chained targets are recorded from special outer-target positions too.
+    assert_eq!(positions("__all__ = f = ['g']\n", "f"), vec!["opaque"]);
+    assert_eq!(positions("__all__[0] = f = 'g'\n", "f"), vec!["opaque"]);
+    // A walrus argument to an `__all__` mutation inside `assert` binds too.
+    assert_eq!(
+        positions("assert __all__.append((f := 42))\n", "f"),
+        vec!["opaque"]
+    );
 }
 
 #[test]
