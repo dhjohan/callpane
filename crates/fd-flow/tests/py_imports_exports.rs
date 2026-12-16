@@ -206,6 +206,68 @@ fn a_later_non_callable_rebinding_shadows_an_earlier_function() {
 }
 
 #[test]
+fn assert_chain_lambda_defaults_and_mutation_arguments_all_rebind() {
+    // Ordered binding events for one name: "local" for a def, "opaque" for a
+    // non-callable rebinding.
+    let positions = |src: &str, name: &str| -> Vec<String> {
+        let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+        result
+            .exports
+            .iter()
+            .filter_map(|edge| match edge {
+                ExportBinding::Local { exported_name, .. } if exported_name == name => {
+                    Some("local".to_owned())
+                }
+                ExportBinding::Opaque { exported_name } if exported_name == name => {
+                    Some("opaque".to_owned())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 3a: a walrus inside `assert` rebinds the name after the def.
+    assert_eq!(
+        positions("def f():\n    return 1\nassert (f := 42)\n", "f"),
+        vec!["local", "opaque"]
+    );
+    // 3a: `assert` can also mutate `__all__`.
+    let assert_all = analyze(&py_input(
+        "src/main.py",
+        "__all__ = ['f']\nassert __all__.pop()\n",
+    ))
+    .expect("fixture must analyze");
+    assert!(assert_all.all_export_unresolved, "{assert_all:?}");
+
+    // 3b: a nested identifier target of a chained assignment rebinds even
+    // when the OUTER target is a pattern.
+    assert_eq!(positions("(a, b) = f = (1, 2)\n", "f"), vec!["opaque"]);
+
+    // 3c: a lambda default is evaluated in the enclosing scope.
+    assert_eq!(
+        positions("g = lambda x=(f := 42): x\n", "f"),
+        vec!["opaque"]
+    );
+
+    // 3d: a walrus argument to an `__all__` mutation binds a module name.
+    assert_eq!(
+        positions("__all__ = ['g']\n__all__.append((f := 42))\n", "f"),
+        vec!["opaque"]
+    );
+
+    // A lambda in a chained pattern-tail position stays a callable binding.
+    assert_eq!(positions("(a, b) = f = lambda: 1\n", "f"), vec!["local"]);
+    // Chained targets are recorded from special outer-target positions too.
+    assert_eq!(positions("__all__ = f = ['g']\n", "f"), vec!["opaque"]);
+    assert_eq!(positions("__all__[0] = f = 'g'\n", "f"), vec!["opaque"]);
+    // A walrus argument to an `__all__` mutation inside `assert` binds too.
+    assert_eq!(
+        positions("assert __all__.append((f := 42))\n", "f"),
+        vec!["opaque"]
+    );
+}
+
+#[test]
 fn literal_all_is_recorded_and_nonliteral_all_is_unresolved() {
     let literal = analyze(&py_input(
         "src/main.py",
