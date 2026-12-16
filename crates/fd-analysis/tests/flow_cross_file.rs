@@ -1177,6 +1177,69 @@ fn an_unsearchable_nested_star_never_becomes_complete_empty() {
 }
 
 #[test]
+fn a_later_import_shadows_an_earlier_local_definition() {
+    // The import's target is non-callable: the shadowed local def must not
+    // be claimed.
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "def f():\n    return 1\nfrom c import f\ndef caller():\n    f()\n",
+    );
+    let c = unchanged(RevisionSide::New, "c.py", "f = 42\n");
+    let local = callable_named(&a, "f");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), c]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::Unresolved, "{resolved:?}");
+    assert!(
+        !resolved.candidates.contains(&local),
+        "the shadowed local def must never be a candidate: {resolved:?}"
+    );
+
+    // The import's target is callable: it is the ONLY candidate.
+    let a2 = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "def f():\n    return 1\nfrom b import f\ndef caller():\n    f()\n",
+    );
+    let b2 = unchanged(RevisionSide::New, "b.py", "def f():\n    return 2\n");
+    let b2_f = callable_named(&b2, "f");
+    let graph2 = graph_of(RevisionSide::New, vec![a2.clone(), b2]);
+    let resolved2 = site_by_callee(&a2, &resolve_file_with_graph(&a2, &graph2), "f");
+    assert_eq!(resolved2.level, TruthLevel::PossibleCall, "{resolved2:?}");
+    assert_eq!(resolved2.callee, Some(b2_f), "{resolved2:?}");
+}
+
+#[test]
+fn the_last_of_repeated_local_definitions_wins() {
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "def f():\n    return 1\ndef f():\n    return 2\ndef caller():\n    f()\n",
+    );
+    let mut ids: Vec<NodeId> = a
+        .callables
+        .iter()
+        .filter(|callable| callable.name.as_deref() == Some("f"))
+        .map(|callable| callable.id.clone())
+        .collect();
+    ids.sort();
+    assert_eq!(
+        ids.len(),
+        2,
+        "fixture has two definitions: {:?}",
+        a.callables
+    );
+    let graph = graph_of(RevisionSide::New, vec![a.clone()]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::PossibleCall, "{resolved:?}");
+    assert_eq!(resolved.callee, Some(ids[1].clone()), "{resolved:?}");
+    assert!(
+        !resolved.candidates.contains(&ids[0]),
+        "the earlier definition is shadowed: {resolved:?}"
+    );
+}
+
+#[test]
 fn python_member_calls_stay_receiver_untyped_and_plain_imports_poison() {
     let a = unchanged(RevisionSide::New, "a.py", "import b\ndef f():\n    b.g()\n");
     let b = unchanged(RevisionSide::New, "b.py", "def g():\n    return 1\n");

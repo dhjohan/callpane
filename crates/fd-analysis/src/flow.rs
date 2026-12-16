@@ -327,8 +327,9 @@ enum PythonLastBinding<'a> {
         module: &'a str,
         source_name: &'a str,
     },
-    /// A local definition (already among the same-file callables).
-    Local,
+    /// A local definition: exactly this callable (an earlier same-named
+    /// definition is shadowed and must not remain a candidate).
+    Local(&'a NodeId),
 }
 
 /// Resolve one call site against its own file plus, for direct calls, the
@@ -387,8 +388,11 @@ fn resolve_site_with_graph(
         let mut stars_after_last: usize = 0;
         for binding in &result.exports {
             match binding {
-                ExportBinding::Local { exported_name, .. } if exported_name == name => {
-                    last = Some(PythonLastBinding::Local);
+                ExportBinding::Local {
+                    exported_name,
+                    callable,
+                } if exported_name == name => {
+                    last = Some(PythonLastBinding::Local(callable));
                     stars_after_last = 0;
                 }
                 ExportBinding::ReExport {
@@ -427,13 +431,24 @@ fn resolve_site_with_graph(
                 Some(graph) => {
                     let lookup =
                         graph.resolve_python_import(&result.module.id.path, module, source_name);
-                    candidates.extend(lookup.candidates);
                     complete = complete && lookup.complete;
+                    if lookup.complete {
+                        // A decisive, fully searched import shadows every
+                        // earlier same-file definition: replace, never extend.
+                        candidates.clear();
+                    }
+                    // An incomplete import keeps the known local candidates
+                    // for reporting but stays Unresolved (ADR 0010).
+                    candidates.extend(lookup.candidates);
                 }
                 None => complete = false,
             },
-            // The local definition is already among the same-file candidates.
-            Some(PythonLastBinding::Local) => {}
+            Some(PythonLastBinding::Local(callable)) => {
+                // Only the LAST definition is reachable; earlier same-named
+                // definitions are shadowed.
+                candidates.clear();
+                candidates.insert(callable.clone());
+            }
             None => {
                 // No explicit binding of the name: only star imports can
                 // provide it.
