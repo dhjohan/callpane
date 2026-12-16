@@ -77,7 +77,9 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use fd_flow::{CallKind, Callable, CallableKind, ImportBinding, NodeId, RevisionSide};
+use fd_flow::{
+    CallKind, Callable, CallableKind, ExportBinding, ImportBinding, NodeId, RevisionSide,
+};
 
 use crate::module_graph::{ModuleGraph, SpecTarget};
 
@@ -314,6 +316,21 @@ fn resolve_site(site: &fd_flow::CallSite, caller: NodeId, callables: &[Callable]
     outcome_from_candidates(site, caller, candidates, true)
 }
 
+/// The decisive module-level binding of a name in a Python importer, in
+/// source order: the last one wins, exactly as CPython executes the module.
+enum PythonLastBinding<'a> {
+    /// A non-callable rebinding (assignment, class, plain import, conditional
+    /// import, ...): the name no longer reaches an earlier callable provider.
+    Opaque,
+    /// A from-import: the name reaches whatever the target module exports.
+    Import {
+        module: &'a str,
+        source_name: &'a str,
+    },
+    /// A local definition (already among the same-file callables).
+    Local,
+}
+
 /// Resolve one call site against its own file plus, for direct calls, the
 /// imported candidates of a same-side module graph. Boundary precedence
 /// and anonymous handling are identical to [`resolve_site`].
@@ -352,34 +369,75 @@ fn resolve_site_with_graph(
     if crate::module_graph::is_python_module_path(&result.module.id.path)
         && site.kind == CallKind::Direct
     {
-        // Python (S11C): from-imports resolve through the package/module
-        // lookup; star imports bind whatever `__all__`/public names the
-        // target exports. Plain `import mod` binds a module under `name`:
-        // a direct call to it can never be a plain callable, so it poisons
-        // uniqueness like any unsearchable binding. Member calls
-        // (`mod.g()`) already returned ReceiverUntyped above. A conditional
-        // star import in this module may bind any name, so it poisons
-        // every direct call likewise.
+        // Python executes a module top to bottom, so a call reaches the LAST
+        // binding of its callee, never an earlier shadowed one. Unioning every
+        // import of the name claimed shadowed imports, ignored a later
+        // non-callable rebinding, and missed conditional imports (recorded as
+        // occupancy only, never in `imports`). `result.exports` is the ordered
+        // binding log -- imports record `ReExport`, rebindings `Opaque`,
+        // definitions `Local`, stars `StarReExport` -- so resolve against it.
+        // Member calls (`mod.g()`) already returned ReceiverUntyped above, and
+        // a conditional star in this module may bind any name, so it poisons
+        // every direct call.
         if result.unresolved_star_export {
             complete = false;
         }
-        for import in &result.imports {
-            match import {
-                ImportBinding::Named {
+        let mut last: Option<PythonLastBinding<'_>> = None;
+        let mut stars: Vec<&str> = Vec::new();
+        let mut stars_after_last: usize = 0;
+        for binding in &result.exports {
+            match binding {
+                ExportBinding::Local { exported_name, .. } if exported_name == name => {
+                    last = Some(PythonLastBinding::Local);
+                    stars_after_last = 0;
+                }
+                ExportBinding::ReExport {
+                    exported_name,
                     module,
-                    local,
-                    exported,
-                } if local == name => {
-                    let Some(graph) = graph else {
-                        complete = false;
-                        continue;
-                    };
+                    source_name,
+                } if exported_name == name => {
+                    last = Some(PythonLastBinding::Import {
+                        module,
+                        source_name,
+                    });
+                    stars_after_last = 0;
+                }
+                ExportBinding::Opaque { exported_name } if exported_name == name => {
+                    last = Some(PythonLastBinding::Opaque);
+                    stars_after_last = 0;
+                }
+                ExportBinding::StarReExport { module } => {
+                    stars.push(module);
+                    stars_after_last += 1;
+                }
+                _ => {}
+            }
+        }
+        match last {
+            Some(PythonLastBinding::Opaque) => {
+                // A non-callable final binding: never claim an earlier
+                // provider, and never claim uniqueness (a nested scope may
+                // still hold a callable of the same name).
+                complete = false;
+            }
+            Some(PythonLastBinding::Import {
+                module,
+                source_name,
+            }) => match graph {
+                Some(graph) => {
                     let lookup =
-                        graph.resolve_python_import(&result.module.id.path, module, exported);
+                        graph.resolve_python_import(&result.module.id.path, module, source_name);
                     candidates.extend(lookup.candidates);
                     complete = complete && lookup.complete;
                 }
-                ImportBinding::Star { module } => {
+                None => complete = false,
+            },
+            // The local definition is already among the same-file candidates.
+            Some(PythonLastBinding::Local) => {}
+            None => {
+                // No explicit binding of the name: only star imports can
+                // provide it.
+                for module in &stars {
                     let Some(graph) = graph else {
                         complete = false;
                         continue;
@@ -395,14 +453,12 @@ fn resolve_site_with_graph(
                         }
                     }
                 }
-                ImportBinding::Namespace { local, .. } if local == name => {
-                    complete = false;
-                }
-                ImportBinding::Default { local, .. } if local == name => {
-                    complete = false;
-                }
-                _ => {}
             }
+        }
+        if last.is_some() && stars_after_last > 0 {
+            // A star import after the last explicit binding may rebind the
+            // name; keeping the earlier candidate would be a guess.
+            complete = false;
         }
         return outcome_from_candidates(site, caller, candidates.into_iter().collect(), complete);
     }
