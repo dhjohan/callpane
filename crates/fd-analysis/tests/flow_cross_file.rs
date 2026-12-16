@@ -1072,6 +1072,80 @@ fn a_python_class_binding_and_rebinding_shadow_star_candidates() {
 }
 
 #[test]
+fn a_python_importer_uses_only_the_last_binding_of_a_name() {
+    // A later non-callable rebinding shadows an earlier from-import: the
+    // call reaches `42`, never `b.f`.
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from b import f\nf = 42\ndef caller():\n    f()\n",
+    );
+    let b = unchanged(RevisionSide::New, "b.py", "def f():\n    return 1\n");
+    let b_f = callable_named(&b, "f");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), b]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::Unresolved, "{resolved:?}");
+    assert!(
+        !resolved.candidates.contains(&b_f),
+        "a shadowed import must never be a candidate: {resolved:?}"
+    );
+
+    // Competing from-imports: the last one wins, and its target is
+    // non-callable, so the earlier callable import is not claimed.
+    let a2 = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from b import f\nfrom c import f\ndef caller():\n    f()\n",
+    );
+    let b2 = unchanged(RevisionSide::New, "b.py", "def f():\n    return 1\n");
+    let b2_f = callable_named(&b2, "f");
+    let c2 = unchanged(RevisionSide::New, "c.py", "f = 1\n");
+    let graph2 = graph_of(RevisionSide::New, vec![a2.clone(), b2, c2]);
+    let resolved2 = site_by_callee(&a2, &resolve_file_with_graph(&a2, &graph2), "f");
+    assert_eq!(resolved2.level, TruthLevel::Unresolved, "{resolved2:?}");
+    assert!(
+        !resolved2.candidates.contains(&b2_f),
+        "the shadowed first import must not survive the second: {resolved2:?}"
+    );
+
+    // A conditional from-import is a possible rebinding: it is recorded as
+    // occupancy (never in `imports`), and must still poison uniqueness.
+    let a3 = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from b import f\nif x:\n    from c import f\ndef caller():\n    f()\n",
+    );
+    let b3 = unchanged(RevisionSide::New, "b.py", "def f():\n    return 1\n");
+    let b3_f = callable_named(&b3, "f");
+    let graph3 = graph_of(RevisionSide::New, vec![a3.clone(), b3]);
+    let resolved3 = site_by_callee(&a3, &resolve_file_with_graph(&a3, &graph3), "f");
+    assert_eq!(resolved3.level, TruthLevel::Unresolved, "{resolved3:?}");
+    assert!(
+        !resolved3.candidates.contains(&b3_f),
+        "a conditional rebinding must poison the unique import: {resolved3:?}"
+    );
+
+    // A later local definition shadows the import: the call is the local
+    // function, never the imported one.
+    let a4 = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from b import f\ndef f():\n    return 2\ndef caller():\n    f()\n",
+    );
+    let b4 = unchanged(RevisionSide::New, "b.py", "def f():\n    return 1\n");
+    let b4_f = callable_named(&b4, "f");
+    let local4 = callable_named(&a4, "f");
+    let graph4 = graph_of(RevisionSide::New, vec![a4.clone(), b4]);
+    let resolved4 = site_by_callee(&a4, &resolve_file_with_graph(&a4, &graph4), "f");
+    assert_eq!(resolved4.level, TruthLevel::PossibleCall, "{resolved4:?}");
+    assert_eq!(resolved4.callee, Some(local4), "{resolved4:?}");
+    assert!(
+        !resolved4.candidates.contains(&b4_f),
+        "the imported binding is shadowed by the local definition: {resolved4:?}"
+    );
+}
+
+#[test]
 fn python_member_calls_stay_receiver_untyped_and_plain_imports_poison() {
     let a = unchanged(RevisionSide::New, "a.py", "import b\ndef f():\n    b.g()\n");
     let b = unchanged(RevisionSide::New, "b.py", "def g():\n    return 1\n");
