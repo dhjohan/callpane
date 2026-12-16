@@ -845,6 +845,100 @@ fn walrus_in_subscript_targets_rebinds() {
 }
 
 #[test]
+fn definition_time_bindings_inside_compound_statements_rebind() {
+    for src in [
+        // Defaults and decorators of a conditionally-defined function.
+        "def h():\n    return 1\n\nif x:\n    def f(y=(h := 42)):\n        return y\n",
+        "def h():\n    return 1\n\nif x:\n    @deco((h := 42))\n    def f():\n        return 1\n",
+        "def h():\n    return 1\n\ntry:\n    def f(y=(h := 42)):\n        return y\nexcept Exception:\n    pass\n",
+        "def h():\n    return 1\n\nmatch x:\n    case 1:\n        def f(y=(h := 42)):\n            return y\n",
+        "def h():\n    return 1\n\nfor i in xs:\n    def f(y=(h := 42)):\n        return y\n",
+        // Decorated definitions: the decorator binds before the definition.
+        "def h():\n    return 1\n\ntry:\n    @deco((h := 42))\n    def f():\n        return 1\nexcept Exception:\n    pass\n",
+        // Bases and keyword arguments of a conditionally-defined class.
+        "def h():\n    return 1\n\nif x:\n    class K((q := int)):\n        pass\n",
+        "def h():\n    return 1\n\nwith open(f) as fh:\n    def f(y=(h := 42)):\n        return y\n",
+    ] {
+        let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+        assert_eq!(
+            provider_positions(&result, if src.contains("q := int") { "q" } else { "h" }),
+            if src.contains("q := int") {
+                vec!["opaque"]
+            } else {
+                vec!["local", "opaque"]
+            },
+            "{src:?}: {:?}",
+            result.exports
+        );
+    }
+
+    // A decorator that mutates __all__ inside a compound statement poisons it.
+    let all = analyze(&py_input(
+        "src/main.py",
+        "__all__ = ['g']\nif x:\n    @__all__.append((h := 1))\n    def f():\n        pass\n",
+    ))
+    .expect("fixture must analyze");
+    assert!(all.all_export_unresolved, "{all:?}");
+    assert_eq!(provider_positions(&all, "h"), vec!["opaque"]);
+}
+
+#[test]
+fn walrus_scope_boundaries_are_respected() {
+    // A walrus inside a lambda body or a def body binds in that scope,
+    // never at module scope.
+    let def_body = analyze(&py_input("src/main.py", "def f():\n    return (h := 42)\n"))
+        .expect("fixture must analyze");
+    assert_eq!(provider_positions(&def_body, "h"), Vec::<&str>::new());
+    let lambda_body =
+        analyze(&py_input("src/main.py", "g = lambda: (h := 42)\n")).expect("fixture must analyze");
+    assert_eq!(provider_positions(&lambda_body, "h"), Vec::<&str>::new());
+}
+
+#[test]
+fn def_time_walrus_precedes_the_def_name_binding() {
+    // The def-name binding is recorded AFTER the def-time walrus, so the
+    // definition wins as the live provider afterwards.
+    let result = analyze(&py_input(
+        "src/main.py",
+        "def h(h=(h := 42)):\n    return 1\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&result, "h"), vec!["opaque", "local"]);
+}
+
+#[test]
+fn parenthesized_all_receivers_are_seen() {
+    for src in [
+        "__all__ = ['a', 'b']\n(__all__)[0] = 'c'\n",
+        "__all__ = ['a', 'b']\n((__all__))[0] = 'c'\n",
+        "__all__ = ['a', 'b']\ndel (__all__)[0]\n",
+        "__all__ = ['a', 'b']\n(__all__)[1:] = ['c']\n",
+        "__all__ = ['a', 'b']\n(__all__) += ['c']\n",
+    ] {
+        let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+        assert!(result.all_export_unresolved, "{src:?}: {result:?}");
+    }
+    // A literal append through a parenthesized receiver still extends the list.
+    let appended = analyze(&py_input(
+        "src/main.py",
+        "__all__ = ['a']\n(__all__).append('b')\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(
+        appended.all_export_names,
+        Some(vec!["a".to_owned(), "b".to_owned()])
+    );
+    assert!(!appended.all_export_unresolved);
+    // A non-literal argument through a parenthesized receiver poisons it.
+    let dynamic = analyze(&py_input(
+        "src/main.py",
+        "__all__ = ['a']\n(__all__).append(x)\n",
+    ))
+    .expect("fixture must analyze");
+    assert!(dynamic.all_export_unresolved, "{dynamic:?}");
+}
+
+#[test]
 fn walrus_in_subscript_assignment_rhs_shadows_defs() {
     let tuple_form = analyze(&py_input(
         "src/main.py",

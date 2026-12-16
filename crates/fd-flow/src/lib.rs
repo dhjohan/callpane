@@ -1724,11 +1724,10 @@ impl Extractor<'_> {
         }
     }
 
-    /// Scan a module-level `def`/`class` for walrus bindings that evaluate
-    /// at definition time (parameter defaults, return annotations, base
-    /// classes, keyword arguments). The body binds in its own scope and is
-    /// excluded; every other child is scanned.
-    fn record_definition_time_walrus(&mut self, node: tree_sitter::Node<'_>) {
+    /// Collect walrus bindings that evaluate at definition time
+    /// (parameter defaults, return annotations, base classes, keyword
+    /// arguments), excluding the body, which binds in its own scope.
+    fn collect_definition_time_walrus(&self, node: tree_sitter::Node<'_>) -> Vec<String> {
         let body = node.child_by_field_name("body").map(|child| child.id());
         let mut names = Vec::new();
         let mut cursor = node.walk();
@@ -1738,7 +1737,24 @@ impl Extractor<'_> {
             }
             self.collect_walrus_names(child, &mut names);
         }
+        names
+    }
+
+    fn record_definition_time_walrus(&mut self, node: tree_sitter::Node<'_>) {
+        let names = self.collect_definition_time_walrus(node);
         self.record_walrus_names(names);
+    }
+
+    /// Whether `node` is the identifier `__all__`, modulo parentheses.
+    fn is_all_identifier(&self, node: tree_sitter::Node<'_>) -> bool {
+        let mut current = node;
+        while current.kind() == "parenthesized_expression" {
+            let Some(inner) = current.named_child(0) else {
+                return false;
+            };
+            current = inner;
+        }
+        current.kind() == "identifier" && node_text(&current, self.bytes) == Some("__all__")
     }
 
     fn set_live_provider(&mut self, name: &str, provider: LiveProvider) {
@@ -1863,6 +1879,10 @@ impl Extractor<'_> {
     }
 
     fn record_python_function(&mut self, node: tree_sitter::Node<'_>) {
+        // Parameter defaults and the return annotation are evaluated at
+        // definition time; a walrus there binds at module scope. This runs
+        // even for a nameless (error-recovered) definition.
+        self.record_definition_time_walrus(node);
         let Some(name) = node
             .child_by_field_name("name")
             .and_then(|name_node| node_text(&name_node, self.bytes))
@@ -1870,9 +1890,6 @@ impl Extractor<'_> {
         else {
             return;
         };
-        // Parameter defaults and the return annotation are evaluated at
-        // definition time; a walrus there binds at module scope.
-        self.record_definition_time_walrus(node);
         self.record_explicit_export(name.clone());
         let has_body = node
             .child_by_field_name("body")
@@ -2053,10 +2070,7 @@ impl Extractor<'_> {
                             function.kind() == "attribute"
                                 && function
                                     .child_by_field_name("object")
-                                    .is_some_and(|object| {
-                                        object.kind() == "identifier"
-                                            && node_text(&object, self.bytes) == Some("__all__")
-                                    })
+                                    .is_some_and(|object| self.is_all_identifier(object))
                         });
                 if is_direct_all_call {
                     self.record_python_all_mutation(node);
@@ -2182,8 +2196,7 @@ impl Extractor<'_> {
         }
         if left.kind() == "subscript"
             && let Some(object) = left.child_by_field_name("value")
-            && object.kind() == "identifier"
-            && node_text(&object, self.bytes) == Some("__all__")
+            && self.is_all_identifier(object)
         {
             self.mark_all_unresolved();
             self.record_python_opaque("__all__".to_owned());
@@ -2425,8 +2438,7 @@ impl Extractor<'_> {
         }
         if left.kind() == "subscript"
             && let Some(object) = left.child_by_field_name("value")
-            && object.kind() == "identifier"
-            && node_text(&object, self.bytes) == Some("__all__")
+            && self.is_all_identifier(object)
         {
             self.mark_all_unresolved();
             self.record_python_opaque("__all__".to_owned());
@@ -2490,7 +2502,7 @@ impl Extractor<'_> {
         let Some(object) = function.child_by_field_name("object") else {
             return;
         };
-        if object.kind() != "identifier" || node_text(&object, self.bytes) != Some("__all__") {
+        if !self.is_all_identifier(object) {
             return;
         }
         let Some(method) = function
@@ -2549,10 +2561,10 @@ impl Extractor<'_> {
         }
     }
 
-    /// Whether the subtree contains a subscript of the identifier
-    /// `__all__` (`__all__[0] = ...`, `del __all__[0]`): any such mutation
-    /// makes the literal contents unknowable. Does not descend into
-    /// nested function/class/lambda scopes.
+    /// Whether the subtree contains a subscript of `__all__` (modulo
+    /// parentheses), as in `__all__[0] = ...` or `del (__all__)[0]`: any
+    /// such mutation makes the literal contents unknowable. Does not
+    /// descend into nested function/class/lambda scopes.
     fn subtree_has_all_subscript(&self, node: tree_sitter::Node<'_>) -> bool {
         if matches!(
             node.kind(),
@@ -2562,8 +2574,7 @@ impl Extractor<'_> {
         }
         if node.kind() == "subscript"
             && let Some(value) = node.child_by_field_name("value")
-            && value.kind() == "identifier"
-            && node_text(&value, self.bytes) == Some("__all__")
+            && self.is_all_identifier(value)
         {
             return true;
         }
@@ -2635,8 +2646,7 @@ impl Extractor<'_> {
                 if let Some(function) = node.child_by_field_name("function")
                     && function.kind() == "attribute"
                     && let Some(object) = function.child_by_field_name("object")
-                    && object.kind() == "identifier"
-                    && node_text(&object, self.bytes) == Some("__all__")
+                    && self.is_all_identifier(object)
                     && !out.iter().any(|existing| existing == "__all__")
                 {
                     out.push("__all__".to_owned());
@@ -2662,6 +2672,10 @@ impl Extractor<'_> {
     fn collect_python_bound_names(&mut self, node: tree_sitter::Node<'_>, out: &mut Vec<String>) {
         match node.kind() {
             "function_definition" | "class_definition" => {
+                // Def-time evaluation (defaults, bases, return annotations,
+                // keyword arguments) happens when the compound statement
+                // executes, at module scope. Record it before the name.
+                out.extend(self.collect_definition_time_walrus(node));
                 if let Some(name) = node
                     .child_by_field_name("name")
                     .and_then(|name_node| node_text(&name_node, self.bytes))
@@ -2670,6 +2684,16 @@ impl Extractor<'_> {
                 }
             }
             "decorated_definition" => {
+                // Decorators are evaluated before the definition; scan
+                // them too, including `@__all__.append((h := 1))` mutations.
+                let def_child = node.child_by_field_name("definition").map(|c| c.id());
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if Some(child.id()) == def_child {
+                        continue;
+                    }
+                    self.collect_walrus_names(child, out);
+                }
                 if let Some(definition) = node.child_by_field_name("definition") {
                     self.collect_python_bound_names(definition, out);
                 }
@@ -2884,8 +2908,7 @@ impl Extractor<'_> {
                 if let Some(function) = node.child_by_field_name("function")
                     && function.kind() == "attribute"
                     && let Some(object) = function.child_by_field_name("object")
-                    && object.kind() == "identifier"
-                    && node_text(&object, self.bytes) == Some("__all__")
+                    && self.is_all_identifier(object)
                 {
                     out.push("__all__".to_owned());
                 }
