@@ -645,7 +645,16 @@ impl ModuleGraph {
             }
             nested
         } else {
-            InternalLookup::empty_complete(false)
+            // Not star-eligible, so the star binds nothing here -- but the
+            // nested search may still be incomplete (an unsearchable source
+            // behind the name). Returning complete-empty would let a caller
+            // claim a local candidate the star could have rebound.
+            InternalLookup {
+                candidates: BTreeSet::new(),
+                complete: nested.complete,
+                bound: false,
+                submodule: false,
+            }
         }
     }
 
