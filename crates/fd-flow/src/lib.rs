@@ -1779,6 +1779,18 @@ impl Extractor<'_> {
                     self.record_python_opaque(name);
                 }
             }
+            // `assert` evaluates an expression that can bind names (a walrus)
+            // or mutate `__all__`; ignoring it left an earlier `def` claimable.
+            "assert_statement" => {
+                let mut names = Vec::new();
+                self.collect_walrus_names(node, &mut names);
+                for name in names {
+                    if name == "__all__" {
+                        self.mark_all_unresolved();
+                    }
+                    self.record_python_opaque(name);
+                }
+            }
             "if_statement" | "for_statement" | "while_statement" | "with_statement"
             | "try_statement" | "match_statement" => {
                 let mut names = Vec::new();
@@ -2167,6 +2179,29 @@ impl Extractor<'_> {
                 self.record_python_opaque(name);
             }
         }
+        // A chained assignment whose OUTER target is a pattern still has
+        // nested identifier targets (`(a, b) = f = (1, 2)`); each one rebinds.
+        let mut chained = node.child_by_field_name("right");
+        while let Some(current) = chained {
+            if current.kind() != "assignment" {
+                break;
+            }
+            if let Some(inner_left) = current.child_by_field_name("left") {
+                if self.subtree_has_all_subscript(inner_left) {
+                    self.mark_all_unresolved();
+                    self.record_python_opaque("__all__".to_owned());
+                }
+                let mut names = Vec::new();
+                self.collect_pattern_names(inner_left, &mut names);
+                for name in names {
+                    if name == "__all__" {
+                        self.mark_all_unresolved();
+                    }
+                    self.record_python_opaque(name);
+                }
+            }
+            chained = current.child_by_field_name("right");
+        }
     }
 
     fn record_python_value_binding(&mut self, name: String, right: tree_sitter::Node<'_>) {
@@ -2368,6 +2403,18 @@ impl Extractor<'_> {
             self.mark_all_unresolved();
             return;
         };
+        // A walrus inside the arguments binds a module name too
+        // (`__all__.append((f := 42))`), and the argument is evaluated before
+        // the mutation, so record it first.
+        let mut walrus = Vec::new();
+        self.collect_walrus_names(arguments, &mut walrus);
+        for name in walrus {
+            if name == "__all__" {
+                self.mark_all_unresolved();
+            } else {
+                self.record_python_opaque(name);
+            }
+        }
         let mut cursor = arguments.walk();
         let args: Vec<tree_sitter::Node<'_>> = arguments.named_children(&mut cursor).collect();
         let literal_name = |index: usize| -> Option<String> {
@@ -2456,7 +2503,20 @@ impl Extractor<'_> {
     /// call (mutation) appears. Does not descend into nested scopes.
     fn collect_walrus_names(&self, node: tree_sitter::Node<'_>, out: &mut Vec<String>) {
         match node.kind() {
-            "function_definition" | "class_definition" | "lambda" | "decorated_definition" => {}
+            "function_definition" | "class_definition" | "decorated_definition" => {}
+            "lambda" => {
+                // A lambda's default parameter values are evaluated in the
+                // enclosing scope (`lambda x=(f := 42): x` binds `f` here);
+                // its body is a nested scope and is not scanned.
+                let body = node.child_by_field_name("body");
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if body.is_some_and(|body| body.id() == child.id()) {
+                        continue;
+                    }
+                    self.collect_walrus_names(child, out);
+                }
+            }
             "named_expression" => {
                 if let Some(name) = node
                     .child_by_field_name("name")
