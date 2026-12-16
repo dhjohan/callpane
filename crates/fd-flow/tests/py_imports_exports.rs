@@ -713,6 +713,138 @@ fn a_star_import_invalidates_live_alias_providers() {
 }
 
 #[test]
+fn definition_time_bindings_rebind_enclosing_names() {
+    // Parameter defaults evaluate at def time and bind at module scope.
+    let default = analyze(&py_input(
+        "src/main.py",
+        "def h():\n    return 1\n\ndef f(y=(h := 42)):\n    return y\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&default, "h"), vec!["local", "opaque"]);
+
+    // Return annotations evaluate at def time too.
+    let annotation = analyze(&py_input(
+        "src/main.py",
+        "def h():\n    return 1\n\ndef f() -> (h := int):\n    return 1\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(
+        provider_positions(&annotation, "h"),
+        vec!["local", "opaque"]
+    );
+
+    // Decorators are evaluated before the definition binds.
+    let decorated = analyze(&py_input(
+        "src/main.py",
+        "def h():\n    return 1\n\n@deco((h := 42))\ndef f():\n    return 1\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&decorated, "h"), vec!["local", "opaque"]);
+
+    // Class bases and keyword arguments are evaluated at class-creation time.
+    let base = analyze(&py_input(
+        "src/main.py",
+        "def h():\n    return 1\n\nclass K((h := int)):\n    pass\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&base, "h"), vec!["local", "opaque"]);
+
+    let metaclass = analyze(&py_input(
+        "src/main.py",
+        "def h():\n    return 1\n\nclass K(metaclass=(h := int)):\n    pass\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&metaclass, "h"), vec!["local", "opaque"]);
+
+    // A decorated class scans both the decorator and the definition-time
+    // positions, decorator first.
+    let both = analyze(&py_input(
+        "src/main.py",
+        "def h():\n    return 1\n\ndef g():\n    return 1\n\n@deco((h := 42))\nclass K((g := int)):\n    pass\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&both, "h"), vec!["local", "opaque"]);
+    assert_eq!(provider_positions(&both, "g"), vec!["local", "opaque"]);
+}
+
+#[test]
+fn lambda_defaults_inside_compound_statements_rebind() {
+    for src in [
+        "def h():\n    return 1\n\nif x:\n    g = lambda y=(h := 42): y\n",
+        "def h():\n    return 1\n\nfor i in xs:\n    g = lambda y=(h := 42): y\n",
+        "def h():\n    return 1\n\nwhile x:\n    g = lambda y=(h := 42): y\n",
+        "def h():\n    return 1\n\ntry:\n    g = lambda y=(h := 42): y\nexcept Exception:\n    pass\n",
+        "def h():\n    return 1\n\nwith open(f) as fh:\n    g = lambda y=(h := 42): y\n",
+        "def h():\n    return 1\n\nmatch x:\n    case 1:\n        g = lambda y=(h := 42): y\n",
+    ] {
+        let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+        assert_eq!(
+            provider_positions(&result, "h"),
+            vec!["local", "opaque"],
+            "{src:?}: {:?}",
+            result.exports
+        );
+    }
+}
+
+#[test]
+fn all_mutation_call_inside_compound_statement_records_walrus_arguments() {
+    let result = analyze(&py_input(
+        "src/main.py",
+        "__all__ = ['g']\ndef h():\n    return 1\nif x:\n    __all__.append((h := 42))\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&result, "h"), vec!["local", "opaque"]);
+    assert!(result.all_export_unresolved, "{result:?}");
+
+    // Without a literal __all__, the mutation still poisons the list state.
+    let bare = analyze(&py_input(
+        "src/main.py",
+        "def h():\n    return 1\n\nif x:\n    __all__.append((h := 42))\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&bare, "h"), vec!["local", "opaque"]);
+    assert!(bare.all_export_unresolved, "{bare:?}");
+}
+
+#[test]
+fn walrus_in_subscript_targets_rebinds() {
+    for src in [
+        "def h():\n    return 1\n\nd = {}\nd[h := 1] = 'a'\n",
+        "def h():\n    return 1\n\nd = {}\nd[h := 1] += 2\n",
+        "def h():\n    return 1\n\nd = {}\ndel d[h := 1]\n",
+        "def h():\n    return 1\n\nd = {}\nfor d[h := 1] in xs:\n    pass\n",
+        "def h():\n    return 1\n\nd = {}\nif x:\n    d[h := 1] = 'a'\n",
+        "def h():\n    return 1\n\nd = {}\nfor e in xs:\n    d[h := 1] = 'a'\n",
+    ] {
+        let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+        assert_eq!(
+            provider_positions(&result, "h"),
+            vec!["local", "opaque"],
+            "{src:?}: {:?}",
+            result.exports
+        );
+    }
+
+    // A walrus in an __all__ subscript target also poisons the export list.
+    let all = analyze(&py_input(
+        "src/main.py",
+        "__all__ = ['g']\n__all__[h := 0] = 'g'\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&all, "h"), vec!["opaque"]);
+    assert!(all.all_export_unresolved, "{all:?}");
+
+    // Nested subscripts: the innermost slice's walrus is found too.
+    let nested = analyze(&py_input(
+        "src/main.py",
+        "def h():\n    return 1\n\nd = {}\nd[0][h := 1] = 'a'\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&nested, "h"), vec!["local", "opaque"]);
+}
+
+#[test]
 fn walrus_in_subscript_assignment_rhs_shadows_defs() {
     let tuple_form = analyze(&py_input(
         "src/main.py",
