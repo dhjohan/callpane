@@ -1712,6 +1712,35 @@ impl Extractor<'_> {
         });
     }
 
+    /// Record one walrus binding: the bound name is rebound at module
+    /// scope. `__all__` poisons the export list, anything else occupies
+    /// the name with an opaque binding.
+    fn record_walrus_names(&mut self, names: Vec<String>) {
+        for name in names {
+            if name == "__all__" {
+                self.mark_all_unresolved();
+            }
+            self.record_python_opaque(name);
+        }
+    }
+
+    /// Scan a module-level `def`/`class` for walrus bindings that evaluate
+    /// at definition time (parameter defaults, return annotations, base
+    /// classes, keyword arguments). The body binds in its own scope and is
+    /// excluded; every other child is scanned.
+    fn record_definition_time_walrus(&mut self, node: tree_sitter::Node<'_>) {
+        let body = node.child_by_field_name("body").map(|child| child.id());
+        let mut names = Vec::new();
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if Some(child.id()) == body {
+                continue;
+            }
+            self.collect_walrus_names(child, &mut names);
+        }
+        self.record_walrus_names(names);
+    }
+
     fn set_live_provider(&mut self, name: &str, provider: LiveProvider) {
         self.live_providers.retain(|(live, _)| live != name);
         self.live_providers.push((name.to_owned(), provider));
@@ -1739,6 +1768,18 @@ impl Extractor<'_> {
             "import_from_statement" => self.extract_python_import_from(node),
             "function_definition" => self.record_python_function(node),
             "decorated_definition" => {
+                // Decorators are evaluated at definition time, so a walrus
+                // in one binds at module scope.
+                let def_child = node.child_by_field_name("definition").map(|c| c.id());
+                let mut names = Vec::new();
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if Some(child.id()) == def_child {
+                        continue;
+                    }
+                    self.collect_walrus_names(child, &mut names);
+                }
+                self.record_walrus_names(names);
                 if let Some(definition) = node.child_by_field_name("definition") {
                     match definition.kind() {
                         "function_definition" => self.record_python_function(definition),
@@ -1767,9 +1808,11 @@ impl Extractor<'_> {
                     self.mark_all_unresolved();
                 }
                 let mut names = Vec::new();
+                let mut walrus = Vec::new();
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
                     self.collect_pattern_names(child, &mut names);
+                    self.collect_walrus_names(child, &mut walrus);
                 }
                 for name in names {
                     if name == "__all__" {
@@ -1778,6 +1821,7 @@ impl Extractor<'_> {
                     }
                     self.record_python_opaque(name);
                 }
+                self.record_walrus_names(walrus);
             }
             // `assert` evaluates an expression that can bind names (a walrus)
             // or mutate `__all__`; ignoring it left an earlier `def` claimable.
@@ -1826,6 +1870,9 @@ impl Extractor<'_> {
         else {
             return;
         };
+        // Parameter defaults and the return annotation are evaluated at
+        // definition time; a walrus there binds at module scope.
+        self.record_definition_time_walrus(node);
         self.record_explicit_export(name.clone());
         let has_body = node
             .child_by_field_name("body")
@@ -1847,6 +1894,11 @@ impl Extractor<'_> {
     }
 
     fn record_python_class(&mut self, node: tree_sitter::Node<'_>) {
+        // Base classes and keyword arguments (e.g. `metaclass=(m := M)`)
+        // are evaluated at definition time; a walrus there binds at module
+        // scope. The scan runs before the class name is recorded so def-time
+        // bindings precede it in source order.
+        self.record_definition_time_walrus(node);
         if let Some(name) = node
             .child_by_field_name("name")
             .and_then(|name_node| node_text(&name_node, self.bytes))
@@ -2093,6 +2145,11 @@ impl Extractor<'_> {
         let Some(mut left) = node.child_by_field_name("left") else {
             return;
         };
+        // Walrus bindings anywhere in the target subtree (subscripted slices
+        // such as `d[h := 1] = 'a'`) bind at module scope too.
+        let mut target_walrus = Vec::new();
+        self.collect_walrus_names(left, &mut target_walrus);
+        self.record_walrus_names(target_walrus);
         if self.subtree_has_all_subscript(left) {
             self.mark_all_unresolved();
             self.record_python_opaque("__all__".to_owned());
@@ -2323,6 +2380,11 @@ impl Extractor<'_> {
         let Some(left) = node.child_by_field_name("left") else {
             return;
         };
+        // Walrus bindings anywhere in the target subtree (subscripted slices
+        // such as `d[h := 1] += 2`) bind at module scope too.
+        let mut target_walrus = Vec::new();
+        self.collect_walrus_names(left, &mut target_walrus);
+        self.record_walrus_names(target_walrus);
         if self.subtree_has_all_subscript(left) {
             self.mark_all_unresolved();
             self.record_python_opaque("__all__".to_owned());
@@ -2612,7 +2674,19 @@ impl Extractor<'_> {
                     self.collect_python_bound_names(definition, out);
                 }
             }
-            "lambda" => {}
+            "lambda" => {
+                // A lambda's default parameter values are evaluated in the
+                // enclosing scope; its body is a nested scope. Mirror
+                // collect_walrus_names.
+                let body = node.child_by_field_name("body");
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if body.is_some_and(|body| body.id() == child.id()) {
+                        continue;
+                    }
+                    self.collect_python_bound_names(child, out);
+                }
+            }
             "import_statement" => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
@@ -2666,6 +2740,9 @@ impl Extractor<'_> {
             "assignment" | "augmented_assignment" => {
                 if let Some(left) = node.child_by_field_name("left") {
                     self.collect_pattern_names(left, out);
+                    // Walrus bindings in subscripted targets
+                    // (`d[h := 1] = 'a'`) bind at module scope too.
+                    self.collect_walrus_names(left, out);
                 }
                 if let Some(right) = node.child_by_field_name("right") {
                     self.collect_python_bound_names(right, out);
@@ -2685,6 +2762,7 @@ impl Extractor<'_> {
             "for_statement" => {
                 if let Some(left) = node.child_by_field_name("left") {
                     self.collect_pattern_names(left, out);
+                    self.collect_walrus_names(left, out);
                 }
                 for field in ["right", "body", "alternative"] {
                     if let Some(child) = node.child_by_field_name(field) {
@@ -2801,6 +2879,8 @@ impl Extractor<'_> {
                 // `__all__.append(...)` etc. inside a compound statement
                 // binds no name but makes `__all__` contents unknowable;
                 // surface it as a bound `__all__` for the caller to mark.
+                // The arguments are still scanned: `__all__.append((h := 42))`
+                // binds `h` at this scope.
                 if let Some(function) = node.child_by_field_name("function")
                     && function.kind() == "attribute"
                     && let Some(object) = function.child_by_field_name("object")
@@ -2808,7 +2888,6 @@ impl Extractor<'_> {
                     && node_text(&object, self.bytes) == Some("__all__")
                 {
                     out.push("__all__".to_owned());
-                    return;
                 }
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
@@ -2819,6 +2898,7 @@ impl Extractor<'_> {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
                     self.collect_pattern_names(child, out);
+                    self.collect_walrus_names(child, out);
                 }
             }
             _ => {
