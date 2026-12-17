@@ -379,7 +379,7 @@ mod projection_tests {
     use crate::module_graph::ModuleGraph;
     use fd_core::RevisionSide;
     use fd_flow::{
-        CallKind, CallSite, Callable, CallableKind, NodeId, NodeKind, ParseStatus,
+        CallKind, CallSite, CallSiteScope, Callable, CallableKind, NodeId, NodeKind, ParseStatus,
         RevisionAnalysisResult, RevisionSide as FlowSide,
     };
 
@@ -458,6 +458,7 @@ mod projection_tests {
                 callee: Some("m".to_owned()),
                 changed: true,
                 partial: false,
+                scope: CallSiteScope::Module,
             }],
             imports: Vec::new(),
             exports: Vec::new(),

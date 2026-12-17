@@ -32,8 +32,13 @@
 //!
 //! - bare (non-relative) module specifiers and namespace member calls
 //!   (`ns.g()` stays `ReceiverUntyped`);
-//! - lexical scope: the syntax tier models no scope, so a name matches every
-//!   same-named callable in the file (several matches become `Ambiguous`);
+//! - lexical scope: the syntax tier records whether a call site sits at
+//!   module level or inside a nested scope ([`CallSiteScope`]) but models no
+//!   scope contents. A module-level site uses the Python last-binding-wins
+//!   rule below; a nested site unions the module-level binding's candidates
+//!   with every same-file same-named callable, because nested shadowing is
+//!   not modeled — several candidates become `Ambiguous` rather than a
+//!   guessed winner;
 //! - receiver types: `obj.m()` stays [`UnresolvedReason::ReceiverUntyped`];
 //! - constructor identity: `new Foo()` stays
 //!   [`UnresolvedReason::ConstructorDeferred`], because classes are not
@@ -78,7 +83,8 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use fd_flow::{
-    CallKind, Callable, CallableKind, ExportBinding, ImportBinding, NodeId, RevisionSide,
+    CallKind, CallSiteScope, Callable, CallableKind, ExportBinding, ImportBinding, NodeId,
+    RevisionSide,
 };
 
 use crate::module_graph::{ModuleGraph, SpecTarget};
@@ -367,6 +373,12 @@ fn resolve_site_with_graph(
     {
         complete = false;
     }
+    // A nested call site (inside a function/lambda/class body) does not
+    // execute at module level, so the module-level last-binding decision is
+    // not decisive for it: keep the same-file candidates it already has and
+    // union the decisive binding's candidates instead of replacing. A
+    // module-level site keeps the replace semantics (last binding wins).
+    let nested_scope = site.scope == CallSiteScope::Nested;
     if crate::module_graph::is_python_module_path(&result.module.id.path)
         && site.kind == CallKind::Direct
     {
@@ -432,9 +444,21 @@ fn resolve_site_with_graph(
                     let lookup =
                         graph.resolve_python_import(&result.module.id.path, module, source_name);
                     complete = complete && lookup.complete;
-                    if lookup.complete {
+                    if lookup.complete && nested_scope && lookup.candidates.is_empty() {
+                        // The module global is decisively not a callable (an
+                        // uncallable binding, or an absent one): the same-file
+                        // candidates it shadows stay reported, but claiming
+                        // one of them would assert the call reaches a def the
+                        // module binding provably displaces. A nested scope
+                        // might rebind the name to one of them; we cannot
+                        // know, so the claim must stay unresolved.
+                        complete = false;
+                    }
+                    if lookup.complete && !nested_scope {
                         // A decisive, fully searched import shadows every
-                        // earlier same-file definition: replace, never extend.
+                        // earlier same-file definition at module level:
+                        // replace, never extend. A nested site keeps the
+                        // union (see `nested_scope` above).
                         candidates.clear();
                     }
                     // An incomplete import keeps the known local candidates
@@ -444,9 +468,12 @@ fn resolve_site_with_graph(
                 None => complete = false,
             },
             Some(PythonLastBinding::Local(callable)) => {
-                // Only the LAST definition is reachable; earlier same-named
-                // definitions are shadowed.
-                candidates.clear();
+                if !nested_scope {
+                    // Only the LAST definition is reachable at module level;
+                    // earlier same-named definitions are shadowed. A nested
+                    // site keeps the union (see `nested_scope` above).
+                    candidates.clear();
+                }
                 candidates.insert(callable.clone());
             }
             None => {
