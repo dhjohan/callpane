@@ -445,3 +445,30 @@ fn tsx_closures_and_calls_are_extracted() {
             .any(|site| site.kind == CallKind::Direct && site.callee.as_deref() == Some("go"))
     );
 }
+
+#[test]
+fn call_sites_are_tagged_with_their_enclosing_scope() {
+    use fd_flow::CallSiteScope;
+
+    fn scopes_by_callee(
+        result: &fd_flow::RevisionAnalysisResult,
+    ) -> std::collections::BTreeMap<String, CallSiteScope> {
+        result
+            .callsites
+            .iter()
+            .map(|site| (site.callee.clone().expect("named callee"), site.scope))
+            .collect()
+    }
+
+    let result = analyze(&input(
+        RevisionSide::New,
+        "src/a.ts",
+        "top();\nfunction f() { inner(); const g = () => arrow(); }\nconst o = { m() { return method(); } };\n",
+    ))
+    .unwrap();
+    let tags = scopes_by_callee(&result);
+    assert_eq!(tags.get("top"), Some(&CallSiteScope::Module));
+    assert_eq!(tags.get("inner"), Some(&CallSiteScope::Nested));
+    assert_eq!(tags.get("arrow"), Some(&CallSiteScope::Nested));
+    assert_eq!(tags.get("method"), Some(&CallSiteScope::Nested));
+}

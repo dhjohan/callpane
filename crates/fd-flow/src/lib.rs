@@ -143,6 +143,23 @@ pub enum CallKind {
     Unsupported,
 }
 
+/// Where a call site sits relative to the module's top-level statement
+/// sequence.
+///
+/// The resolution tier uses this to avoid claiming that a module-level
+/// binding decides a call made inside a nested scope: a name bound at
+/// module level says nothing decisive about a call whose nearest enclosing
+/// scope is a function, lambda, method, closure, or class body. The syntax
+/// tier models no nested scopes, so this marker is the only nesting
+/// information it records; it is family-wide, not Python-specific.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallSiteScope {
+    /// Directly in the module's top-level statement sequence.
+    Module,
+    /// Inside a nested scope (see the type docs) at any depth.
+    Nested,
+}
+
 /// Stable identity of a node: side + path + kind + byte range + ordinal.
 ///
 /// `Ord` is implemented manually in the declared field order because
@@ -224,6 +241,10 @@ pub struct CallSite {
     pub changed: bool,
     /// Whether this call was inside an ERROR/MISSING subtree.
     pub partial: bool,
+    /// Where the call sits relative to the module's top-level statement
+    /// sequence. The resolution tier uses this to avoid applying module-level
+    /// binding decisions to calls made inside a nested scope.
+    pub scope: CallSiteScope,
 }
 
 /// A static import declaration from a TypeScript/JavaScript module.
@@ -524,7 +545,7 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
         ordinals: BTreeMap::new(),
         depth_limited: false,
     };
-    extractor.visit(root, 0, false, false);
+    extractor.visit(root, 0, false, false, CallSiteScope::Module);
     if family == Family::Python {
         extractor.extract_python_module(root);
     }
@@ -968,6 +989,30 @@ fn is_callable_expression_kind(kind: &str) -> bool {
     )
 }
 
+/// Whether `kind` opens a nested scope for the family: every call site
+/// inside it executes in that scope, not at module level. Python classes
+/// count: a class body is its own namespace, and a call in one must not be
+/// attributed to the module-level statement sequence.
+fn is_scope_node(family: Family, kind: &str) -> bool {
+    match family {
+        Family::Ts => matches!(
+            kind,
+            "function_declaration"
+                | "generator_function_declaration"
+                | "function_expression"
+                | "generator_function"
+                | "arrow_function"
+                | "method_definition"
+        ),
+        Family::Python => matches!(kind, "function_definition" | "lambda" | "class_definition"),
+        Family::Rust => matches!(kind, "function_item" | "closure_expression"),
+        Family::Go => matches!(
+            kind,
+            "function_declaration" | "method_declaration" | "func_literal"
+        ),
+    }
+}
+
 fn find_callable_expression(node: tree_sitter::Node<'_>) -> Option<std::ops::Range<usize>> {
     let mut current = node;
     loop {
@@ -1129,6 +1174,7 @@ impl Extractor<'_> {
         depth: usize,
         parent_is_program: bool,
         parent_is_top_level_export: bool,
+        scope: CallSiteScope,
     ) {
         // ERROR/MISSING subtrees of a partial parse are skipped entirely.
         if node.is_error() || node.is_missing() {
@@ -1139,10 +1185,10 @@ impl Extractor<'_> {
             return;
         }
         match self.family {
-            Family::Ts => self.visit_ts(node, parent_is_program, parent_is_top_level_export),
-            Family::Python => self.visit_python(node),
-            Family::Rust => self.visit_rust(node),
-            Family::Go => self.visit_go(node),
+            Family::Ts => self.visit_ts(node, parent_is_program, parent_is_top_level_export, scope),
+            Family::Python => self.visit_python(node, scope),
+            Family::Rust => self.visit_rust(node, scope),
+            Family::Go => self.visit_go(node, scope),
         }
         // Thread ancestry through the recursion instead of calling
         // `node.parent()` per node: on comment-heavy files tree-sitter's
@@ -1150,6 +1196,11 @@ impl Extractor<'_> {
         let child_parent_is_program = node.kind() == "program";
         let child_parent_is_top_level_export =
             node.kind() == "export_statement" && parent_is_program;
+        let child_scope = if is_scope_node(self.family, node.kind()) {
+            CallSiteScope::Nested
+        } else {
+            scope
+        };
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             self.visit(
@@ -1157,6 +1208,7 @@ impl Extractor<'_> {
                 depth + 1,
                 child_parent_is_program,
                 child_parent_is_top_level_export,
+                child_scope,
             );
         }
     }
@@ -1167,6 +1219,7 @@ impl Extractor<'_> {
         node: tree_sitter::Node<'_>,
         parent_is_program: bool,
         parent_is_top_level_export: bool,
+        scope: CallSiteScope,
     ) {
         if matches!(
             node.kind(),
@@ -1195,11 +1248,11 @@ impl Extractor<'_> {
             }
             "call_expression" => {
                 let (kind, callee) = classify_call(node, self.bytes);
-                self.push_callsite(node, kind, callee);
+                self.push_callsite(node, kind, callee, scope);
             }
             "new_expression" => {
                 let callee = constructor_callee(node, self.bytes);
-                self.push_callsite(node, CallKind::ConstructorCall, callee);
+                self.push_callsite(node, CallKind::ConstructorCall, callee, scope);
             }
             _ => {}
         }
@@ -1680,7 +1733,7 @@ impl Extractor<'_> {
     }
 
     /// Python node kinds.
-    fn visit_python(&mut self, node: tree_sitter::Node<'_>) {
+    fn visit_python(&mut self, node: tree_sitter::Node<'_>, scope: CallSiteScope) {
         match node.kind() {
             "function_definition" => {
                 // `async def` is still a function_definition (async is a
@@ -1696,7 +1749,7 @@ impl Extractor<'_> {
             "lambda" => self.push_callable(node, CallableKind::Closure),
             "call" => {
                 let (kind, callee) = classify_python_call(node, self.bytes);
-                self.push_callsite(node, kind, callee);
+                self.push_callsite(node, kind, callee, scope);
             }
             _ => {}
         }
@@ -2934,7 +2987,7 @@ impl Extractor<'_> {
     }
 
     /// Rust node kinds.
-    fn visit_rust(&mut self, node: tree_sitter::Node<'_>) {
+    fn visit_rust(&mut self, node: tree_sitter::Node<'_>, scope: CallSiteScope) {
         match node.kind() {
             "function_item" => {
                 // `async fn` is still a function_item; one declared inside an
@@ -2949,21 +3002,21 @@ impl Extractor<'_> {
             "closure_expression" => self.push_callable(node, CallableKind::Closure),
             "call_expression" => {
                 let (kind, callee) = classify_rust_call(node, self.bytes);
-                self.push_callsite(node, kind, callee);
+                self.push_callsite(node, kind, callee, scope);
             }
             _ => {}
         }
     }
 
     /// Go node kinds.
-    fn visit_go(&mut self, node: tree_sitter::Node<'_>) {
+    fn visit_go(&mut self, node: tree_sitter::Node<'_>, scope: CallSiteScope) {
         match node.kind() {
             "function_declaration" => self.push_callable(node, CallableKind::Function),
             "method_declaration" => self.push_callable(node, CallableKind::Method),
             "func_literal" => self.push_callable(node, CallableKind::Closure),
             "call_expression" => {
                 let (kind, callee) = classify_go_call(node, self.bytes);
-                self.push_callsite(node, kind, callee);
+                self.push_callsite(node, kind, callee, scope);
             }
             _ => {}
         }
@@ -2996,6 +3049,7 @@ impl Extractor<'_> {
         node: tree_sitter::Node<'_>,
         kind: CallKind,
         callee: Option<String>,
+        scope: CallSiteScope,
     ) {
         let range = node.start_byte()..node.end_byte();
         let id = self.node_id(NodeKind::Call(kind), range);
@@ -3006,6 +3060,7 @@ impl Extractor<'_> {
             callee,
             changed: self.changed_for_lines(start_line, end_line),
             partial: node.has_error(),
+            scope,
         });
     }
 

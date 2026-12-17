@@ -1190,10 +1190,12 @@ fn a_later_import_shadows_an_earlier_local_definition() {
     let graph = graph_of(RevisionSide::New, vec![a.clone(), c]);
     let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
     assert_eq!(resolved.level, TruthLevel::Unresolved, "{resolved:?}");
-    assert!(
-        !resolved.candidates.contains(&local),
-        "the shadowed local def must never be a candidate: {resolved:?}"
-    );
+    // Nested call: the shadowed def stays visible as a candidate for
+    // reporting, but the decisive module-global binding is a non-callable,
+    // so it must never be claimed (module-level calls keep the replace
+    // rule and claim nothing: see
+    // `a_module_level_python_call_keeps_last_binding_replace_semantics`).
+    assert_eq!(resolved.candidates, vec![local], "{resolved:?}");
 
     // The import's target is callable: it is the ONLY candidate.
     let a2 = unchanged(
@@ -1205,8 +1207,16 @@ fn a_later_import_shadows_an_earlier_local_definition() {
     let b2_f = callable_named(&b2, "f");
     let graph2 = graph_of(RevisionSide::New, vec![a2.clone(), b2]);
     let resolved2 = site_by_callee(&a2, &resolve_file_with_graph(&a2, &graph2), "f");
-    assert_eq!(resolved2.level, TruthLevel::PossibleCall, "{resolved2:?}");
-    assert_eq!(resolved2.callee, Some(b2_f), "{resolved2:?}");
+    // Nested call: the shadowed def and the import are both candidates and
+    // the tier cannot tell which the nested scope binds, so neither is
+    // claimed (module-level calls keep the replace rule: see
+    // `a_module_level_python_call_keeps_last_binding_replace_semantics`).
+    let a2_local = callable_named(&a2, "f");
+    let mut expected2 = vec![a2_local, b2_f];
+    expected2.sort();
+    assert_eq!(resolved2.level, TruthLevel::Ambiguous, "{resolved2:?}");
+    assert_eq!(resolved2.callee, None, "{resolved2:?}");
+    assert_eq!(resolved2.candidates, expected2, "{resolved2:?}");
 }
 
 #[test]
@@ -1214,7 +1224,7 @@ fn the_last_of_repeated_local_definitions_wins() {
     let a = unchanged(
         RevisionSide::New,
         "a.py",
-        "def f():\n    return 1\ndef f():\n    return 2\ndef caller():\n    f()\n",
+        "def f():\n    return 1\ndef f():\n    return 2\nf()\n",
     );
     let mut ids: Vec<NodeId> = a
         .callables
@@ -1483,4 +1493,146 @@ fn a_star_rebound_alias_never_claims_the_stale_def_e2e() {
     let resolved2 = site_by_callee(&f_case, &resolve_file_with_graph(&f_case, &graph2), "f");
     assert_eq!(resolved2.level, TruthLevel::PossibleCall, "{resolved2:?}");
     assert_eq!(resolved2.callee, Some(b_f));
+}
+
+#[test]
+fn a_nested_python_call_never_claims_the_module_level_import_over_a_local_def() {
+    // F1: `from b import f` + `def outer(): def f(): ...; f()`. The nested
+    // def shadows the import inside `outer`; the module-level import
+    // binding must not be claimed for the nested call site.
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from b import f\ndef outer():\n    def f():\n        return 0\n    f()\n",
+    );
+    let b = unchanged(RevisionSide::New, "b.py", "def f():\n    return 1\n");
+    let b_f = callable_named(&b, "f");
+    let nested = a
+        .callables
+        .iter()
+        .find(|callable| callable.name.as_deref() == Some("f"))
+        .expect("the nested def exists")
+        .id
+        .clone();
+    let mut expected = vec![nested, b_f];
+    expected.sort();
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), b]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::Ambiguous, "{resolved:?}");
+    assert_eq!(resolved.callee, None, "{resolved:?}");
+    assert_eq!(resolved.candidates, expected, "{resolved:?}");
+}
+
+#[test]
+fn a_nested_python_call_never_claims_a_later_import_over_an_earlier_local_def() {
+    // Same F1 defect with the import ordered after the nested call: the
+    // nested def is still a shadow of anything module-level the name binds
+    // to at run time, so the import must not be claimed either.
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "def outer():\n    def f():\n        return 0\n    f()\nfrom b import f\n",
+    );
+    let b = unchanged(RevisionSide::New, "b.py", "def f():\n    return 1\n");
+    let b_f = callable_named(&b, "f");
+    let nested = a
+        .callables
+        .iter()
+        .find(|callable| callable.name.as_deref() == Some("f"))
+        .expect("the nested def exists")
+        .id
+        .clone();
+    let mut expected = vec![nested, b_f];
+    expected.sort();
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), b]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::Ambiguous, "{resolved:?}");
+    assert_eq!(resolved.candidates, expected, "{resolved:?}");
+}
+
+#[test]
+fn a_module_level_python_call_keeps_last_binding_replace_semantics() {
+    // Module-level call sites keep the #55 rule: last binding wins.
+    let a = unchanged(RevisionSide::New, "a.py", "from b import f\nf()\n");
+    let b = unchanged(RevisionSide::New, "b.py", "def f():\n    return 1\n");
+    let b_f = callable_named(&b, "f");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), b]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::PossibleCall, "{resolved:?}");
+    assert_eq!(resolved.callee, Some(b_f));
+
+    // A later local definition shadows the import at module level.
+    let a2 = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from b import f\ndef f():\n    return 2\nf()\n",
+    );
+    let b2 = unchanged(RevisionSide::New, "b.py", "def f():\n    return 1\n");
+    let local = callable_named(&a2, "f");
+    let b2_f = callable_named(&b2, "f");
+    let graph2 = graph_of(RevisionSide::New, vec![a2.clone(), b2]);
+    let resolved2 = site_by_callee(&a2, &resolve_file_with_graph(&a2, &graph2), "f");
+    assert_eq!(resolved2.level, TruthLevel::PossibleCall, "{resolved2:?}");
+    assert_eq!(resolved2.callee, Some(local), "{resolved2:?}");
+    assert!(!resolved2.candidates.contains(&b2_f));
+}
+
+#[test]
+fn a_nested_python_call_with_only_the_import_claims_it() {
+    // No same-named callable anywhere in the importer: the only reachable
+    // callee is the imported one.
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from b import f\ndef outer():\n    f()\n",
+    );
+    let b = unchanged(RevisionSide::New, "b.py", "def f():\n    return 1\n");
+    let b_f = callable_named(&b, "f");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), b]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::PossibleCall, "{resolved:?}");
+    assert_eq!(resolved.callee, Some(b_f));
+}
+
+#[test]
+fn a_class_body_call_does_not_claim_the_module_binding_over_a_method() {
+    // A class body executes in its own namespace: a call there is not a
+    // module-level call either.
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from b import f\nclass C:\n    def f(self):\n        return 0\n    x = f()\n",
+    );
+    let b = unchanged(RevisionSide::New, "b.py", "def f():\n    return 1\n");
+    let method_f = callable_named(&a, "f");
+    let b_f = callable_named(&b, "f");
+    let mut expected = vec![method_f, b_f];
+    expected.sort();
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), b]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::Ambiguous, "{resolved:?}");
+    assert_eq!(resolved.candidates, expected, "{resolved:?}");
+}
+
+#[test]
+fn repeated_defs_stay_ambiguous_at_a_nested_call_site() {
+    // The nested call cannot be attributed to either definition without a
+    // scope model; both are reported, neither is claimed.
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "def f():\n    return 1\ndef f():\n    return 2\ndef caller():\n    f()\n",
+    );
+    let mut ids: Vec<NodeId> = a
+        .callables
+        .iter()
+        .filter(|callable| callable.name.as_deref() == Some("f"))
+        .map(|callable| callable.id.clone())
+        .collect();
+    ids.sort();
+    assert_eq!(ids.len(), 2, "fixture has two definitions");
+    let graph = graph_of(RevisionSide::New, vec![a.clone()]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::Ambiguous, "{resolved:?}");
+    assert_eq!(resolved.candidates, ids);
 }

@@ -574,3 +574,65 @@ new Foo();
         ]
     );
 }
+
+#[test]
+fn call_sites_are_tagged_with_their_enclosing_scope() {
+    use fd_flow::CallSiteScope;
+
+    fn scopes_by_callee(
+        result: &fd_flow::RevisionAnalysisResult,
+    ) -> std::collections::BTreeMap<String, CallSiteScope> {
+        result
+            .callsites
+            .iter()
+            .map(|site| (site.callee.clone().expect("named callee"), site.scope))
+            .collect()
+    }
+
+    // Python: module level vs function, classmethod body, lambda, and a
+    // class-body call site at module level.
+    let python = analyze(&input(
+        RevisionSide::New,
+        "src/a.py",
+        "top()\ndef f():\n    inner()\n    class C:\n        body_call()\n    g = lambda: lam()\n",
+    ))
+    .unwrap();
+    let tags = scopes_by_callee(&python);
+    assert_eq!(tags.get("top"), Some(&CallSiteScope::Module));
+    assert_eq!(tags.get("inner"), Some(&CallSiteScope::Nested));
+    assert_eq!(tags.get("body_call"), Some(&CallSiteScope::Nested));
+    assert_eq!(tags.get("lam"), Some(&CallSiteScope::Nested));
+
+    // A call in a class body at module level is Nested too: the class body
+    // is its own namespace, not the module statement sequence.
+    let python2 = analyze(&input(
+        RevisionSide::New,
+        "src/b.py",
+        "class C:\n    x = class_body()\n",
+    ))
+    .unwrap();
+    let tags2 = scopes_by_callee(&python2);
+    assert_eq!(tags2.get("class_body"), Some(&CallSiteScope::Nested));
+
+    // Rust: function bodies and closures nest.
+    let rust = analyze(&input(
+        RevisionSide::New,
+        "src/a.rs",
+        "fn top() { inner(); let f = || { closure_body() }; }\n",
+    ))
+    .unwrap();
+    let tags = scopes_by_callee(&rust);
+    for scope in tags.values() {
+        assert_eq!(scope, &CallSiteScope::Nested);
+    }
+
+    // Go: function bodies nest.
+    let go = analyze(&input(
+        RevisionSide::New,
+        "src/a.go",
+        "package p\n\nfunc f() {\n\tinner()\n}\n",
+    ))
+    .unwrap();
+    let tags = scopes_by_callee(&go);
+    assert_eq!(tags.get("inner"), Some(&CallSiteScope::Nested));
+}
