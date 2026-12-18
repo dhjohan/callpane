@@ -1721,3 +1721,24 @@ fn repeated_defs_stay_ambiguous_at_a_nested_call_site() {
     assert_eq!(resolved.level, TruthLevel::Ambiguous, "{resolved:?}");
     assert_eq!(resolved.candidates, ids);
 }
+
+#[test]
+fn a_chained_pattern_all_assignment_poisons_a_star_lookup() {
+    // `f = x, __all__ = ['gx', 'gy']` binds `__all__` (via the pattern) to
+    // one element of the list, not the list, so the star lookup cannot
+    // trust the literal and must stay unresolved.
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from b import *\ndef caller():\n    gx()\n",
+    );
+    let b = unchanged(
+        RevisionSide::New,
+        "b.py",
+        "def gx():\n    return 1\n\ndef gy():\n    return 2\n\nf = x, __all__ = ['gx', 'gy']\n",
+    );
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), b]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "gx");
+    assert_eq!(resolved.level, TruthLevel::Unresolved, "{resolved:?}");
+    assert!(resolved.candidates.is_empty(), "{resolved:?}");
+}
