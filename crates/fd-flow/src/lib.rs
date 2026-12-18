@@ -336,6 +336,26 @@ pub enum ExportBinding {
     },
 }
 
+/// A binding observed in a Python expression. Evaluation order is retained:
+/// values are recorded before the binding that consumes them.
+enum WalrusBinding<'tree> {
+    Value {
+        name: String,
+        value: tree_sitter::Node<'tree>,
+    },
+    /// A call to a mutating `__all__` method after its arguments were seen.
+    AllMutation,
+}
+
+impl WalrusBinding<'_> {
+    fn name(&self) -> &str {
+        match self {
+            Self::Value { name, .. } => name,
+            Self::AllMutation => "__all__",
+        }
+    }
+}
+
 /// The provider live for one Python module name at a point in the scan.
 /// Identifier aliases resolve only against providers live at the alias
 /// statement; any intervening rebinding (opaque event) invalidates them.
@@ -431,7 +451,10 @@ pub struct RevisionAnalysisResult {
     /// Whether a Python `__all__` exists but its final contents could not
     /// be determined statically (non-literal, computed, conditionally or
     /// dynamically mutated). Star lookups into such a module are
-    /// incomplete, never complete-empty.
+    /// incomplete, never complete-empty. Once a direct module-level alias
+    /// of `__all__` is observed, this remains true for the rest of the
+    /// extraction because the alias may mutate the live list after a later
+    /// literal assignment.
     pub all_export_unresolved: bool,
     /// Optional suppression carried from the input.
     pub suppression: Option<fd_core::RevisionSuppression>,
@@ -540,6 +563,7 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
         unresolved_star_export: false,
         all_export_names: None,
         all_export_unresolved: false,
+        all_alias_seen: false,
         module_bindings: Vec::new(),
         live_providers: Vec::new(),
         ordinals: BTreeMap::new(),
@@ -927,10 +951,7 @@ fn python_plain_string(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<Stri
 /// parenthesized) whose every element is a plain string. `Some` names are
 /// deduplicated in source order; anything else is `None` (unresolved).
 fn python_all_literal(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<Vec<String>> {
-    let mut current = node;
-    while current.kind() == "parenthesized_expression" {
-        current = current.named_child(0)?;
-    }
+    let current = python_unwrap_parenthesized(node)?;
     if !matches!(current.kind(), "list" | "tuple") {
         return None;
     }
@@ -943,6 +964,42 @@ fn python_all_literal(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<Vec<S
         }
     }
     Some(names)
+}
+
+/// Unwrap a Python parenthesized expression, ignoring comments and requiring
+/// exactly one significant child at each level.
+fn python_unwrap_parenthesized(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    let mut current = node;
+    while current.kind() == "parenthesized_expression" {
+        let mut cursor = current.walk();
+        let mut significant = current
+            .named_children(&mut cursor)
+            .filter(|child| child.kind() != "comment");
+        let inner = significant.next()?;
+        if significant.next().is_some() {
+            return None;
+        }
+        current = inner;
+    }
+    Some(current)
+}
+
+/// Whether a value is a direct alias of `__all__` (`alias = __all__`, modulo
+/// parentheses and comments). Containers and calls are deliberately not
+/// treated as aliases: they may hold the list, but they are not the list.
+fn python_is_all_alias_value(node: tree_sitter::Node<'_>, bytes: &[u8]) -> bool {
+    python_unwrap_parenthesized(node).is_some_and(|current| {
+        current.kind() == "identifier" && node_text(&current, bytes) == Some("__all__")
+    })
+}
+
+/// The terminal value of a Python assignment chain (`a = b = value`).
+fn python_terminal_assignment_value(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    let mut value = node.child_by_field_name("right")?;
+    while value.kind() == "assignment" {
+        value = value.child_by_field_name("right")?;
+    }
+    Some(value)
 }
 
 fn ts_module_specifier(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<String> {
@@ -1161,6 +1218,7 @@ struct Extractor<'a> {
     unresolved_star_export: bool,
     all_export_names: Option<Vec<String>>,
     all_export_unresolved: bool,
+    all_alias_seen: bool,
     module_bindings: Vec<(String, std::ops::Range<usize>)>,
     live_providers: Vec<(String, LiveProvider)>,
     ordinals: BTreeMap<(NodeKind, usize, usize), u32>,
@@ -1765,49 +1823,78 @@ impl Extractor<'_> {
         });
     }
 
-    /// Record one walrus binding: the bound name is rebound at module
-    /// scope. `__all__` poisons the export list, anything else occupies
-    /// the name with an opaque binding.
-    fn record_walrus_names(&mut self, names: Vec<String>) {
-        for name in names {
-            if name == "__all__" {
-                self.mark_all_unresolved();
+    /// Record walrus bindings in evaluation order. A walrus binding carries
+    /// its value through the ordinary value-binding path, so a lambda or a
+    /// live imported/local name stays callable. `__all__` is never treated as
+    /// an ordinary callable binding: it poisons the export list instead.
+    fn record_walrus_bindings(&mut self, bindings: Vec<WalrusBinding<'_>>) {
+        for binding in bindings {
+            match binding {
+                WalrusBinding::Value { name, value } => {
+                    if name == "__all__" {
+                        self.mark_all_unresolved();
+                        self.record_python_opaque(name);
+                    } else {
+                        self.record_python_value_binding(name, value);
+                    }
+                }
+                WalrusBinding::AllMutation => self.mark_all_unresolved(),
             }
-            self.record_python_opaque(name);
         }
+    }
+
+    fn record_walrus_in(&mut self, node: tree_sitter::Node<'_>) {
+        let mut bindings = Vec::new();
+        self.collect_walrus_bindings(node, &mut bindings);
+        self.record_walrus_bindings(bindings);
     }
 
     /// Collect walrus bindings that evaluate at definition time
     /// (parameter defaults, return annotations, base classes, keyword
     /// arguments), excluding the body, which binds in its own scope.
-    fn collect_definition_time_walrus(&self, node: tree_sitter::Node<'_>) -> Vec<String> {
+    fn collect_definition_time_bindings<'tree>(
+        &mut self,
+        node: tree_sitter::Node<'tree>,
+    ) -> Vec<WalrusBinding<'tree>> {
         let body = node.child_by_field_name("body").map(|child| child.id());
-        let mut names = Vec::new();
+        let mut bindings = Vec::new();
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
             if Some(child.id()) == body {
                 continue;
             }
-            self.collect_walrus_names(child, &mut names);
+            self.collect_walrus_bindings(child, &mut bindings);
         }
-        names
+        bindings
+    }
+
+    fn collect_definition_time_walrus(&mut self, node: tree_sitter::Node<'_>) -> Vec<String> {
+        self.collect_definition_time_bindings(node)
+            .into_iter()
+            .map(|binding| binding.name().to_owned())
+            .collect()
     }
 
     fn record_definition_time_walrus(&mut self, node: tree_sitter::Node<'_>) {
-        let names = self.collect_definition_time_walrus(node);
-        self.record_walrus_names(names);
+        let bindings = self.collect_definition_time_bindings(node);
+        self.record_walrus_bindings(bindings);
     }
 
-    /// Whether `node` is the identifier `__all__`, modulo parentheses.
+    /// Whether `node` is the identifier `__all__`, modulo parentheses and
+    /// comments. Empty or multi-expression parentheses are not identifiers.
     fn is_all_identifier(&self, node: tree_sitter::Node<'_>) -> bool {
-        let mut current = node;
-        while current.kind() == "parenthesized_expression" {
-            let Some(inner) = current.named_child(0) else {
-                return false;
-            };
-            current = inner;
-        }
-        current.kind() == "identifier" && node_text(&current, self.bytes) == Some("__all__")
+        python_unwrap_parenthesized(node).is_some_and(|current| {
+            current.kind() == "identifier" && node_text(&current, self.bytes) == Some("__all__")
+        })
+    }
+
+    /// Poison `__all__` permanently once a module creates a direct alias for
+    /// it. The alias's intervening rebinding is deliberately not modelled:
+    /// a conservative unresolved result is preferable to claiming a stale
+    /// literal export list.
+    fn note_all_alias(&mut self) {
+        self.all_alias_seen = true;
+        self.mark_all_unresolved();
     }
 
     fn set_live_provider(&mut self, name: &str, provider: LiveProvider) {
@@ -1818,6 +1905,26 @@ impl Extractor<'_> {
     fn mark_all_unresolved(&mut self) {
         self.all_export_names = None;
         self.all_export_unresolved = true;
+    }
+
+    fn record_all_value(&mut self, value: tree_sitter::Node<'_>) {
+        if !self.all_alias_seen
+            && let Some(names) = python_all_literal(value, self.bytes)
+        {
+            self.all_export_names = Some(names);
+            self.all_export_unresolved = false;
+            return;
+        }
+        self.mark_all_unresolved();
+    }
+
+    fn record_assignment_target_binding(&mut self, target: String, value: tree_sitter::Node<'_>) {
+        if target == "__all__" {
+            self.record_all_value(value);
+            self.record_python_opaque(target);
+        } else {
+            self.record_python_value_binding(target, value);
+        }
     }
 
     /// Scan the module's direct top-level statements for Python
@@ -1840,15 +1947,13 @@ impl Extractor<'_> {
                 // Decorators are evaluated at definition time, so a walrus
                 // in one binds at module scope.
                 let def_child = node.child_by_field_name("definition").map(|c| c.id());
-                let mut names = Vec::new();
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
                     if Some(child.id()) == def_child {
                         continue;
                     }
-                    self.collect_walrus_names(child, &mut names);
+                    self.record_walrus_in(child);
                 }
-                self.record_walrus_names(names);
                 if let Some(definition) = node.child_by_field_name("definition") {
                     match definition.kind() {
                         "function_definition" => self.record_python_function(definition),
@@ -1877,11 +1982,10 @@ impl Extractor<'_> {
                     self.mark_all_unresolved();
                 }
                 let mut names = Vec::new();
-                let mut walrus = Vec::new();
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
                     self.collect_pattern_names(child, &mut names);
-                    self.collect_walrus_names(child, &mut walrus);
+                    self.record_walrus_in(child);
                 }
                 for name in names {
                     if name == "__all__" {
@@ -1890,20 +1994,10 @@ impl Extractor<'_> {
                     }
                     self.record_python_opaque(name);
                 }
-                self.record_walrus_names(walrus);
             }
             // `assert` evaluates an expression that can bind names (a walrus)
             // or mutate `__all__`; ignoring it left an earlier `def` claimable.
-            "assert_statement" => {
-                let mut names = Vec::new();
-                self.collect_walrus_names(node, &mut names);
-                for name in names {
-                    if name == "__all__" {
-                        self.mark_all_unresolved();
-                    }
-                    self.record_python_opaque(name);
-                }
-            }
+            "assert_statement" => self.record_walrus_in(node),
             "if_statement" | "for_statement" | "while_statement" | "with_statement"
             | "try_statement" | "match_statement" => {
                 let mut names = Vec::new();
@@ -2107,12 +2201,10 @@ impl Extractor<'_> {
     }
 
     fn record_python_expression(&mut self, node: tree_sitter::Node<'_>) {
-        let mut node = node;
-        while node.kind() == "parenthesized_expression"
-            && let Some(inner) = node.named_child(0)
-        {
-            node = inner;
-        }
+        let Some(node) = python_unwrap_parenthesized(node) else {
+            self.record_python_embedded(node);
+            return;
+        };
         match node.kind() {
             "assignment" => self.record_python_assignment(node),
             "augmented_assignment" => self.record_python_augmented(node),
@@ -2132,21 +2224,6 @@ impl Extractor<'_> {
                     self.record_python_embedded(node);
                 }
             }
-            "named_expression" => {
-                if let Some(name) = node
-                    .child_by_field_name("name")
-                    .and_then(|name_node| node_text(&name_node, self.bytes))
-                    .map(str::to_owned)
-                {
-                    if name == "__all__" {
-                        self.mark_all_unresolved();
-                    }
-                    self.record_python_opaque(name);
-                }
-                if let Some(value) = node.child_by_field_name("value") {
-                    self.record_python_embedded(value);
-                }
-            }
             _ => self.record_python_embedded(node),
         }
     }
@@ -2156,14 +2233,7 @@ impl Extractor<'_> {
     /// `x = __all__.append(...)` shapes reach here when the call is not
     /// the statement's direct call).
     fn record_python_embedded(&mut self, node: tree_sitter::Node<'_>) {
-        let mut names = Vec::new();
-        self.collect_walrus_names(node, &mut names);
-        for name in names {
-            if name == "__all__" {
-                self.mark_all_unresolved();
-            }
-            self.record_python_opaque(name);
-        }
+        self.record_walrus_in(node);
     }
 
     /// Record walrus bindings (and `__all__` mutations) found in an
@@ -2172,14 +2242,7 @@ impl Extractor<'_> {
         let Some(right) = node.child_by_field_name("right") else {
             return;
         };
-        let mut names = Vec::new();
-        self.collect_walrus_names(right, &mut names);
-        for name in names {
-            if name == "__all__" {
-                self.mark_all_unresolved();
-            }
-            self.record_python_opaque(name);
-        }
+        self.record_walrus_in(right);
     }
 
     /// Collect the nested targets of a chained assignment (`a = b = value`,
@@ -2209,14 +2272,17 @@ impl Extractor<'_> {
     }
 
     fn record_python_assignment(&mut self, node: tree_sitter::Node<'_>) {
+        if python_terminal_assignment_value(node)
+            .is_some_and(|terminal| python_is_all_alias_value(terminal, self.bytes))
+        {
+            self.note_all_alias();
+        }
         let Some(mut left) = node.child_by_field_name("left") else {
             return;
         };
         // Walrus bindings anywhere in the target subtree (subscripted slices
         // such as `d[h := 1] = 'a'`) bind at module scope too.
-        let mut target_walrus = Vec::new();
-        self.collect_walrus_names(left, &mut target_walrus);
-        self.record_walrus_names(target_walrus);
+        self.record_walrus_in(left);
         if self.subtree_has_all_subscript(left) {
             self.mark_all_unresolved();
             self.record_python_opaque("__all__".to_owned());
@@ -2233,11 +2299,7 @@ impl Extractor<'_> {
                 self.collect_chained_assignment_targets(node, &mut chained_targets)
             {
                 for target in chained_targets {
-                    if target == "__all__" {
-                        self.mark_all_unresolved();
-                    } else {
-                        self.record_python_value_binding(target, terminal);
-                    }
+                    self.record_assignment_target_binding(target, terminal);
                 }
             }
             return;
@@ -2259,11 +2321,7 @@ impl Extractor<'_> {
                 self.collect_chained_assignment_targets(node, &mut chained_targets)
             {
                 for target in chained_targets {
-                    if target == "__all__" {
-                        self.mark_all_unresolved();
-                    } else {
-                        self.record_python_value_binding(target, terminal);
-                    }
+                    self.record_assignment_target_binding(target, terminal);
                 }
             }
             return;
@@ -2275,15 +2333,7 @@ impl Extractor<'_> {
             if name == "__all__" {
                 self.record_python_all_assignment(node);
                 if let Some(right) = node.child_by_field_name("right") {
-                    let mut walrus = Vec::new();
-                    self.collect_walrus_names(right, &mut walrus);
-                    for walrus_name in walrus {
-                        if walrus_name == "__all__" {
-                            self.mark_all_unresolved();
-                        } else {
-                            self.record_python_opaque(walrus_name);
-                        }
-                    }
+                    self.record_walrus_in(right);
                 }
                 self.record_python_opaque(name);
                 let mut chained_targets = Vec::new();
@@ -2291,11 +2341,7 @@ impl Extractor<'_> {
                     self.collect_chained_assignment_targets(node, &mut chained_targets)
                 {
                     for target in chained_targets {
-                        if target == "__all__" {
-                            self.mark_all_unresolved();
-                        } else {
-                            self.record_python_value_binding(target, terminal);
-                        }
+                        self.record_assignment_target_binding(target, terminal);
                     }
                 }
                 return;
@@ -2313,23 +2359,13 @@ impl Extractor<'_> {
                 }
                 return;
             };
-            if targets.iter().any(|target| target == "__all__") {
-                self.mark_all_unresolved();
-            }
             for target in targets {
-                self.record_python_value_binding(target, value);
+                self.record_assignment_target_binding(target, value);
             }
             // Walrus bindings (and `__all__` mutations) hiding in the RHS
             // bind module names too: `x = (f := 42)`, `x = __all__.pop()`.
-            if let Some(right) = node.child_by_field_name("right") {
-                let mut walrus = Vec::new();
-                self.collect_walrus_names(right, &mut walrus);
-                for name in walrus {
-                    if name == "__all__" {
-                        self.mark_all_unresolved();
-                    }
-                    self.record_python_opaque(name);
-                }
+            if node.child_by_field_name("right").is_some() {
+                self.scan_rhs_walrus(node);
             }
             return;
         }
@@ -2337,19 +2373,17 @@ impl Extractor<'_> {
         self.collect_pattern_names(left, &mut names);
         for name in names {
             if name == "__all__" {
+                // A pattern destructures the RHS, so `__all__` receives one
+                // element rather than the whole literal. The contents cannot
+                // be inferred from the container's literal shape here.
+                self.record_python_opaque(name);
                 self.mark_all_unresolved();
-            }
-            self.record_python_opaque(name);
-        }
-        if let Some(right) = node.child_by_field_name("right") {
-            let mut walrus = Vec::new();
-            self.collect_walrus_names(right, &mut walrus);
-            for name in walrus {
-                if name == "__all__" {
-                    self.mark_all_unresolved();
-                }
+            } else {
                 self.record_python_opaque(name);
             }
+        }
+        if let Some(right) = node.child_by_field_name("right") {
+            self.record_walrus_in(right);
         }
         // A chained assignment whose OUTER target is a pattern still has
         // nested identifier targets (`(a, b) = f = (1, 2)`); each one rebinds
@@ -2358,11 +2392,7 @@ impl Extractor<'_> {
         if let Some(terminal) = self.collect_chained_assignment_targets(node, &mut chained_targets)
         {
             for target in chained_targets {
-                if target == "__all__" {
-                    self.mark_all_unresolved();
-                } else {
-                    self.record_python_value_binding(target, terminal);
-                }
+                self.record_assignment_target_binding(target, terminal);
             }
         }
     }
@@ -2373,11 +2403,14 @@ impl Extractor<'_> {
         // `f = 42; g = f` would still claim the stale def's range.
         self.live_providers.retain(|(live, _)| live != &name);
         self.record_explicit_export(name.clone());
-        let mut value = right;
-        while value.kind() == "parenthesized_expression"
-            && let Some(inner) = value.named_child(0)
-        {
-            value = inner;
+        let Some(value) = python_unwrap_parenthesized(right) else {
+            self.pending_exports.push(PendingExport::Opaque {
+                exported_name: name,
+            });
+            return;
+        };
+        if python_is_all_alias_value(value, self.bytes) {
+            self.note_all_alias();
         }
         match value.kind() {
             "lambda" => {
@@ -2448,9 +2481,7 @@ impl Extractor<'_> {
         };
         // Walrus bindings anywhere in the target subtree (subscripted slices
         // such as `d[h := 1] += 2`) bind at module scope too.
-        let mut target_walrus = Vec::new();
-        self.collect_walrus_names(left, &mut target_walrus);
-        self.record_walrus_names(target_walrus);
+        self.record_walrus_in(left);
         if self.subtree_has_all_subscript(left) {
             self.mark_all_unresolved();
             self.record_python_opaque("__all__".to_owned());
@@ -2466,15 +2497,8 @@ impl Extractor<'_> {
         }
         // Walrus bindings / `__all__` mutations hiding in the RHS bind
         // module names too (`x += (f := 42)`).
-        let mut walrus = Vec::new();
-        if let Some(right) = node.child_by_field_name("right") {
-            self.collect_walrus_names(right, &mut walrus);
-        }
-        for name in walrus {
-            if name == "__all__" {
-                self.mark_all_unresolved();
-            }
-            self.record_python_opaque(name);
+        if node.child_by_field_name("right").is_some() {
+            self.scan_rhs_walrus(node);
         }
         if left.kind() == "identifier"
             && let Some(name) = node_text(&left, self.bytes).map(str::to_owned)
@@ -2509,15 +2533,10 @@ impl Extractor<'_> {
     }
 
     fn record_python_all_assignment(&mut self, node: tree_sitter::Node<'_>) {
-        match node
-            .child_by_field_name("right")
-            .and_then(|right| python_all_literal(right, self.bytes))
-        {
-            Some(names) => {
-                self.all_export_names = Some(names);
-                self.all_export_unresolved = false;
-            }
-            None => self.mark_all_unresolved(),
+        if let Some(value) = python_terminal_assignment_value(node) {
+            self.record_all_value(value);
+        } else {
+            self.mark_all_unresolved();
         }
     }
 
@@ -2529,7 +2548,7 @@ impl Extractor<'_> {
         let names = node
             .child_by_field_name("right")
             .and_then(|right| python_all_literal(right, self.bytes));
-        if !is_plus_equals || self.all_export_unresolved {
+        if !is_plus_equals || self.all_export_unresolved || self.all_alias_seen {
             self.mark_all_unresolved();
             return;
         }
@@ -2573,15 +2592,7 @@ impl Extractor<'_> {
         // A walrus inside the arguments binds a module name too
         // (`__all__.append((f := 42))`), and the argument is evaluated before
         // the mutation, so record it first.
-        let mut walrus = Vec::new();
-        self.collect_walrus_names(arguments, &mut walrus);
-        for name in walrus {
-            if name == "__all__" {
-                self.mark_all_unresolved();
-            } else {
-                self.record_python_opaque(name);
-            }
-        }
+        self.record_walrus_in(arguments);
         let mut cursor = arguments.walk();
         let args: Vec<tree_sitter::Node<'_>> = arguments.named_children(&mut cursor).collect();
         let literal_name = |index: usize| -> Option<String> {
@@ -2599,7 +2610,7 @@ impl Extractor<'_> {
             _ => None,
         };
         match update {
-            Some(names) if !self.all_export_unresolved => {
+            Some(names) if !self.all_export_unresolved && !self.all_alias_seen => {
                 if let Some(current) = self.all_export_names.as_mut() {
                     for name in names {
                         if !current.contains(&name) {
@@ -2664,10 +2675,25 @@ impl Extractor<'_> {
         }
     }
 
-    /// Collect names bound by walrus operators (`(x := ...)`) anywhere in
-    /// an expression subtree, plus `"__all__"` when a `__all__` method
-    /// call (mutation) appears. Does not descend into nested scopes.
-    fn collect_walrus_names(&self, node: tree_sitter::Node<'_>, out: &mut Vec<String>) {
+    /// Collect names bound by walrus operators (`(x := ...)`) for the
+    /// compound-binding collector, whose events are opaque by design.
+    fn collect_walrus_names(&mut self, node: tree_sitter::Node<'_>, out: &mut Vec<String>) {
+        let mut bindings = Vec::new();
+        self.collect_walrus_bindings(node, &mut bindings);
+        out.extend(
+            bindings
+                .into_iter()
+                .map(|binding| binding.name().to_owned()),
+        );
+    }
+
+    /// Collect walrus bindings in evaluation order. A lambda's default
+    /// parameters are evaluated in the enclosing scope; its body is not.
+    fn collect_walrus_bindings<'tree>(
+        &mut self,
+        node: tree_sitter::Node<'tree>,
+        out: &mut Vec<WalrusBinding<'tree>>,
+    ) {
         match node.kind() {
             "function_definition" | "class_definition" | "decorated_definition" => {}
             "lambda" => {
@@ -2680,40 +2706,40 @@ impl Extractor<'_> {
                     if body.is_some_and(|body| body.id() == child.id()) {
                         continue;
                     }
-                    self.collect_walrus_names(child, out);
+                    self.collect_walrus_bindings(child, out);
                 }
             }
             "named_expression" => {
+                if let Some(value) = node.child_by_field_name("value") {
+                    self.collect_walrus_bindings(value, out);
+                }
                 if let Some(name) = node
                     .child_by_field_name("name")
                     .and_then(|name_node| node_text(&name_node, self.bytes))
-                    && !out.iter().any(|existing| existing == name)
+                    .map(str::to_owned)
+                    && let Some(value) = node.child_by_field_name("value")
                 {
-                    out.push(name.to_owned());
-                }
-                if let Some(value) = node.child_by_field_name("value") {
-                    self.collect_walrus_names(value, out);
+                    out.push(WalrusBinding::Value { name, value });
                 }
             }
             "call" => {
+                // Arguments are evaluated before the call mutates `__all__`.
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    self.collect_walrus_bindings(child, out);
+                }
                 if let Some(function) = node.child_by_field_name("function")
                     && function.kind() == "attribute"
                     && let Some(object) = function.child_by_field_name("object")
                     && self.is_all_identifier(object)
-                    && !out.iter().any(|existing| existing == "__all__")
                 {
-                    out.push("__all__".to_owned());
-                }
-                // Arguments can still bind names (`__all__.append((f := 42))`).
-                let mut cursor = node.walk();
-                for child in node.named_children(&mut cursor) {
-                    self.collect_walrus_names(child, out);
+                    out.push(WalrusBinding::AllMutation);
                 }
             }
             _ => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
-                    self.collect_walrus_names(child, out);
+                    self.collect_walrus_bindings(child, out);
                 }
             }
         }
@@ -2821,19 +2847,27 @@ impl Extractor<'_> {
                     // (`d[h := 1] = 'a'`) bind at module scope too.
                     self.collect_walrus_names(left, out);
                 }
+                if python_terminal_assignment_value(node)
+                    .is_some_and(|terminal| python_is_all_alias_value(terminal, self.bytes))
+                {
+                    self.note_all_alias();
+                }
                 if let Some(right) = node.child_by_field_name("right") {
                     self.collect_python_bound_names(right, out);
                 }
             }
             "named_expression" => {
+                if let Some(value) = node.child_by_field_name("value") {
+                    if python_is_all_alias_value(value, self.bytes) {
+                        self.note_all_alias();
+                    }
+                    self.collect_python_bound_names(value, out);
+                }
                 if let Some(name) = node
                     .child_by_field_name("name")
                     .and_then(|name_node| node_text(&name_node, self.bytes))
                 {
                     out.push(name.to_owned());
-                }
-                if let Some(value) = node.child_by_field_name("value") {
-                    self.collect_python_bound_names(value, out);
                 }
             }
             "for_statement" => {

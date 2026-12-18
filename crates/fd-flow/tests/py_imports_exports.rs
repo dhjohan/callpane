@@ -938,6 +938,234 @@ fn parenthesized_all_receivers_are_seen() {
     assert!(dynamic.all_export_unresolved, "{dynamic:?}");
 }
 
+fn local_binding_ids(result: &fd_flow::RevisionAnalysisResult, name: &str) -> Vec<NodeId> {
+    result
+        .exports
+        .iter()
+        .filter_map(|edge| match edge {
+            ExportBinding::Local {
+                exported_name,
+                callable,
+            } if exported_name == name => Some(callable.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn all_aliases_permanently_poison_the_module_export_list() {
+    for src in [
+        "def g():\n    return 1\n\n__all__ = ['g']\nalias = __all__\nalias.clear()\n",
+        "def g():\n    return 1\n\n__all__ = ['g']\nouter = alias = __all__\nalias.clear()\n",
+        "def g():\n    return 1\n\n__all__ = ['g']\n(alias := __all__)\nalias.clear()\n",
+        "def g():\n    return 1\n\nif x:\n    alias = __all__\n\n__all__ = ['g']\nalias.clear()\n",
+        "def g():\n    return 1\n\nif x:\n    alias = __all__\n\nalias.clear()\n__all__ = ['g']\n",
+        "def g():\n    return 1\n\n__all__ = ['g']\nalias = __all__\n__all__ = ['g']\nalias.clear()\n",
+    ] {
+        let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+        assert_eq!(result.all_export_names, None, "{src:?}: {result:?}");
+        assert!(result.all_export_unresolved, "{src:?}: {result:?}");
+    }
+
+    let nested = analyze(&py_input(
+        "src/main.py",
+        "def g():\n    return 1\n\ndef make_alias():\n    alias = __all__\n\n__all__ = ['g']\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(nested.all_export_names, Some(vec!["g".to_owned()]));
+    assert!(!nested.all_export_unresolved, "{nested:?}");
+}
+
+#[test]
+fn chained_all_assignments_use_the_terminal_literal() {
+    for src in [
+        "__all__ = f = ['g']\n",
+        "f = __all__ = ('g',)\n",
+        "__all__ = first = second = ['g', 'h']\n",
+    ] {
+        let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+        let expected: Vec<String> = if src.contains("'h'") {
+            vec!["g".to_owned(), "h".to_owned()]
+        } else {
+            vec!["g".to_owned()]
+        };
+        assert_eq!(
+            result.all_export_names,
+            Some(expected),
+            "{src:?}: {result:?}"
+        );
+        assert!(!result.all_export_unresolved, "{src:?}: {result:?}");
+    }
+
+    let dynamic =
+        analyze(&py_input("src/main.py", "__all__ = f = NAMES\n")).expect("fixture must analyze");
+    assert!(dynamic.all_export_names.is_none());
+    assert!(dynamic.all_export_unresolved);
+}
+
+#[test]
+fn all_in_a_destructuring_pattern_is_unresolved() {
+    for src in [
+        "__all__, y = ('a', 'b')\n",
+        "y, __all__ = ('a', 'b')\n",
+        "x, __all__, y = ('a', 'b', 'c')\n",
+        "__all__, *rest = ('a', 'b', 'c')\n",
+        "(__all__,) = ('ab',)\n",
+    ] {
+        let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+        assert_eq!(result.all_export_names, None, "{src:?}: {result:?}");
+        assert!(result.all_export_unresolved, "{src:?}: {result:?}");
+    }
+}
+
+#[test]
+fn walrus_values_keep_the_binding_live_at_module_scope() {
+    let lambda =
+        analyze(&py_input("src/main.py", "(f := lambda: 1)\n")).expect("fixture must analyze");
+    let lambda_ids: Vec<NodeId> = lambda
+        .callables
+        .iter()
+        .filter(|callable| callable.kind == fd_flow::CallableKind::Closure)
+        .map(|callable| callable.id.clone())
+        .collect();
+    assert_eq!(lambda_ids.len(), 1, "{lambda:?}");
+    assert_eq!(local_binding_ids(&lambda, "f"), lambda_ids, "{lambda:?}");
+
+    let source = analyze(&py_input(
+        "src/main.py",
+        "from b import imported\n(f := imported)\n",
+    ))
+    .expect("fixture must analyze");
+    assert!(
+        source.exports.iter().any(|edge| matches!(
+            edge,
+            ExportBinding::ReExport {
+                exported_name,
+                source_name,
+                ..
+            } if exported_name == "f" && source_name == "imported"
+        )),
+        "{source:?}"
+    );
+
+    let local_alias = analyze(&py_input(
+        "src/main.py",
+        "def source():\n    return 1\n\n(f := source)\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(
+        local_binding_ids(&local_alias, "f"),
+        vec![callable_id(&local_alias, "source")],
+        "{local_alias:?}"
+    );
+
+    let non_callable =
+        analyze(&py_input("src/main.py", "(f := 42)\n")).expect("fixture must analyze");
+    assert_eq!(provider_positions(&non_callable, "f"), vec!["opaque"]);
+}
+
+#[test]
+fn walrus_values_in_nested_evaluation_positions_keep_their_values() {
+    let assert_case = analyze(&py_input(
+        "src/main.py",
+        "def source():\n    return 1\n\nassert (f := source)\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(
+        local_binding_ids(&assert_case, "f"),
+        vec![callable_id(&assert_case, "source")]
+    );
+
+    let rhs = analyze(&py_input(
+        "src/main.py",
+        "def source():\n    return 1\n\nx = (f := source)\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(
+        local_binding_ids(&rhs, "f"),
+        vec![callable_id(&rhs, "source")]
+    );
+
+    let decorator = analyze(&py_input(
+        "src/main.py",
+        "def source():\n    return 1\n\n@deco((f := source))\ndef decorated():\n    return 2\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(
+        local_binding_ids(&decorator, "f"),
+        vec![callable_id(&decorator, "source")]
+    );
+
+    let all_arg = analyze(&py_input(
+        "src/main.py",
+        "def source():\n    return 1\n\n__all__ = ['f']\n__all__.append((f := source))\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(
+        local_binding_ids(&all_arg, "f"),
+        vec![callable_id(&all_arg, "source")]
+    );
+    assert!(all_arg.all_export_unresolved);
+}
+
+#[test]
+fn walrus_order_and_scopes_are_preserved() {
+    let final_opaque = analyze(&py_input("src/main.py", "((f := lambda: 1), (f := 42))\n"))
+        .expect("fixture must analyze");
+    assert_eq!(
+        provider_positions(&final_opaque, "f"),
+        vec!["local", "opaque"]
+    );
+
+    let final_lambda = analyze(&py_input("src/main.py", "((f := 42), (f := lambda: 1))\n"))
+        .expect("fixture must analyze");
+    assert_eq!(
+        provider_positions(&final_lambda, "f"),
+        vec!["opaque", "local"]
+    );
+
+    let conditional = analyze(&py_input("src/main.py", "if x:\n    (f := lambda: 1)\n"))
+        .expect("fixture must analyze");
+    assert_eq!(provider_positions(&conditional, "f"), vec!["opaque"]);
+
+    let nested = analyze(&py_input(
+        "src/main.py",
+        "def outer():\n    (f := lambda: 1)\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&nested, "f"), Vec::<&str>::new());
+}
+
+#[test]
+fn comments_do_not_defeat_parenthesized_all_receivers() {
+    let literal = analyze(&py_input(
+        "src/main.py",
+        "__all__ = ['a']\n(\n    # leading comment\n    __all__\n).append('b')\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(
+        literal.all_export_names,
+        Some(vec!["a".to_owned(), "b".to_owned()])
+    );
+    assert!(!literal.all_export_unresolved);
+
+    let mutated = analyze(&py_input(
+        "src/main.py",
+        "__all__ = ['g']\n(\n    # leading comment\n    __all__\n)[0] = 'h'\n",
+    ))
+    .expect("fixture must analyze");
+    assert!(mutated.all_export_names.is_none());
+    assert!(mutated.all_export_unresolved);
+
+    let trailing = analyze(&py_input(
+        "src/main.py",
+        "__all__ = ['g']\n(__all__ # trailing comment\n)[0] = 'h'\n",
+    ))
+    .expect("fixture must analyze");
+    assert!(trailing.all_export_names.is_none());
+    assert!(trailing.all_export_unresolved);
+}
+
 #[test]
 fn walrus_in_subscript_assignment_rhs_shadows_defs() {
     let tuple_form = analyze(&py_input(

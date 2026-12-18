@@ -1615,6 +1615,91 @@ fn a_class_body_call_does_not_claim_the_module_binding_over_a_method() {
 }
 
 #[test]
+fn an_all_alias_poisons_a_star_lookup_after_the_list_is_emptied() {
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from b import *\ndef local():\n    pass\ndef caller():\n    g()\n",
+    );
+    let poisoned = unchanged(
+        RevisionSide::New,
+        "b.py",
+        "def g():\n    return 1\n\n__all__ = ['g']\nalias = __all__\nalias.clear()\n",
+    );
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), poisoned]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "g");
+    assert_eq!(resolved.level, TruthLevel::Unresolved, "{resolved:?}");
+    assert!(resolved.candidates.is_empty(), "{resolved:?}");
+
+    let chained = unchanged(
+        RevisionSide::New,
+        "b.py",
+        "def g():\n    return 1\n\n__all__ = ['g']\nouter = alias = __all__\nalias.clear()\n",
+    );
+    let a2 = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from b import *\ndef caller():\n    g()\n",
+    );
+    let graph2 = graph_of(RevisionSide::New, vec![a2.clone(), chained]);
+    let resolved2 = site_by_callee(&a2, &resolve_file_with_graph(&a2, &graph2), "g");
+    assert_eq!(resolved2.level, TruthLevel::Unresolved, "{resolved2:?}");
+}
+
+#[test]
+fn a_literal_chained_all_assignment_keeps_a_star_binding_searchable() {
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from b import *\ndef caller():\n    g()\n",
+    );
+    let b = unchanged(
+        RevisionSide::New,
+        "b.py",
+        "def g():\n    return 1\n\n__all__ = f = ['g']\n",
+    );
+    let expected = callable_named(&b, "g");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), b]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "g");
+    assert_eq!(resolved.level, TruthLevel::PossibleCall, "{resolved:?}");
+    assert_eq!(resolved.callee, Some(expected));
+}
+
+#[test]
+fn a_walrus_bound_import_resolves_as_an_export_binding() {
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from b import f\ndef caller():\n    f()\n",
+    );
+    let b = unchanged(RevisionSide::New, "b.py", "from c import g\n(f := g)\n");
+    let c = unchanged(RevisionSide::New, "c.py", "def g():\n    return 1\n");
+    let expected = callable_named(&c, "g");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), b, c]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::PossibleCall, "{resolved:?}");
+    assert_eq!(resolved.callee, Some(expected));
+}
+
+#[test]
+fn a_commented_parenthesized_all_subscript_poisons_a_star_lookup() {
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from b import *\ndef caller():\n    g()\n",
+    );
+    let b = unchanged(
+        RevisionSide::New,
+        "b.py",
+        "def g():\n    return 1\n\n__all__ = ['g']\n(\n    # leading comment\n    __all__\n)[0] = 'h'\n",
+    );
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), b]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "g");
+    assert_eq!(resolved.level, TruthLevel::Unresolved, "{resolved:?}");
+    assert!(resolved.candidates.is_empty(), "{resolved:?}");
+}
+
+#[test]
 fn repeated_defs_stay_ambiguous_at_a_nested_call_site() {
     // The nested call cannot be attributed to either definition without a
     // scope model; both are reported, neither is claimed.
