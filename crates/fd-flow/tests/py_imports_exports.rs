@@ -953,7 +953,7 @@ fn local_binding_ids(result: &fd_flow::RevisionAnalysisResult, name: &str) -> Ve
 }
 
 #[test]
-fn all_aliases_poison_the_module_export_list_until_it_is_known_afresh() {
+fn all_aliases_permanently_poison_the_module_export_list() {
     for src in [
         "def g():\n    return 1\n\n__all__ = ['g']\nalias = __all__\nalias.clear()\n",
         "def g():\n    return 1\n\n__all__ = ['g']\nouter = alias = __all__\nalias.clear()\n",
@@ -1001,6 +1001,21 @@ fn chained_all_assignments_use_the_terminal_literal() {
         analyze(&py_input("src/main.py", "__all__ = f = NAMES\n")).expect("fixture must analyze");
     assert!(dynamic.all_export_names.is_none());
     assert!(dynamic.all_export_unresolved);
+}
+
+#[test]
+fn all_in_a_destructuring_pattern_is_unresolved() {
+    for src in [
+        "__all__, y = ('a', 'b')\n",
+        "y, __all__ = ('a', 'b')\n",
+        "x, __all__, y = ('a', 'b', 'c')\n",
+        "__all__, *rest = ('a', 'b', 'c')\n",
+        "(__all__,) = ('ab',)\n",
+    ] {
+        let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+        assert_eq!(result.all_export_names, None, "{src:?}: {result:?}");
+        assert!(result.all_export_unresolved, "{src:?}: {result:?}");
+    }
 }
 
 #[test]

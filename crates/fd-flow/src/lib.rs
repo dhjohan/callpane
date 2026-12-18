@@ -2369,18 +2369,15 @@ impl Extractor<'_> {
             }
             return;
         }
-        let terminal = python_terminal_assignment_value(node);
         let mut names = Vec::new();
         self.collect_pattern_names(left, &mut names);
         for name in names {
             if name == "__all__" {
-                if let Some(terminal) = terminal {
-                    self.record_python_opaque(name.clone());
-                    self.record_all_value(terminal);
-                } else {
-                    self.record_python_opaque(name);
-                    self.mark_all_unresolved();
-                }
+                // A pattern destructures the RHS, so `__all__` receives one
+                // element rather than the whole literal. The contents cannot
+                // be inferred from the container's literal shape here.
+                self.record_python_opaque(name);
+                self.mark_all_unresolved();
             } else {
                 self.record_python_opaque(name);
             }
