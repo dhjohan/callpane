@@ -43,7 +43,12 @@ analysis so a file whose presence, length, or mtime changed after `Open` fails
 as stale rather than being mixed with the old manifest, and the local manifest
 brackets each worktree read with agreeing before/after fingerprints (bounded
 retries, then a typed build error) so an entry changing mid-build fails closed
-instead of pairing old metadata with new bytes. Each analyzed side also
+instead of pairing old metadata with new bytes. Gitlink (submodule) entries are
+a distinct non-analyzable class: a mode-`160000` tree entry names a commit in
+another repository (whose object may not exist in this object database), so both
+manifest flavors record it as `submodule` and never read, hash, or sniff it, and
+the engine skips both sides as `unsupportedTarget` with a notice rather than
+failing the whole analysis. Each analyzed side also
 carries a code-free projection (`SideProjection`; ADR 0009): the nodes referenced
 by the raw `changed`/`impacted`/`boundaries` evidence, sorted in `NodeId` order,
 with evidence expressed as per-side indices; raw evidence stays authoritative.

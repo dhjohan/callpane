@@ -48,9 +48,30 @@ impl Fixture {
     /// Stage everything and commit, returning the new commit OID.
     fn commit_all(&self, message: &str) -> String {
         git(&self.root, &["add", "-A"]);
+        self.commit_staged(message)
+    }
+
+    /// Commit the index as staged, returning the new commit OID. Used for
+    /// fixtures that stage a gitlink directly (never `add -A`, which would
+    /// stage a deletion when the submodule directory is absent).
+    fn commit_staged(&self, message: &str) -> String {
         git(&self.root, &["commit", "-q", "-m", message]);
         git(&self.root, &["rev-parse", "HEAD"])
     }
+}
+
+/// Stage a gitlink at `path` pointing at `oid_hex` (the OID need not exist in
+/// this object database, exactly like a real submodule's commit).
+fn stage_gitlink(fixture: &Fixture, path: &str, oid_hex: &str) {
+    git(
+        fixture.root(),
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{oid_hex},{path}"),
+        ],
+    );
 }
 
 // The Git CLI is used only for fixture setup. CI has Git installed, and these
@@ -482,4 +503,129 @@ fn manifest_fingerprints_bracket_their_content_read_and_stay_fresh_after_build()
             fresh
         );
     }
+}
+
+// A gitlink (submodule) path's worktree side is a nested repository whose
+// contents are never read, hashed, or sniffed, and whose commit object may
+// not exist in the parent's object database at all. These fixtures stage the
+// gitlink with `update-index --cacheinfo` (the referenced OID is deliberately
+// absent) and never run `add -A`, so the absent directory never stages a
+// deletion. Before the fix, the binary sniff tried to read the absent commit
+// object and failed the WHOLE manifest with "object not found".
+
+#[test]
+fn a_committed_submodule_with_a_worktree_directory_reports_modified_and_a_notice() {
+    let fixture = Fixture::new();
+    fixture.write("main.rs", b"fn a() {}\n");
+    fixture.commit_all("base");
+    stage_gitlink(
+        &fixture,
+        "vendor",
+        "0123456789abcdef0123456789abcdef01234567",
+    );
+    fixture.commit_staged("submodule");
+    // The checked-out submodule directory is present. Its contents are never
+    // read; only its presence is recorded.
+    fs::create_dir(fixture.root().join("vendor")).expect("create submodule directory");
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, false)
+        .expect("a submodule must not fail the local manifest build");
+    let vendor = entry(&manifest, b"vendor");
+    assert!(vendor.submodule, "the gitlink entry is a submodule");
+    assert_eq!(
+        vendor.status,
+        ChangeStatus::Modified,
+        "a present submodule checkout reports as Modified: its own HEAD is never compared"
+    );
+    assert!(!vendor.binary, "a gitlink has no blob here to sniff");
+    assert_eq!(
+        vendor.staged_status, None,
+        "HEAD and index carry the same gitlink"
+    );
+    assert_eq!(
+        vendor.worktree_status, None,
+        "the index-to-worktree comparison is never computed for a submodule"
+    );
+    assert!(
+        manifest.notices.iter().any(|notice| {
+            notice.level == fd_core::NoticeLevel::Warning
+                && notice.message.contains("vendor")
+                && notice.message.contains("submodule")
+        }),
+        "a structured notice must record the skip, got {:?}",
+        manifest.notices
+    );
+    assert!(
+        !manifest.entries.iter().any(|e| e.path == b"main.rs"),
+        "unchanged files do not appear"
+    );
+}
+
+#[test]
+fn a_committed_submodule_absent_from_the_worktree_reports_deleted() {
+    let fixture = Fixture::new();
+    fixture.write("main.rs", b"fn a() {}\n");
+    fixture.commit_all("base");
+    stage_gitlink(
+        &fixture,
+        "vendor",
+        "0123456789abcdef0123456789abcdef01234567",
+    );
+    fixture.commit_staged("submodule");
+    // The submodule directory is NOT created: the worktree side is absent.
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, false)
+        .expect("an absent submodule must not fail the local manifest build");
+    let vendor = entry(&manifest, b"vendor");
+    assert!(vendor.submodule);
+    assert_eq!(
+        vendor.status,
+        ChangeStatus::Deleted,
+        "HEAD has the gitlink, the worktree does not"
+    );
+    assert!(!vendor.binary);
+    assert!(manifest.notices.iter().any(|notice| notice
+        .message
+        .contains("vendor")
+        && notice.message.contains("submodule")));
+}
+
+#[test]
+fn a_newly_staged_submodule_directory_reports_added() {
+    let fixture = Fixture::new();
+    fixture.write("main.rs", b"fn a() {}\n");
+    fixture.commit_all("base");
+    // Stage a gitlink WITHOUT committing: HEAD has no gitlink, the index does.
+    stage_gitlink(
+        &fixture,
+        "vendor",
+        "0123456789abcdef0123456789abcdef01234567",
+    );
+    fs::create_dir(fixture.root().join("vendor")).expect("create submodule directory");
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, false)
+        .expect("a staged submodule must not fail the local manifest build");
+    let vendor = entry(&manifest, b"vendor");
+    assert!(vendor.submodule);
+    assert_eq!(
+        vendor.status,
+        ChangeStatus::Added,
+        "HEAD lacks the gitlink, the index and worktree have it"
+    );
+    assert!(!vendor.binary);
+    assert_eq!(
+        vendor.staged_status,
+        Some(ChangeStatus::Added),
+        "HEAD absent + index gitlink is a staged addition"
+    );
+    assert!(manifest.notices.iter().any(|notice| notice
+        .message
+        .contains("vendor")
+        && notice.message.contains("submodule")));
 }

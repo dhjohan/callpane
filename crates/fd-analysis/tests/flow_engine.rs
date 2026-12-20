@@ -372,6 +372,135 @@ fn binary_files_are_skipped_with_a_notice() {
 }
 
 #[test]
+fn a_submodule_entry_is_skipped_with_a_notice_and_never_read() {
+    let fixture = Fixture::new();
+    fixture.write("ok.ts", "export const a = 1;\n");
+    fixture.commit_all("c1");
+    // Commit a gitlink whose OID is not in this object database: a real
+    // submodule's commit lives in the submodule's own ODB. Before the fix,
+    // the flow read the gitlink as a blob and failed the WHOLE analysis.
+    git(
+        fixture.root(),
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000,0123456789abcdef0123456789abcdef01234567,vendor",
+        ],
+    );
+    git(fixture.root(), &["commit", "-q", "-m", "submodule"]);
+    // Modify ok.ts in the worktree so the local manifest also has a normal
+    // entry; the submodule directory itself is never created.
+    fixture.write("ok.ts", "export const a = 2;\n");
+
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    assert!(
+        flow_failed(&events).is_empty(),
+        "a submodule is a per-file condition, not a whole-analysis failure: {events:?}"
+    );
+    let report = flow_ready(&events)[0];
+    let vendor = file_report(report, b"vendor");
+    assert!(
+        matches!(
+            vendor.old,
+            SideOutcome::Skipped {
+                suppression: RevisionSuppression::UnsupportedTarget
+            }
+        ),
+        "old side must be Skipped(UnsupportedTarget): {vendor:?}"
+    );
+    assert!(
+        matches!(
+            vendor.new,
+            SideOutcome::Skipped {
+                suppression: RevisionSuppression::UnsupportedTarget
+            }
+        ),
+        "new side must be Skipped(UnsupportedTarget): {vendor:?}"
+    );
+    let notices: Vec<_> = report
+        .notices
+        .iter()
+        .filter(|notice| notice.message.contains("vendor"))
+        .collect();
+    assert_eq!(
+        notices.len(),
+        1,
+        "exactly one notice for the submodule: {report:?}"
+    );
+    assert_eq!(notices[0].level, NoticeLevel::Info);
+    // The analysis as a whole still succeeds and analyzes the other file.
+    let ok = file_report(report, b"ok.ts");
+    assert!(
+        matches!(ok.new, SideOutcome::Analyzed { .. }),
+        "the text file must still be analyzed: {ok:?}"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn a_submodule_entry_in_a_range_is_skipped_without_blob_reads() {
+    let fixture = Fixture::new();
+    fixture.write("ok.ts", "export const a = 1;\n");
+    let from = fixture.commit_all("c1");
+    // Add a gitlink whose OID is absent from this object database.
+    git(
+        fixture.root(),
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000,0123456789abcdef0123456789abcdef01234567,vendor",
+        ],
+    );
+    git(fixture.root(), &["commit", "-q", "-m", "submodule"]);
+    let to = git_output(fixture.root(), &["rev-parse", "HEAD"]);
+
+    let handle = spawn(fixture.root());
+    handle.send(EngineCommand::Open {
+        target: DiffTarget::Range { from, to },
+        generation: 1,
+    });
+    let events = drain_until(&handle, is_opened, 4000);
+    assert!(
+        is_opened(&events),
+        "the range session must open: {events:?}"
+    );
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    assert!(
+        flow_failed(&events).is_empty(),
+        "a submodule in a range must not fail the whole analysis: {events:?}"
+    );
+    let report = flow_ready(&events)[0];
+    let vendor = file_report(report, b"vendor");
+    assert!(
+        matches!(
+            vendor.old,
+            SideOutcome::Skipped {
+                suppression: RevisionSuppression::UnsupportedTarget
+            }
+        ),
+        "old side must be Skipped(UnsupportedTarget): {vendor:?}"
+    );
+    assert!(
+        matches!(
+            vendor.new,
+            SideOutcome::Skipped {
+                suppression: RevisionSuppression::UnsupportedTarget
+            }
+        ),
+        "new side must be Skipped(UnsupportedTarget): {vendor:?}"
+    );
+    handle.shutdown();
+}
+
+#[test]
 fn unsupported_languages_are_skipped_with_a_notice() {
     let fixture = Fixture::new();
     fixture.write("ok.ts", "export const a = 1;\n");

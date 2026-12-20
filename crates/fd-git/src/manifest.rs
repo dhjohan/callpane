@@ -21,6 +21,13 @@
 //! loose objects are prefix-inflated into a bounded output buffer — the whole
 //! file is never decoded for a sniff.
 //!
+//! Gitlink (submodule) entries are a distinct non-analyzable class: a tree
+//! entry of mode `160000` names a commit in ANOTHER repository, whose object
+//! may not even exist in this one. Such entries are recorded with
+//! [`FileChange::submodule`], never binary-sniffed (there is no blob here to
+//! sniff), and the engine skips them with a stated suppression instead of
+//! treating a per-file condition as a whole-analysis failure.
+//!
 //! Entries are sorted by canonical path bytes (no `HashMap` anywhere in
 //! output construction), and two distinct non-UTF-8 paths that would collapse
 //! to the same lossy display label are a typed error
@@ -60,6 +67,11 @@ pub struct FileChange {
     pub language: fd_core::Language,
     /// Whether either side's content looks binary (NUL in first 8000 bytes).
     pub binary: bool,
+    /// Whether the entry is a gitlink (submodule): a tree entry of mode
+    /// `160000` naming a commit in another repository. Its contents are never
+    /// read, hashed, or sniffed here; the engine skips it with a stated
+    /// suppression.
+    pub submodule: bool,
 }
 
 /// Status of a changed file. Unmerged/conflict is explicit, never fabricated content.
@@ -163,8 +175,17 @@ struct RawChange {
     old_path: Option<Vec<u8>>,
     status: ChangeStatus,
     /// The object whose prefix decides `binary`: the new side, or the old
-    /// side for deletions.
+    /// side for deletions. Unused when `submodule` is true.
     sniff: gix::ObjectId,
+    /// Whether either side of the change is a gitlink (submodule).
+    submodule: bool,
+}
+
+/// True when a tree entry mode names a gitlink (a submodule commit, mode
+/// `160000`). The referenced object lives in another repository's object
+/// database and may not exist here at all.
+pub(crate) fn is_gitlink_mode(mode: gix::objs::tree::EntryMode) -> bool {
+    mode.kind() == gix::objs::tree::EntryKind::Commit
 }
 
 impl RepoContext {
@@ -226,7 +247,14 @@ impl RepoContext {
         let mut entries = Vec::with_capacity(raw.len());
         let mut notices = Vec::new();
         for item in raw {
-            let binary = sniff_blob_binary(&repository, item.sniff, &mut notices)?;
+            // A gitlink names a commit in another repository: there is no
+            // blob here to sniff, and the commit object may not even exist
+            // in this object database, so the sniff is never attempted.
+            let binary = if item.submodule {
+                false
+            } else {
+                sniff_blob_binary(&repository, item.sniff, &mut notices)?
+            };
             let language = language_for_path_bytes(&item.path);
             entries.push(FileChange {
                 path: item.path,
@@ -234,6 +262,7 @@ impl RepoContext {
                 status: item.status,
                 language,
                 binary,
+                submodule: item.submodule,
             });
         }
         Ok(Manifest {
@@ -263,6 +292,7 @@ fn record_change(change: gix::object::tree::diff::Change<'_, '_, '_>, raw: &mut 
                 old_path: None,
                 status: ChangeStatus::Added,
                 sniff: id.detach(),
+                submodule: is_gitlink_mode(entry_mode),
             });
         }
         Change::Deletion {
@@ -278,8 +308,10 @@ fn record_change(change: gix::object::tree::diff::Change<'_, '_, '_>, raw: &mut 
                 path: bstr_bytes(location).to_vec(),
                 old_path: None,
                 status: ChangeStatus::Deleted,
-                // The new side is absent; sniff the old blob.
+                // The new side is absent; sniff the old blob (unless the
+                // entry is a gitlink, where the sniff is skipped).
                 sniff: id.detach(),
+                submodule: is_gitlink_mode(entry_mode),
             });
         }
         Change::Modification {
@@ -305,6 +337,7 @@ fn record_change(change: gix::object::tree::diff::Change<'_, '_, '_>, raw: &mut 
                 old_path: None,
                 status,
                 sniff: id.detach(),
+                submodule: is_gitlink_mode(previous_entry_mode) || is_gitlink_mode(entry_mode),
             });
         }
         Change::Rewrite {
@@ -336,6 +369,7 @@ fn record_change(change: gix::object::tree::diff::Change<'_, '_, '_>, raw: &mut 
                 old_path,
                 status,
                 sniff: id.detach(),
+                submodule: is_gitlink_mode(source_entry_mode) || is_gitlink_mode(entry_mode),
             });
         }
     }

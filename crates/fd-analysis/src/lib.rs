@@ -914,6 +914,10 @@ struct FlowEntry {
     status: ChangeStatus,
     language: Language,
     binary: bool,
+    /// Whether the entry is a gitlink (submodule). Its contents live in
+    /// another repository and are never read: both sides are skipped with a
+    /// stated suppression before any freshness check or read.
+    submodule: bool,
     /// The local worktree state captured by the manifest. Committed ranges
     /// have no worktree side to revalidate.
     worktree_fingerprint: Option<WorktreeFingerprint>,
@@ -926,6 +930,7 @@ impl FlowEntry {
         status: ChangeStatus,
         language: Language,
         binary: bool,
+        submodule: bool,
         worktree_fingerprint: Option<WorktreeFingerprint>,
     ) -> Self {
         Self {
@@ -934,6 +939,7 @@ impl FlowEntry {
             status,
             language,
             binary,
+            submodule,
             worktree_fingerprint,
         }
     }
@@ -1029,6 +1035,7 @@ fn run_flow_analysis_with_deadline(
                     entry.status,
                     entry.language,
                     entry.binary,
+                    entry.submodule,
                     None,
                 )
             })
@@ -1043,6 +1050,7 @@ fn run_flow_analysis_with_deadline(
                     entry.status,
                     entry.language,
                     entry.binary,
+                    entry.submodule,
                     Some(entry.fingerprint.clone()),
                 )
             })
@@ -1181,6 +1189,26 @@ fn prepare_flow_entry(
     state: &mut FlowAnalysisState<'_>,
 ) -> Result<PreparedEntry, FlowFailureReason> {
     let label = crate::projection::display_path(&entry.path);
+    // A submodule (gitlink) entry is a per-file non-analyzable condition:
+    // its contents live in another repository and may not even exist in this
+    // object database. Skip BOTH sides with a stated suppression BEFORE any
+    // freshness check or read, so the worktree directory is never statted or
+    // read as a source file and a missing submodule commit never becomes a
+    // whole-analysis read failure.
+    if entry.submodule {
+        state.notices.push(Notice {
+            level: NoticeLevel::Info,
+            message: format!("{label}: submodule entry skipped (contents are not analyzed)"),
+        });
+        return Ok(PreparedEntry {
+            path: entry.path.clone(),
+            old_path: entry.old_path.clone(),
+            status: entry.status,
+            language: entry.language,
+            old: PreparedSide::Skipped(RevisionSuppression::UnsupportedTarget),
+            new: PreparedSide::Skipped(RevisionSuppression::UnsupportedTarget),
+        });
+    }
     let old_present = entry.status != ChangeStatus::Added;
     let new_present = entry.status != ChangeStatus::Deleted;
     // Every local entry is validated before ANY manifest-based shortcut
@@ -2282,6 +2310,7 @@ mod deadline_tests {
             status: ChangeStatus::Added,
             language: Language::TypeScript,
             binary: false,
+            submodule: false,
             fingerprint,
         }
     }

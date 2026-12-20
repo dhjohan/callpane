@@ -674,3 +674,99 @@ fn packed_blob_beyond_budget_is_skipped_with_a_notice_not_a_full_decode() {
         "binary detection is skipped, not falsely claimed"
     );
 }
+
+// A gitlink (submodule) entry is mode 160000 and names a commit in ANOTHER
+// repository; that commit object typically does not exist in the parent's
+// object database. These fixtures stage the gitlink with `update-index
+// --cacheinfo` and commit WITHOUT `add -A`, so the absent worktree directory
+// never stages a deletion. The referenced OID is deliberately not present in
+// the ODB: the manifest must never try to read or sniff it.
+
+/// Stage a gitlink at `path` pointing at `oid_hex`, then commit the index.
+fn stage_gitlink(fixture: &Fixture, path: &str, oid_hex: &str) {
+    git(
+        fixture.root(),
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{oid_hex},{path}"),
+        ],
+    );
+    fixture.commit_staged("gitlink");
+}
+
+#[test]
+fn a_gitlink_entry_is_reported_as_a_submodule_without_any_blob_read() {
+    let fixture = Fixture::new();
+    fixture.write("main.rs", b"fn a() {}\n");
+    let c1 = fixture.commit_all("base");
+    // An OID that does not exist in this object database: a real submodule's
+    // commit lives in the submodule's own ODB.
+    stage_gitlink(
+        &fixture,
+        "vendor",
+        "0123456789abcdef0123456789abcdef01234567",
+    );
+    let c2 = git(fixture.root(), &["rev-parse", "HEAD"]);
+
+    let manifest = fixture
+        .context()
+        .range_manifest(&c1, &c2)
+        .expect("a gitlink must not fail the manifest build");
+    assert_eq!(manifest.entries.len(), 1);
+    let vendor = entry(&manifest, b"vendor");
+    assert!(vendor.submodule, "the gitlink entry is a submodule");
+    assert_eq!(vendor.status, ChangeStatus::Added);
+    assert!(
+        !vendor.binary,
+        "a gitlink has no blob here to sniff, so binary stays unclaimed"
+    );
+    assert_eq!(
+        vendor.language,
+        Language::Unknown,
+        "a gitlink path carries no analyzable language"
+    );
+}
+
+#[test]
+fn gitlink_pointer_changes_and_deletions_are_submodule_status_changes() {
+    let fixture = Fixture::new();
+    fixture.write("main.rs", b"fn a() {}\n");
+    fixture.commit_all("base");
+    stage_gitlink(
+        &fixture,
+        "vendor",
+        "1111111111111111111111111111111111111111",
+    );
+    let c_added = git(fixture.root(), &["rev-parse", "HEAD"]);
+    // Bump the gitlink pointer to a different (still absent) commit.
+    stage_gitlink(
+        &fixture,
+        "vendor",
+        "2222222222222222222222222222222222222222",
+    );
+    let c_bumped = git(fixture.root(), &["rev-parse", "HEAD"]);
+    // Remove the gitlink from the index.
+    git(fixture.root(), &["rm", "-q", "--cached", "vendor"]);
+    fixture.commit_staged("remove gitlink");
+    let c_removed = git(fixture.root(), &["rev-parse", "HEAD"]);
+
+    let context = fixture.context();
+
+    let bumped = context
+        .range_manifest(&c_added, &c_bumped)
+        .expect("gitlink bump manifest");
+    let bumped_entry = entry(&bumped, b"vendor");
+    assert!(bumped_entry.submodule);
+    assert_eq!(bumped_entry.status, ChangeStatus::Modified);
+    assert!(!bumped_entry.binary);
+
+    let removed = context
+        .range_manifest(&c_bumped, &c_removed)
+        .expect("gitlink removal manifest");
+    let removed_entry = entry(&removed, b"vendor");
+    assert!(removed_entry.submodule);
+    assert_eq!(removed_entry.status, ChangeStatus::Deleted);
+    assert!(!removed_entry.binary);
+}
