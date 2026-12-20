@@ -1272,3 +1272,60 @@ fn bare_chained_all_targets_still_claim_the_terminal_literal() {
     );
     assert!(!result.all_export_unresolved, "{result:?}");
 }
+
+#[test]
+fn grouping_parens_in_targets_bind_the_whole_value() {
+    // The pinned grammar parses a parenthesized assignment target `(x)` as a
+    // one-element `tuple_pattern`, never a `parenthesized_expression`. Grouping
+    // parentheses are NOT unpacking: CPython binds `(x) = v` as `x = v`, so a
+    // grouped `__all__` still receives the whole terminal literal, while a
+    // comma-carrying one-element tuple `(x,)` is a real unpack and poisons.
+    for src in [
+        "(__all__) = ['g']\n",
+        "f = (__all__) = ['g']\n",
+        "f = ((__all__)) = ['g']\n",
+        "(__all__) = ('g',)\n",
+    ] {
+        let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+        assert_eq!(
+            result.all_export_names,
+            Some(vec!["g".to_owned()]),
+            "{src:?}: {result:?}"
+        );
+        assert!(!result.all_export_unresolved, "{src:?}: {result:?}");
+    }
+
+    // A comma-carrying one-element tuple unpacks one element, so `__all__`
+    // receives an element rather than the list and must poison.
+    for src in [
+        "(__all__,) = ['g']\n",
+        "(__all__,) = ['g', 'h']\n",
+        "f = (__all__,) = ['g', 'h']\n",
+        "f = (__all__,) = ('g',)\n",
+    ] {
+        let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+        assert_eq!(result.all_export_names, None, "{src:?}: {result:?}");
+        assert!(result.all_export_unresolved, "{src:?}: {result:?}");
+    }
+}
+
+#[test]
+fn grouping_paren_target_claims_the_value_provider() {
+    // Value direction: a grouped identifier target `(g)` is a bare rebinding,
+    // so it claims the terminal value's provider (a lambda) instead of going
+    // opaque. The outer `f` and the grouped `g` both bind the lambda.
+    let result =
+        analyze(&py_input("src/main.py", "f = (g) = lambda: 1\n")).expect("fixture must analyze");
+    assert_eq!(provider_positions(&result, "f"), vec!["local"]);
+    assert_eq!(provider_positions(&result, "g"), vec!["local"]);
+    assert_eq!(
+        local_binding_ids(&result, "f"),
+        local_binding_ids(&result, "g"),
+        "{result:?}"
+    );
+
+    // A grouped target whose value is not callable stays opaque, matching a
+    // bare identifier rebinding to a non-callable value.
+    let literal = analyze(&py_input("src/main.py", "(g) = 1\n")).expect("fixture must analyze");
+    assert_eq!(provider_positions(&literal, "g"), vec!["opaque"]);
+}

@@ -356,12 +356,13 @@ impl WalrusBinding<'_> {
     }
 }
 
-/// Provenance of one collected chained-assignment target. A bare
-/// identifier target is rebound to the (single) terminal value, so ordinary
-/// value-binding semantics apply. A name bound inside a nested pattern
-/// receives one element of the unpacked value, never the value itself, so
-/// it must never claim the terminal value's provider or the literal `__all__`
-/// claim.
+/// Provenance of one collected chained-assignment target. A bare identifier
+/// target is rebound to the (single) terminal value, so ordinary value-binding
+/// semantics apply; grouping parentheses around it (`(x)`, `((x))`) are not
+/// unpacking and unwrap to this same case. A name bound inside a real unpack
+/// pattern (a comma-carrying tuple/list or a star) receives one element of the
+/// unpacked value, never the value itself, so it must never claim the terminal
+/// value's provider or the literal `__all__` claim.
 enum ChainedTarget {
     Identifier(String),
     Pattern(String),
@@ -1001,6 +1002,53 @@ fn python_unwrap_parenthesized(node: tree_sitter::Node<'_>) -> Option<tree_sitte
         current = inner;
     }
     Some(current)
+}
+
+/// Unwrap grouping parentheses in a Python assignment-target position,
+/// returning the node that actually receives the value.
+///
+/// The pinned grammar (tree-sitter-python 0.25.0) represents a parenthesized
+/// assignment target `(x)` as a `tuple_pattern`, never as a
+/// `parenthesized_expression`; `parenthesized_expression` only appears in
+/// expression position. A `tuple_pattern` that carries a `,` child (or more
+/// than one named child) is a real unpack pattern; a `tuple_pattern` with no
+/// `,` and exactly one named child is grouping, and CPython binds `(x) = v`
+/// as `x = v` (the whole value), so grouping unwraps to that single child.
+/// Nested groupings such as `((x))` unwrap recursively. A node that is not a
+/// grouping is returned unchanged.
+fn python_unwrap_grouping_target(node: tree_sitter::Node<'_>) -> tree_sitter::Node<'_> {
+    let mut current = node;
+    loop {
+        match current.kind() {
+            "parenthesized_expression" => {
+                let mut cursor = current.walk();
+                let mut significant = current
+                    .named_children(&mut cursor)
+                    .filter(|child| child.kind() != "comment");
+                let inner = match significant.next() {
+                    Some(inner) => inner,
+                    None => return current,
+                };
+                if significant.next().is_some() {
+                    return current;
+                }
+                current = inner;
+            }
+            "tuple_pattern" => {
+                let mut cursor = current.walk();
+                let named: Vec<_> = current.named_children(&mut cursor).collect();
+                let mut comma_cursor = current.walk();
+                let has_comma = current
+                    .children(&mut comma_cursor)
+                    .any(|child| !child.is_named() && child.kind() == ",");
+                if has_comma || named.len() != 1 {
+                    return current;
+                }
+                current = named[0];
+            }
+            _ => return current,
+        }
+    }
 }
 
 /// Whether a value is a direct alias of `__all__` (`alias = __all__`, modulo
@@ -2287,10 +2335,12 @@ impl Extractor<'_> {
     /// or a pattern outer target `(a, b) = f = value`) into `targets`, and
     /// return the terminal value node. Every nested target is a rebinding,
     /// whichever outer-target shape the chain starts from. A bare identifier
-    /// nested target (parenthesized identifiers included) rebinds to the
-    /// whole terminal value; a name bound inside a nested pattern receives
-    /// one element of the unpacked value, so it is recorded as
-    /// pattern-sourced and never claims the terminal value.
+    /// nested target rebinds to the whole terminal value; grouping parentheses
+    /// around it (`(a)`, `((a))`) are not unpacking, so they unwrap to the same
+    /// bare-identifier case. A name bound inside a real unpack pattern (a
+    /// comma-carrying tuple/list, or a star) receives one element of the
+    /// unpacked value, so it is recorded as pattern-sourced and never claims
+    /// the terminal value.
     fn collect_chained_assignment_targets<'tree>(
         &mut self,
         node: tree_sitter::Node<'tree>,
@@ -2306,17 +2356,15 @@ impl Extractor<'_> {
                     self.mark_all_unresolved();
                     self.record_python_opaque("__all__".to_owned());
                 }
-                match python_unwrap_parenthesized(inner_left) {
-                    Some(inner) if inner.kind() == "identifier" => {
-                        if let Some(name) = node_text(&inner, self.bytes) {
-                            targets.push(ChainedTarget::Identifier(name.to_owned()));
-                        }
+                let inner = python_unwrap_grouping_target(inner_left);
+                if inner.kind() == "identifier" {
+                    if let Some(name) = node_text(&inner, self.bytes) {
+                        targets.push(ChainedTarget::Identifier(name.to_owned()));
                     }
-                    _ => {
-                        let mut names = Vec::new();
-                        self.collect_pattern_names(inner_left, &mut names);
-                        targets.extend(names.into_iter().map(ChainedTarget::Pattern));
-                    }
+                } else {
+                    let mut names = Vec::new();
+                    self.collect_pattern_names(inner_left, &mut names);
+                    targets.extend(names.into_iter().map(ChainedTarget::Pattern));
                 }
             }
             value = current.child_by_field_name("right");
@@ -2357,11 +2405,10 @@ impl Extractor<'_> {
             }
             return;
         }
-        while left.kind() == "parenthesized_expression"
-            && let Some(inner) = left.named_child(0)
-        {
-            left = inner;
-        }
+        // Grouping parentheses around a target (`(x)`, `((x))`) are not
+        // unpacking; unwrap to the node that actually receives the value. A
+        // comma-carrying unpack pattern (`(x,)`, `(x, y)`) is left intact.
+        left = python_unwrap_grouping_target(left);
         if left.kind() == "subscript"
             && let Some(object) = left.child_by_field_name("value")
             && self.is_all_identifier(object)
