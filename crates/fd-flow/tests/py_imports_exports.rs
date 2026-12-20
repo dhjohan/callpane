@@ -1187,3 +1187,145 @@ fn walrus_in_subscript_assignment_rhs_shadows_defs() {
     assert!(direct.all_export_unresolved);
     assert_eq!(provider_positions(&direct, "f"), vec!["local", "opaque"]);
 }
+
+#[test]
+fn chained_pattern_targets_never_claim_the_all_literal() {
+    // A chained assignment whose INNER target is a pattern binds each
+    // pattern element from one element of the unpacked value, never the
+    // whole terminal literal. __all__ in that position must poison the
+    // export list, not claim it.
+    for src in [
+        "f = x, __all__ = ('a', 'b')\n",
+        "f = (x, __all__) = ('a', 'b')\n",
+        "f = a, b, __all__ = ('a', 'b', 'c')\n",
+        "f = *r, __all__ = ('a', 'b')\n",
+        "f = [x, __all__] = ['a', 'b']\n",
+        "f = (x, *r, __all__) = ('a', 'b', 'c')\n",
+        "__all__ = (x, __all__) = ['a', 'b']\n",
+        "__all__[0] = f = x, __all__ = ['a', 'b']\n",
+        "__all__ = ['g']\nf = x, __all__ = ['a', 'b']\n",
+        "(p, q) = f = x, __all__ = ['a', 'b']\n",
+    ] {
+        let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+        assert_eq!(result.all_export_names, None, "{src:?}: {result:?}");
+        assert!(result.all_export_unresolved, "{src:?}: {result:?}");
+    }
+}
+
+#[test]
+fn chained_pattern_targets_do_not_claim_the_whole_value() {
+    // A pattern-sourced name in a chain receives one element of the value,
+    // never the value itself, so it must not claim the terminal value's
+    // provider (a lambda, an import, or a local def). Bare chain targets
+    // still do.
+    let lambda =
+        analyze(&py_input("src/main.py", "f = x, y = lambda: 1\n")).expect("fixture must analyze");
+    assert_eq!(provider_positions(&lambda, "x"), vec!["opaque"]);
+    assert_eq!(provider_positions(&lambda, "y"), vec!["opaque"]);
+    assert_eq!(provider_positions(&lambda, "f"), vec!["local"]);
+
+    let aliased = analyze(&py_input("src/main.py", "g = lambda: 1\nf = x, y = g\n"))
+        .expect("fixture must analyze");
+    assert_eq!(provider_positions(&aliased, "x"), vec!["opaque"]);
+    assert_eq!(provider_positions(&aliased, "y"), vec!["opaque"]);
+    assert_eq!(
+        local_binding_ids(&aliased, "f"),
+        local_binding_ids(&aliased, "g"),
+        "{aliased:?}"
+    );
+
+    let defined = analyze(&py_input(
+        "src/main.py",
+        "def g():\n    return 1\n\nf = x, y = g\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&defined, "x"), vec!["opaque"]);
+    assert_eq!(provider_positions(&defined, "y"), vec!["opaque"]);
+    assert_eq!(
+        local_binding_ids(&defined, "f"),
+        local_binding_ids(&defined, "g"),
+        "{defined:?}"
+    );
+
+    let imported = analyze(&py_input("src/main.py", "from b import g\nf = x, y = g\n"))
+        .expect("fixture must analyze");
+    assert!(
+        imported.exports.iter().all(|edge| !matches!(
+            edge,
+            ExportBinding::ReExport { exported_name, .. }
+                if exported_name == "x" || exported_name == "y"
+        )),
+        "pattern-sourced names must not re-export the import: {imported:?}"
+    );
+}
+
+#[test]
+fn bare_chained_all_targets_still_claim_the_terminal_literal() {
+    // `__all__ = y, z = ('a', 'b')` binds `__all__` to the whole tuple, so
+    // the literal claim stands. Regression lock for the chained terminal
+    // literal behavior; only pattern-sourced targets lose the claim.
+    let result = analyze(&py_input("src/main.py", "__all__ = y, z = ('a', 'b')\n"))
+        .expect("fixture must analyze");
+    assert_eq!(
+        result.all_export_names,
+        Some(vec!["a".to_owned(), "b".to_owned()])
+    );
+    assert!(!result.all_export_unresolved, "{result:?}");
+}
+
+#[test]
+fn grouping_parens_in_targets_bind_the_whole_value() {
+    // The pinned grammar parses a parenthesized assignment target `(x)` as a
+    // one-element `tuple_pattern`, never a `parenthesized_expression`. Grouping
+    // parentheses are NOT unpacking: CPython binds `(x) = v` as `x = v`, so a
+    // grouped `__all__` still receives the whole terminal literal, while a
+    // comma-carrying one-element tuple `(x,)` is a real unpack and poisons.
+    for src in [
+        "(__all__) = ['g']\n",
+        "f = (__all__) = ['g']\n",
+        "f = ((__all__)) = ['g']\n",
+        "(__all__) = ('g',)\n",
+    ] {
+        let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+        assert_eq!(
+            result.all_export_names,
+            Some(vec!["g".to_owned()]),
+            "{src:?}: {result:?}"
+        );
+        assert!(!result.all_export_unresolved, "{src:?}: {result:?}");
+    }
+
+    // A comma-carrying one-element tuple unpacks one element, so `__all__`
+    // receives an element rather than the list and must poison.
+    for src in [
+        "(__all__,) = ['g']\n",
+        "(__all__,) = ['g', 'h']\n",
+        "f = (__all__,) = ['g', 'h']\n",
+        "f = (__all__,) = ('g',)\n",
+    ] {
+        let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+        assert_eq!(result.all_export_names, None, "{src:?}: {result:?}");
+        assert!(result.all_export_unresolved, "{src:?}: {result:?}");
+    }
+}
+
+#[test]
+fn grouping_paren_target_claims_the_value_provider() {
+    // Value direction: a grouped identifier target `(g)` is a bare rebinding,
+    // so it claims the terminal value's provider (a lambda) instead of going
+    // opaque. The outer `f` and the grouped `g` both bind the lambda.
+    let result =
+        analyze(&py_input("src/main.py", "f = (g) = lambda: 1\n")).expect("fixture must analyze");
+    assert_eq!(provider_positions(&result, "f"), vec!["local"]);
+    assert_eq!(provider_positions(&result, "g"), vec!["local"]);
+    assert_eq!(
+        local_binding_ids(&result, "f"),
+        local_binding_ids(&result, "g"),
+        "{result:?}"
+    );
+
+    // A grouped target whose value is not callable stays opaque, matching a
+    // bare identifier rebinding to a non-callable value.
+    let literal = analyze(&py_input("src/main.py", "(g) = 1\n")).expect("fixture must analyze");
+    assert_eq!(provider_positions(&literal, "g"), vec!["opaque"]);
+}
