@@ -387,6 +387,7 @@ fn load_flow_document(target: &Target) -> Result<flow_output::FlowDocument, AppE
 /// Write the complete document to stdout with a checked `write_all` and an
 /// explicit `flush`. The document is fully built before anything is written,
 /// so the primary error path (open/flow/engine/serialization) emits no stdout.
+/// A closed pipe is a normal `AppError` here, never a panic from `print!`.
 fn write_stdout_checked(text: &str) -> Result<(), AppError> {
     let mut stdout = std::io::stdout().lock();
     stdout
@@ -396,6 +397,14 @@ fn write_stdout_checked(text: &str) -> Result<(), AppError> {
         .flush()
         .map_err(|error| format!("flushing output failed: {error}"))?;
     Ok(())
+}
+
+/// Best-effort diagnostic write: a closed stderr must not turn an already
+/// reported failure into a panic; the exit code still carries the outcome.
+fn write_stderr_checked(text: &str) {
+    let mut stderr = std::io::stderr().lock();
+    let _written: std::io::Result<()> = stderr.write_all(text.as_bytes());
+    let _flushed: std::io::Result<()> = stderr.flush();
 }
 
 /// Build the doctor report: repository detection, pinned HEAD, gh presence.
@@ -441,33 +450,21 @@ fn gh_view() -> GhView {
 }
 
 fn render_manifest(report: &ManifestReport, format: Format) -> Result<(), AppError> {
-    match format {
-        Format::Text => {
-            print!("{}", output::render_manifest_text(report));
-            Ok(())
-        }
-        Format::Json => {
-            let json = output::render_manifest_json(report)
-                .map_err(|error| format!("JSON rendering failed: {error}"))?;
-            print!("{json}");
-            Ok(())
-        }
-    }
+    let rendered = match format {
+        Format::Text => output::render_manifest_text(report),
+        Format::Json => output::render_manifest_json(report)
+            .map_err(|error| format!("JSON rendering failed: {error}"))?,
+    };
+    write_stdout_checked(&rendered)
 }
 
 fn render_doctor(report: &DoctorReport, format: Format) -> Result<(), AppError> {
-    match format {
-        Format::Text => {
-            print!("{}", output::render_doctor_text(report));
-            Ok(())
-        }
-        Format::Json => {
-            let json = output::render_doctor_json(report)
-                .map_err(|error| format!("JSON rendering failed: {error}"))?;
-            print!("{json}");
-            Ok(())
-        }
-    }
+    let rendered = match format {
+        Format::Text => output::render_doctor_text(report),
+        Format::Json => output::render_doctor_json(report)
+            .map_err(|error| format!("JSON rendering failed: {error}"))?,
+    };
+    write_stdout_checked(&rendered)
 }
 
 fn execute(command: &Command) -> Result<i32, AppError> {
@@ -513,23 +510,29 @@ fn execute(command: &Command) -> Result<i32, AppError> {
 
 fn run(args: &[String]) -> i32 {
     match parse(args) {
-        Ok(Parsed::Version) => {
-            println!("{VERSION_LINE}");
-            0
-        }
-        Ok(Parsed::Help) => {
-            println!("{}", usage());
-            0
-        }
+        Ok(Parsed::Version) => match write_stdout_checked(&format!("{VERSION_LINE}\n")) {
+            Ok(()) => 0,
+            Err(message) => {
+                write_stderr_checked(&format!("error: {message}\n"));
+                1
+            }
+        },
+        Ok(Parsed::Help) => match write_stdout_checked(&format!("{}\n", usage())) {
+            Ok(()) => 0,
+            Err(message) => {
+                write_stderr_checked(&format!("error: {message}\n"));
+                1
+            }
+        },
         Ok(Parsed::Command(command)) => match execute(&command) {
             Ok(code) => code,
             Err(message) => {
-                eprintln!("error: {message}");
+                write_stderr_checked(&format!("error: {message}\n"));
                 1
             }
         },
         Err(message) => {
-            eprintln!("error: {message}\n\n{}", usage());
+            write_stderr_checked(&format!("error: {message}\n\n{}\n", usage()));
             2
         }
     }

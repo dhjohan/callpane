@@ -69,8 +69,13 @@ return path; a failure carries no snapshot and no partial report. The
 CLI-owned DTO (`flow_output.rs`): text and JSON share it, every path carries
 `path`/`pathHex`/`pathIsLossy`, counts are CLI-computed, exit 0 includes
 skipped/partial sides, exit 1 (no stdout on the primary error path) covers
-open/flow/engine failures, and the CLI never builds a manifest itself. Content hashing lands with the
-cache slice. Binding/constructor modelling and the Rust/Go cross-file slices are next.
+open/flow/engine failures, and the CLI never builds a manifest itself. Every CLI
+output path (version/help, manifest, doctor, flow) writes stdout through a
+checked write and flush, so a closed pipe is a typed exit-1 error rather than
+a panic; manifest text and JSON both render recorded notices and the
+`path`/`pathHex`/`pathIsLossy` (plus `oldPath` trio) identity fields. Content
+hashing lands with the cache slice. Binding/constructor modelling and the
+Rust/Go cross-file slices are next.
 
 Dependency direction and the workspace's architectural rules are now enforced by
 tests, not only by review: `crates/fd-core/tests/architecture.rs` (workspace

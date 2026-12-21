@@ -28,7 +28,7 @@ use fd_core::{DiffTarget, Language, NoticeLevel, RevisionSide};
 use fd_git::manifest::SessionManifest;
 use serde::Serialize;
 
-use crate::output::status_label;
+use crate::output::{level_label, path_fields, status_label};
 
 /// The wire schema version (`schemaVersion` in JSON).
 pub const SCHEMA_VERSION: u32 = 1;
@@ -486,26 +486,6 @@ impl FlowNode {
     }
 }
 
-/// Lossy display string, exact lowercase hex, and lossiness flag for one path.
-fn path_fields(bytes: &[u8]) -> (String, String, bool) {
-    (
-        String::from_utf8_lossy(bytes).into_owned(),
-        hex_encode(bytes),
-        std::str::from_utf8(bytes).is_err(),
-    )
-}
-
-/// Lowercase hex without separators or a `0x` prefix.
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(HEX[(byte >> 4) as usize] as char);
-        output.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    output
-}
-
 fn render_file_text(file: &FlowFile, out: &mut String) {
     out.push_str(&format!(
         "file: {} ({}, {})\n",
@@ -612,18 +592,9 @@ fn index_list(indices: &[usize]) -> String {
     }
 }
 
-/// The camelCase text label for a notice level, matching its JSON form.
-fn level_label(level: NoticeLevel) -> &'static str {
-    match level {
-        NoticeLevel::Info => "info",
-        NoticeLevel::Warning => "warning",
-        NoticeLevel::Error => "error",
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::path_fields;
+    use crate::output::path_fields;
 
     #[test]
     fn a_valid_utf8_path_is_not_lossy_and_hex_encodes_exactly() {
