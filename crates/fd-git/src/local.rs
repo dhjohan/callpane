@@ -9,7 +9,11 @@
 //! gix directory walk (`Repository::dirwalk`, which honors `.gitignore`).
 //! Worktree file content is hashed in memory as a blob OID with
 //! `gix::objs::compute_hash`, so content identity is compared by OID without
-//! persisting anything.
+//! persisting anything. Text bytes are canonicalized the way Git's clean
+//! filter would (`core.autocrlf`/`core.eol`, see [`crate::diff::canonicalize`])
+//! before hashing, so a worktree untouched since checkout under
+//! `core.autocrlf=true` compares equal to its committed blob instead of being
+//! reported as modified; symlink targets are never canonicalized.
 //!
 //! Merge semantics: each canonical path yields at most one entry whose
 //! `staged_status` (HEAD vs index) and `worktree_status` (index vs worktree)
@@ -57,7 +61,7 @@ use std::sync::atomic::AtomicBool;
 
 use fd_core::{Notice, NoticeLevel};
 
-use crate::diff::is_binary;
+use crate::diff::{TextConversion, canonicalize, is_binary};
 use crate::manifest::{
     ChangeStatus, check_path_display_labels, is_git_path, is_gitlink_mode, language_for_path_bytes,
     sniff_blob_binary,
@@ -167,6 +171,10 @@ impl RepoContext {
             None => self.pinned_commit("HEAD")?,
         };
         let repository = self.open()?;
+        // The text conversion is read once and applied to every worktree
+        // content hash, so an untouched checkout under `core.autocrlf` does
+        // not compare as modified against its own committed blob.
+        let conversion = self.text_conversion()?;
 
         // The base commit's committed tree, flattened to canonical path bytes.
         let mut head_map: BTreeMap<Vec<u8>, HeadEntry> = BTreeMap::new();
@@ -313,10 +321,13 @@ impl RepoContext {
             // must agree, so an entry that changes while it is being read
             // fails the build closed instead of pairing old metadata with new
             // bytes (see read_worktree_entry_bracketed).
-            let (worktree, fingerprint) =
-                self.read_worktree_entry_bracketed(&repository, relative, &mut notices, |path| {
-                    self.fingerprint(path)
-                })?;
+            let (worktree, fingerprint) = self.read_worktree_entry_bracketed(
+                &repository,
+                relative,
+                &mut notices,
+                &conversion,
+                |path| self.fingerprint(path),
+            )?;
 
             let (worktree_side, worktree_blob): (Side, Option<gix::ObjectId>) = match &worktree {
                 WorktreeState::Absent => (None, None),
@@ -425,6 +436,7 @@ impl RepoContext {
         repository: &gix::Repository,
         relative: &Path,
         notices: &mut Vec<Notice>,
+        conversion: &TextConversion,
     ) -> Result<WorktreeState, GitError> {
         let absolute = worktree_absolute_path(self.path(), relative)?;
         let metadata = match std::fs::symlink_metadata(&absolute) {
@@ -447,7 +459,12 @@ impl RepoContext {
         match self.read_worktree_entry(relative, crate::MAX_WORKTREE_FILE_BYTES)? {
             WorktreeContent::Missing => Ok(WorktreeState::Absent),
             WorktreeContent::File(bytes) => {
-                let blob = blob_oid(repository, &bytes)?;
+                // Hash the canonical form Git's clean filter would produce, so
+                // a worktree that differs only by line-ending conversion is
+                // not reported as modified. Binary content is never converted
+                // (canonicalize says so itself); symlink targets are not
+                // regular-file content and are never canonicalized either.
+                let blob = blob_oid(repository, &canonicalize(&bytes, conversion))?;
                 Ok(WorktreeState::Present {
                     mode: file_entry_mode(&metadata),
                     blob: Some(blob),
@@ -509,6 +526,7 @@ impl RepoContext {
         repository: &gix::Repository,
         relative: &Path,
         notices: &mut Vec<Notice>,
+        conversion: &TextConversion,
         fingerprint: impl Fn(&Path) -> Result<crate::ranges::WorktreeFingerprint, GitError>,
     ) -> Result<(WorktreeState, crate::ranges::WorktreeFingerprint), GitError> {
         /// Bounded retries: fail closed rather than mix states.
@@ -516,7 +534,7 @@ impl RepoContext {
         for _ in 0..MAX_READ_ATTEMPTS {
             let notice_mark = notices.len();
             let before = fingerprint(relative)?;
-            let state = self.inspect_worktree(repository, relative, notices)?;
+            let state = self.inspect_worktree(repository, relative, notices, conversion)?;
             let after = fingerprint(relative)?;
             if !before.is_stale(&after) {
                 return Ok((state, after));
@@ -710,10 +728,12 @@ mod bracket_tests {
     ) {
         let mut notices = Vec::new();
         let calls = Cell::new(0);
+        let conversion = TextConversion::default();
         let result = context.read_worktree_entry_bracketed(
             repository,
             Path::new("main.ts"),
             &mut notices,
+            &conversion,
             |path| {
                 calls.set(calls.get() + 1);
                 fingerprint(path)

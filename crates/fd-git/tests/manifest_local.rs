@@ -629,3 +629,67 @@ fn a_newly_staged_submodule_directory_reports_added() {
         .contains("vendor")
         && notice.message.contains("submodule")));
 }
+
+#[test]
+fn autocrlf_checkout_of_untouched_file_is_not_reported_modified() {
+    let fixture = Fixture::new();
+    git(fixture.root(), &["config", "core.autocrlf", "true"]);
+    fixture.write("a.txt", b"line one\nline two\n");
+    fixture.commit_all("initial");
+    // Simulate the working tree as Git materializes it under
+    // core.autocrlf=true: the same logical text with CRLF endings, which
+    // hashes differently from the committed LF blob unless the read path
+    // canonicalizes exactly like Git's clean filter.
+    fixture.write("a.txt", b"line one\r\nline two\r\n");
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, true)
+        .expect("manifest builds");
+    assert!(
+        manifest.entries.iter().all(|entry| entry.path != b"a.txt"),
+        "an untouched CRLF worktree under core.autocrlf=true must not be reported: {:?}",
+        manifest.entries
+    );
+}
+
+#[test]
+fn autocrlf_real_edit_is_reported_modified() {
+    let fixture = Fixture::new();
+    git(fixture.root(), &["config", "core.autocrlf", "true"]);
+    fixture.write("a.txt", b"line one\nline two\n");
+    fixture.commit_all("initial");
+    fixture.write("a.txt", b"line one\r\nline two changed\r\n");
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, true)
+        .expect("manifest builds");
+    let entry = entry(&manifest, b"a.txt");
+    assert_eq!(entry.status, ChangeStatus::Modified);
+    assert_eq!(entry.worktree_status, Some(ChangeStatus::Modified));
+}
+
+#[test]
+fn autocrlf_exact_rename_is_detected_from_canonical_bytes() {
+    let fixture = Fixture::new();
+    git(fixture.root(), &["config", "core.autocrlf", "true"]);
+    fixture.write("a.txt", b"same content\n");
+    fixture.commit_all("initial");
+    // A CRLF copy under a new name: identical after the clean filter, so the
+    // rename must be detected even though the raw bytes differ from HEAD.
+    fixture.write("b.txt", b"same content\r\n");
+    fs::remove_file(fixture.root().join("a.txt")).expect("remove a.txt");
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, true)
+        .expect("manifest builds");
+    let entry = entry(&manifest, b"b.txt");
+    assert_eq!(entry.status, ChangeStatus::Renamed);
+    assert_eq!(entry.old_path.as_deref(), Some(b"a.txt".as_slice()));
+    assert!(
+        manifest.entries.iter().all(|entry| entry.path != b"a.txt"),
+        "the rename source is consumed by the rename"
+    );
+}
