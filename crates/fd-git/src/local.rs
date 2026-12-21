@@ -29,7 +29,8 @@
 //! and the new path B is absent from HEAD, is reported as `Renamed` with
 //! `old_path = A` (the smallest such A in path-byte order wins). The rename
 //! merge keeps the new path's per-side statuses and drops the old path's own
-//! entry.
+//! entry. Each Deleted source is the rename source of at most one Added entry:
+//! two Added entries sharing a blob cannot both claim the same `old_path`.
 //!
 //! Every worktree read is bracketed by before/after fingerprint captures that
 //! must agree (bounded retries, then a typed build error), so an entry whose
@@ -388,8 +389,12 @@ impl RepoContext {
         // (a Deleted entry) and B absent from HEAD — becomes Renamed with
         // old_path = A. The smallest such A in path-byte order wins; the new
         // path's per-side statuses are kept and the old path's entry is
-        // dropped.
+        // dropped. Each Deleted source can be the rename source of AT MOST one
+        // Added entry: two Added entries with the same blob must not both claim
+        // the same old_path, so a source already claimed is skipped (the next
+        // Added entry in path order that matches an unclaimed source wins).
         let mut renames: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut claimed_sources: BTreeSet<Vec<u8>> = BTreeSet::new();
         for (path, entry) in &entries {
             if entry.status != ChangeStatus::Added {
                 continue;
@@ -399,10 +404,12 @@ impl RepoContext {
             };
             let Some((old_path, _)) = entries.iter().find(|(candidate, candidate_entry)| {
                 candidate_entry.status == ChangeStatus::Deleted
+                    && !claimed_sources.contains(*candidate)
                     && head_map.get(*candidate).is_some_and(|head| head.id == blob)
             }) else {
                 continue;
             };
+            claimed_sources.insert(old_path.clone());
             renames.push((path.clone(), old_path.clone()));
         }
         for (new_path, old_path) in renames {

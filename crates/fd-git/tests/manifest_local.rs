@@ -210,6 +210,85 @@ fn staged_rename_then_worktree_rename_edit_preserves_old_path() {
 }
 
 #[test]
+fn two_added_entries_sharing_a_blob_do_not_both_claim_one_rename_source() {
+    let fixture = Fixture::new();
+    fixture.write("a.txt", b"same content\n");
+    fixture.commit_all("base");
+
+    // Delete the committed file and add two untracked files with identical
+    // content: only one of them may claim a.txt as a rename source. Without
+    // the one-claim-per-source rule both b.txt and c.txt would be Renamed from
+    // a.txt, and a.txt (a single path) could not be the source of two renames.
+    fs::remove_file(fixture.root().join("a.txt")).expect("remove committed file");
+    fixture.write("b.txt", b"same content\n");
+    fixture.write("c.txt", b"same content\n");
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, true)
+        .expect("local manifest");
+
+    let claiming: Vec<&LocalFileChange> = manifest
+        .entries
+        .iter()
+        .filter(|entry| entry.old_path.as_deref() == Some(b"a.txt".as_slice()))
+        .collect();
+    assert_eq!(
+        claiming.len(),
+        1,
+        "exactly one entry may claim a.txt as its rename source: {:?}",
+        manifest.entries
+    );
+    assert!(
+        manifest.entries.iter().all(|entry| entry.path != b"a.txt"),
+        "the rename source is consumed by the rename"
+    );
+    // The first Added path in path-byte order (b.txt) wins the source; the
+    // twin (c.txt) has no unclaimed source left and stays a plain addition.
+    let b = entry(&manifest, b"b.txt");
+    assert_eq!(b.status, ChangeStatus::Renamed);
+    assert_eq!(b.old_path.as_deref(), Some(b"a.txt".as_slice()));
+    let c = entry(&manifest, b"c.txt");
+    assert_eq!(c.status, ChangeStatus::Added);
+    assert_eq!(c.old_path, None);
+}
+
+#[test]
+fn each_deleted_source_is_claimed_by_a_distinct_added_entry() {
+    let fixture = Fixture::new();
+    fixture.write("a.txt", b"same content\n");
+    fixture.write("d.txt", b"same content\n");
+    fixture.commit_all("base");
+
+    // Two deleted files and two added files, all with the same content: each
+    // deleted source is claimed by a distinct added entry instead of piling
+    // every rename onto one source.
+    fs::remove_file(fixture.root().join("a.txt")).expect("remove a.txt");
+    fs::remove_file(fixture.root().join("d.txt")).expect("remove d.txt");
+    fixture.write("b.txt", b"same content\n");
+    fixture.write("c.txt", b"same content\n");
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, true)
+        .expect("local manifest");
+
+    let b = entry(&manifest, b"b.txt");
+    assert_eq!(b.status, ChangeStatus::Renamed);
+    assert_eq!(b.old_path.as_deref(), Some(b"a.txt".as_slice()));
+    let c = entry(&manifest, b"c.txt");
+    assert_eq!(c.status, ChangeStatus::Renamed);
+    assert_eq!(c.old_path.as_deref(), Some(b"d.txt".as_slice()));
+    assert!(
+        manifest
+            .entries
+            .iter()
+            .all(|entry| entry.path != b"a.txt" && entry.path != b"d.txt"),
+        "both rename sources are consumed"
+    );
+}
+
+#[test]
 fn untracked_files_appear_only_when_enabled_and_ignored_files_never_appear() {
     let fixture = Fixture::new();
     fixture.write(".gitignore", b"ignored.txt\n");
