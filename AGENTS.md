@@ -18,7 +18,11 @@ worktree reads, imara-diff line diffing, changed-range contracts, deterministic
 committed-range and local manifests), `fd-analysis` (the engine: bounded command
 channel, generation-scoped events, pinned-revision source views), and
 `fd-grammars` (structural grammar registry for TS/JSX/JS/Python/Rust/Go), plus two
-CI workflows (`guardrails` and `ci`). The headless CLI supports bare local
+CI workflows (`guardrails` and `ci`). Command bursts coalesce per kind at the
+kind's first slot with the latest payload; an older-generation `Open`/`Reload`
+is ignored, and a stale `AnalyzeFlow` still analyzes the current session with
+its events and report stamped with the session's generation. The headless CLI
+supports bare local
 reading, `A..B` and single-revision ranges, `list`, `print`, and `doctor`; `pr` is
 an explicit unimplemented error until its own slice lands. Local targets can also
 select their base and untracked policy explicitly (`--base <revision>`,

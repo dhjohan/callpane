@@ -101,9 +101,12 @@ pub enum EngineCommand {
     },
     /// Analyze the active session's flow (generation-scoped). Joins the
     /// replaceable-burst set: within one batch only the latest survives,
-    /// exactly like Open, Reload, and Select.
+    /// in the first slot this kind occupied, exactly like Open, Reload, and
+    /// Select. The result is stamped with the active session's generation: a
+    /// stale request still analyzes the current session rather than being
+    /// dropped, and never labels that report with its own stale generation.
     AnalyzeFlow {
-        /// The generation this analysis belongs to.
+        /// The generation this analysis request belongs to.
         generation: u64,
     },
     /// Stop the engine. Highest priority: never reordered behind other commands.
@@ -174,9 +177,10 @@ pub enum EngineUiEvent {
     },
     /// The flow analysis for a generation is ready. Exactly one terminal
     /// flow event (this or [`EngineUiEvent::FlowFailed`]) is delivered per
-    /// processed `AnalyzeFlow` command.
+    /// processed `AnalyzeFlow` command, stamped with the active session's
+    /// generation.
     FlowReady {
-        /// The generation this report answers to.
+        /// The generation this report answers to (the active session's).
         generation: u64,
         /// The immutable report.
         report: Arc<FileImpactReport>,
@@ -184,7 +188,8 @@ pub enum EngineUiEvent {
     /// The flow analysis for a generation failed as a whole; no partial
     /// report is delivered (ADR 0002).
     FlowFailed {
-        /// The generation this failure answers to.
+        /// The generation this failure answers to (the active session's, or
+        /// the request's when no session is open).
         generation: u64,
         /// Why the analysis failed as a whole.
         reason: FlowFailureReason,
@@ -539,7 +544,8 @@ fn run_worker(
 }
 
 /// Coalesce only replaceable bursts: the latest Open, the latest Reload, the
-/// latest Select, and the latest AnalyzeFlow in a batch. Other commands keep
+/// latest Select, and the latest AnalyzeFlow in a batch. Each kind keeps the
+/// first slot it occupied and takes the latest payload; other commands keep
 /// their order.
 fn coalesce(batch: Vec<EngineCommand>) -> Vec<EngineCommand> {
     let mut out: Vec<EngineCommand> = Vec::new();
@@ -627,6 +633,12 @@ fn open_session(
     emit: &mut impl FnMut(EngineUiEvent, &Arc<Mutex<Vec<EngineUiEvent>>>) -> bool,
     events: &Arc<Mutex<Vec<EngineUiEvent>>>,
 ) -> bool {
+    // Generations are monotonic: a newer generation invalidates older ones,
+    // so an older open/reload that arrives after a newer active session is
+    // ignored rather than replacing that session with stale state.
+    if session.snapshot.is_some() && generation < session.generation {
+        return true;
+    }
     if !emit(
         EngineUiEvent::ProgressChanged(ProgressState::ReadingGit),
         events,
@@ -905,14 +917,26 @@ fn read_revision_bytes(
 
 /// Handle `EngineCommand::AnalyzeFlow`: mark the phase, analyze the active
 /// session's manifest, and deliver exactly one terminal flow event
-/// (FlowReady or FlowFailed) for the generation.
+/// (FlowReady or FlowFailed).
+///
+/// The result is stamped with the active session's generation, not the
+/// request's generation: a stale `AnalyzeFlow` (request generation different
+/// from the session generation) is not dropped, it analyzes the current
+/// session under the session's own label so a report can never pair one
+/// generation's manifest with another generation's number. With no session
+/// open there is nothing to analyze and the failure answers to the request.
 fn analyze_flow(
     repo: &RepoContext,
     session: &Session,
-    generation: u64,
+    request_generation: u64,
     emit: &mut impl FnMut(EngineUiEvent, &Arc<Mutex<Vec<EngineUiEvent>>>) -> bool,
     events: &Arc<Mutex<Vec<EngineUiEvent>>>,
 ) -> bool {
+    let generation = if session.snapshot.is_some() {
+        session.generation
+    } else {
+        request_generation
+    };
     if !emit(
         EngineUiEvent::ProgressChanged(ProgressState::AnalyzingFlow),
         events,
@@ -2695,5 +2719,53 @@ mod worktree_read_tests {
             Err(error) => panic!("expected a successful read, got {error:?}"),
         };
         assert_eq!(bytes, b"export const a = 1;\n");
+    }
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::{EngineCommand, coalesce};
+    use fd_core::DiffTarget;
+
+    fn open(generation: u64) -> EngineCommand {
+        EngineCommand::Open {
+            target: DiffTarget::Local {
+                base_commit: None,
+                include_untracked: true,
+            },
+            generation,
+        }
+    }
+
+    #[test]
+    fn coalescing_keeps_the_first_position_of_a_coalesced_command_kind() {
+        let batch = vec![
+            open(1),
+            EngineCommand::Select {
+                path: b"a.ts".to_vec(),
+                request_id: 1,
+            },
+            EngineCommand::AnalyzeFlow { generation: 1 },
+            open(2),
+            EngineCommand::Select {
+                path: b"b.ts".to_vec(),
+                request_id: 2,
+            },
+            EngineCommand::Reload { generation: 2 },
+            EngineCommand::AnalyzeFlow { generation: 2 },
+        ];
+        assert_eq!(
+            coalesce(batch),
+            vec![
+                open(2),
+                EngineCommand::Select {
+                    path: b"b.ts".to_vec(),
+                    request_id: 2,
+                },
+                EngineCommand::AnalyzeFlow { generation: 2 },
+                EngineCommand::Reload { generation: 2 },
+            ],
+            "each kind keeps its first slot with the latest payload"
+        );
     }
 }

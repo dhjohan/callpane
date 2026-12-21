@@ -722,13 +722,66 @@ fn only_the_latest_generation_flow_result_is_delivered() {
     let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
     settle();
     let events = [events, handle.try_recv_events()].concat();
-    let ready = flow_ready(&events);
+    let ready: Vec<&FileImpactReport> = events
+        .iter()
+        .filter_map(|event| match event {
+            EngineUiEvent::FlowReady { report, .. } => Some(report.as_ref()),
+            _ => None,
+        })
+        .collect();
     assert_eq!(
         ready.len(),
         1,
         "exactly one FlowReady must be delivered for a coalesced burst: {events:?}"
     );
-    assert_eq!(ready[0].generation, 2, "the latest generation survives");
+    assert_eq!(
+        ready[0].generation, 1,
+        "the report is stamped with the session's generation (1), not the command's request"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn a_stale_analyze_flow_analyzes_the_current_session_under_its_generation() {
+    let fixture = modified_ts_fixture();
+    let handle = spawn(fixture.root());
+    // Open generation 2 so a queued AnalyzeFlow for generation 1 is stale.
+    handle.send(EngineCommand::Open {
+        target: local_target(),
+        generation: 2,
+    });
+    let events = drain_until(&handle, is_opened, 4000);
+    assert!(is_opened(&events), "the session must open: {events:?}");
+
+    // A stale AnalyzeFlow is not dropped: it analyzes the current session,
+    // and the report is stamped with the session's own generation (2), never
+    // with the stale request's generation (1).
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    settle();
+    let events = [events, handle.try_recv_events()].concat();
+    let ready = flow_ready(&events);
+    assert_eq!(
+        ready.len(),
+        1,
+        "a stale AnalyzeFlow still delivers a result for the current session: {events:?}"
+    );
+    let terminal = events
+        .iter()
+        .find_map(|event| match event {
+            EngineUiEvent::FlowReady {
+                generation, report, ..
+            } => Some((*generation, report.generation)),
+            _ => None,
+        })
+        .expect("a FlowReady event must be present");
+    assert_eq!(
+        terminal,
+        (2, 2),
+        "both the event and the report carry the session's generation: {events:?}"
+    );
+    assert!(flow_failed(&events).is_empty());
     handle.shutdown();
 }
 
