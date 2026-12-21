@@ -39,11 +39,13 @@ instead of claiming a possibly wrong edge. Rust/Go cross-file resolution
 lands in later S11 slices. The engine's
 `AnalyzeFlow` command runs the whole analysis under a private cooperative
 30-second flow deadline; local worktree entries are re-fingerprinted before
-analysis so a file whose presence, length, or mtime changed after `Open` fails
-as stale rather than being mixed with the old manifest, and the local manifest
-brackets each worktree read with agreeing before/after fingerprints (bounded
-retries, then a typed build error) so an entry changing mid-build fails closed
-instead of pairing old metadata with new bytes. Gitlink (submodule) entries are
+analysis and the analysis read itself is bracketed by agreeing before/after
+fingerprints (bounded retries, then a typed `Stale`), so a file whose presence,
+length, or mtime changed after `Open` or during the read fails as stale rather
+than being mixed with the old manifest, and the local manifest brackets each
+worktree read the same way (bounded retries, then a typed build error) so an
+entry changing mid-build fails closed instead of pairing old metadata with new
+bytes. Gitlink (submodule) entries are
 a distinct non-analyzable class: a mode-`160000` tree entry names a commit in
 another repository (whose object may not exist in this object database), so both
 manifest flavors record it as `submodule` and never read, hash, or sniff it, and

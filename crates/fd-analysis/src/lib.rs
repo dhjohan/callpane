@@ -1292,7 +1292,23 @@ fn prepare_flow_entry(
                 )?
             }
             DiffTarget::Local { .. } => {
-                read_worktree_side(repo, &entry.path, &entry.path, &mut state.total_read)?
+                let Some(expected) = entry.worktree_fingerprint.as_ref() else {
+                    // ensure_worktree_fresh already rejects a local entry
+                    // without a fingerprint; this is unreachable, but fail
+                    // closed rather than read without a freshness bracket.
+                    return Err(FlowFailureReason::Read {
+                        path: entry.path.clone(),
+                        reason: "local flow entry has no worktree fingerprint".to_owned(),
+                    });
+                };
+                read_worktree_side(
+                    repo,
+                    &entry.path,
+                    &entry.path,
+                    expected,
+                    &mut state.total_read,
+                    |relative| repo.fingerprint(relative),
+                )?
             }
         }
     };
@@ -1454,38 +1470,70 @@ fn ensure_worktree_fresh(repo: &RepoContext, entry: &FlowEntry) -> Result<(), Fl
     Ok(())
 }
 
-/// Read the local new side from the worktree. The caller has already
-/// revalidated the manifest fingerprint. `read_worktree_entry` checks the
-/// entry's metadata length against the per-file parser budget BEFORE reading,
-/// so an oversized file yields TooLarge without reading it. A read failure is a
-/// terminal `Read` failure, never a HEAD/index substitution.
+/// Read the local new side from the worktree, bracketed by before/after
+/// fingerprint captures.
+///
+/// The manifest's fingerprint must describe the exact worktree state this read
+/// captures: `before` is checked against the manifest fingerprint (a file that
+/// changed since the pre-read freshness check is stale here, not something to
+/// read), and `after` must agree with `before` so a file changing mid-read is
+/// not mixed with the manifest. A persistently changing entry is retried a
+/// bounded number of times, then fails closed as [`FlowFailureReason::Stale`].
+/// `read_worktree_entry` checks the entry's metadata length against the
+/// per-file parser budget before reading, so an oversized file yields TooLarge
+/// without reading it. A read failure is a terminal `Read` failure, never a
+/// HEAD/index substitution. The `fingerprint` closure is the deterministic test
+/// seam: production passes [`RepoContext::fingerprint`], tests pass synthetic
+/// pairs.
 fn read_worktree_side(
     repo: &RepoContext,
     path: &[u8],
     entry_path: &[u8],
+    expected: &WorktreeFingerprint,
     total_read: &mut usize,
+    fingerprint: impl Fn(&std::path::Path) -> Result<WorktreeFingerprint, GitError>,
 ) -> Result<SideRead, FlowFailureReason> {
-    let relative = gix::path::from_byte_slice(path).map_err(|error| FlowFailureReason::Read {
+    let read_failed = |reason: String| FlowFailureReason::Read {
         path: entry_path.to_vec(),
-        reason: format!("{error:#}"),
-    })?;
-    match repo.read_worktree_entry(relative, MAX_PARSER_FILE_BYTES) {
-        Err(error) => Err(FlowFailureReason::Read {
-            path: entry_path.to_vec(),
-            reason: error.to_string(),
-        }),
-        Ok(WorktreeContent::Missing) => Ok(SideRead::Absent),
-        Ok(WorktreeContent::TooLarge) => Ok(SideRead::Skipped(RevisionSuppression::Oversized)),
-        Ok(WorktreeContent::File(bytes)) | Ok(WorktreeContent::Symlink(bytes)) => {
-            *total_read += bytes.len();
-            if *total_read > MAX_MANIFEST_REVISION_BYTES {
-                return Err(FlowFailureReason::Truncated {
-                    reason: "manifest revision-byte budget (16 MB) exceeded".to_owned(),
-                });
-            }
-            Ok(SideRead::Bytes(bytes))
+        reason,
+    };
+    let relative =
+        gix::path::from_byte_slice(path).map_err(|error| read_failed(format!("{error:#}")))?;
+    // Bounded retries: fail closed rather than mix two worktree states.
+    const MAX_READ_ATTEMPTS: usize = 3;
+    for _attempt in 0..MAX_READ_ATTEMPTS {
+        let before = fingerprint(relative).map_err(|error| read_failed(error.to_string()))?;
+        if expected.is_stale(&before) {
+            // The worktree state this read would capture is not the state the
+            // manifest described: stale, never a read.
+            return Err(FlowFailureReason::Stale {
+                path: entry_path.to_vec(),
+            });
         }
+        let content = repo.read_worktree_entry(relative, MAX_PARSER_FILE_BYTES);
+        let after = fingerprint(relative).map_err(|error| read_failed(error.to_string()))?;
+        if before.is_stale(&after) {
+            // The entry changed while it was being read; retry the whole read.
+            continue;
+        }
+        return match content {
+            Err(error) => Err(read_failed(error.to_string())),
+            Ok(WorktreeContent::Missing) => Ok(SideRead::Absent),
+            Ok(WorktreeContent::TooLarge) => Ok(SideRead::Skipped(RevisionSuppression::Oversized)),
+            Ok(WorktreeContent::File(bytes)) | Ok(WorktreeContent::Symlink(bytes)) => {
+                *total_read += bytes.len();
+                if *total_read > MAX_MANIFEST_REVISION_BYTES {
+                    return Err(FlowFailureReason::Truncated {
+                        reason: "manifest revision-byte budget (16 MB) exceeded".to_owned(),
+                    });
+                }
+                Ok(SideRead::Bytes(bytes))
+            }
+        };
     }
+    Err(FlowFailureReason::Stale {
+        path: entry_path.to_vec(),
+    })
 }
 
 /// Run the syntax tier for one side of a changed entry. Per-side problems
@@ -2509,5 +2557,143 @@ mod deadline_tests {
             6,
             "exactly the phase-one checkpoints plus the first graph checkpoint ran"
         );
+    }
+}
+
+#[cfg(test)]
+mod worktree_read_tests {
+    use super::{
+        FlowFailureReason, RepoContext, SideRead, WorktreeFingerprint, read_worktree_side,
+    };
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+
+    fn fp(length: u64) -> WorktreeFingerprint {
+        WorktreeFingerprint {
+            path: PathBuf::from("main.ts"),
+            present: true,
+            length,
+            modified: Some(SystemTime::UNIX_EPOCH),
+            content_hash: None,
+        }
+    }
+
+    /// A one-file fixture repository built with gix alone: fd-analysis
+    /// production code must never spawn a process, so even a test fixture
+    /// cannot use the Git CLI here.
+    fn fixture() -> (tempfile::TempDir, RepoContext) {
+        let temp = tempfile::tempdir().expect("create fixture directory");
+        gix::init(temp.path()).expect("init repository");
+        std::fs::write(temp.path().join("main.ts"), b"export const a = 1;\n")
+            .expect("write fixture file");
+        let repo = RepoContext::discover(temp.path()).expect("discover repository");
+        (temp, repo)
+    }
+
+    /// A fingerprint seam that replays `values` in order, two per attempt.
+    fn sequence(
+        values: Vec<WorktreeFingerprint>,
+    ) -> impl Fn(&std::path::Path) -> Result<WorktreeFingerprint, fd_git::GitError> {
+        let queue = RefCell::new(VecDeque::from(values));
+        move |_relative| {
+            queue.borrow_mut().pop_front().ok_or(fd_git::GitError::Git {
+                source: "fingerprint sequence exhausted".to_owned(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_read_bracketed_by_matching_fingerprints_returns_the_bytes() {
+        let (_temp, repo) = fixture();
+        let mut total = 0;
+        let bytes = match read_worktree_side(
+            &repo,
+            b"main.ts",
+            b"main.ts",
+            &fp(20),
+            &mut total,
+            sequence(vec![fp(20), fp(20)]),
+        ) {
+            Ok(SideRead::Bytes(bytes)) => bytes,
+            Ok(_) => panic!("expected the read to return bytes"),
+            Err(error) => panic!("expected a successful read, got {error:?}"),
+        };
+        assert_eq!(bytes, b"export const a = 1;\n");
+        assert_eq!(total, bytes.len(), "the read is charged to the budget");
+    }
+
+    #[test]
+    fn a_file_that_changed_during_the_read_is_retried_then_stale() {
+        let (_temp, repo) = fixture();
+        let mut total = 0;
+        // Every attempt: before matches the manifest but after disagrees, so
+        // the read is discarded and retried; after the bounded attempts the
+        // analysis fails closed as stale rather than mixing states.
+        let failure = match read_worktree_side(
+            &repo,
+            b"main.ts",
+            b"main.ts",
+            &fp(20),
+            &mut total,
+            sequence(vec![fp(20), fp(30), fp(20), fp(30), fp(20), fp(30)]),
+        ) {
+            Ok(_) => panic!("expected a stale failure, got a read"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            failure,
+            FlowFailureReason::Stale {
+                path: b"main.ts".to_vec(),
+            }
+        );
+        assert_eq!(total, 0, "discarded reads are never charged");
+    }
+
+    #[test]
+    fn a_file_that_changed_since_the_manifest_is_stale_immediately() {
+        let (_temp, repo) = fixture();
+        let mut total = 0;
+        // The worktree state captured for the read differs from the manifest's
+        // fingerprint: stale before any bytes are read.
+        let failure = match read_worktree_side(
+            &repo,
+            b"main.ts",
+            b"main.ts",
+            &fp(20),
+            &mut total,
+            sequence(vec![fp(30)]),
+        ) {
+            Ok(_) => panic!("expected a stale failure, got a read"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            failure,
+            FlowFailureReason::Stale {
+                path: b"main.ts".to_vec(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_transient_change_is_retried_and_then_succeeds() {
+        let (_temp, repo) = fixture();
+        let mut total = 0;
+        // Attempt 1: before matches but after disagrees (discard). Attempt 2:
+        // before and after agree (read).
+        let bytes = match read_worktree_side(
+            &repo,
+            b"main.ts",
+            b"main.ts",
+            &fp(20),
+            &mut total,
+            sequence(vec![fp(20), fp(30), fp(20), fp(20)]),
+        ) {
+            Ok(SideRead::Bytes(bytes)) => bytes,
+            Ok(_) => panic!("expected the read to return bytes"),
+            Err(error) => panic!("expected a successful read, got {error:?}"),
+        };
+        assert_eq!(bytes, b"export const a = 1;\n");
     }
 }
