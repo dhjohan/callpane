@@ -20,7 +20,7 @@ fd-analysis = { path = "../../crates/fd-analysis" }
 # Already pinned in the workspace lockfile (fd-core's serde); no new crate
 # versions enter Cargo.lock. serde_json 1.0.157 verified on crates.io:
 # not yanked, license "MIT OR Apache-2.0", rust_version 1.71 <= MSRV 1.100.0.
-serde = { version = "=1.0.228", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 
 [dev-dependencies]
