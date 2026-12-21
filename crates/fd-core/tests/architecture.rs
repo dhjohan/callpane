@@ -491,6 +491,23 @@ fn the_local_handoff_file_is_git_ignored() {
 }
 
 #[test]
+fn the_local_plan_file_is_git_ignored() {
+    // PLAN.md carries the local implementation plan (unreleased phase notes and
+    // strategy). Like HANDOFF.md it must never reach public history; the
+    // `.gitignore` rule is the only thing keeping a stray `git add -A` from
+    // publishing it, so this test pins the rule the same way.
+    let output = Command::new("git")
+        .args(["check-ignore", "PLAN.md"])
+        .current_dir(workspace_root())
+        .output()
+        .unwrap_or_else(|error| panic!("run git check-ignore: {error}"));
+    assert!(
+        output.status.success(),
+        "PLAN.md is not git-ignored; local plan notes could reach public history"
+    );
+}
+
+#[test]
 fn rust_files_carry_no_double_encoded_utf8() {
     // A file written by a tool that encodes UTF-8 bytes as Windows-1252 comes
     // back as mojibake (an em-dash becomes "a-circumflex, euro, quote"), which
