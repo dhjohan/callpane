@@ -141,10 +141,13 @@ never build a manifest itself.
 5. Invalid UTF-8 is never lossy-converted before diffing or parsing (it changes
    byte offsets). Display lossiness carries an explicit notice.
 6. Budgets are contract, not tuning knobs: worktree/diff 4 MB, total revision bytes
-   16 MB, parser file 1 MB, parser request 16 MB, recursion depth 2048, and a
+   16 MB, parser file 1 MB, parser request 16 MB, recursion depth 2048 (bounded in
+   every recursive walker, not only the main tree traversal), and a
    private 30-second cooperative flow-analysis deadline. Deadline checks run
    only between bounded work units (files and sides), never inside Tree-sitter
-   or an individual impact-walk step.
+   or an individual impact-walk step. The engine worker itself runs on a 16 MiB
+   stack (see `WORKER_STACK_SIZE`): a depth-capped recursion still needs a few
+   megabytes in a debug build, which the default spawned-thread stack lacks.
 7. Serialized enums are camelCase, including notice levels; golden JSON locks this.
 
 ## Hard prohibitions (Don't / Instead / Because)

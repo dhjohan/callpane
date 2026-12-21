@@ -68,6 +68,15 @@ use gix::odb::HeaderExt as _;
 /// termination even when this send gives up.
 const SHUTDOWN_SEND_TIMEOUT: Duration = Duration::from_millis(50);
 
+/// Stack reserved for the engine worker.
+///
+/// The flow analysis recurses up to the workspace depth budget (2048), and a
+/// debug build's stack frames are far larger than a release build's, so the
+/// platform default for a spawned thread (2 MiB) is not enough: the cap would
+/// turn a deep-but-legal file into a stack overflow. 16 MiB keeps even a
+/// debug build comfortable; release builds use far less of it.
+const WORKER_STACK_SIZE: usize = 16 * 1024 * 1024;
+
 /// A user request to the engine worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineCommand {
@@ -319,14 +328,31 @@ impl EngineHandle {
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let worker_events = Arc::clone(&events);
         let worker_stop = std::sync::Arc::clone(&stop);
-        let worker = thread::spawn(move || {
-            run_worker(repo, receiver, worker_events, worker_stop, event_sink);
-        });
-        Self {
-            sender: Some(sender),
-            events,
-            stop,
-            worker: Some(worker),
+        let worker = thread::Builder::new()
+            .stack_size(WORKER_STACK_SIZE)
+            .spawn(move || {
+                run_worker(repo, receiver, worker_events, worker_stop, event_sink);
+            });
+        match worker {
+            Ok(worker) => Self {
+                sender: Some(sender),
+                events,
+                stop,
+                worker: Some(worker),
+            },
+            Err(_) => {
+                // The worker never started and the channel receiver died with
+                // it. Stay infallible for callers: a handle with no sender
+                // rejects every send, so callers report a typed failure
+                // instead of crashing the process.
+                stop.store(true, Ordering::SeqCst);
+                Self {
+                    sender: None,
+                    events,
+                    stop,
+                    worker: None,
+                }
+            }
         }
     }
 

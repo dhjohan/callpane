@@ -308,6 +308,85 @@ fn depth_limited_input_is_marked_partial_without_a_parse_error() {
     );
 }
 
+/// The depth tests run on a large explicit stack so they probe the
+/// recursion *cap*, not the test runner's smaller default stack: with the
+/// cap in place the analysis needs only a constant, small stack regardless
+/// of nesting depth, so these tests are fast and stable on any platform. On
+/// the unfixed code the walkers recursed to the full input depth and
+/// overflowed this stack, which is how the crash was reported. The stack
+/// sizes are chosen so the unfixed code overflows while the capped code
+/// (2048 frames deep, independent of input depth) fits comfortably.
+fn on_big_stack<F>(f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(f)
+        .expect("spawn depth-test thread")
+        .join()
+        .expect("depth-test thread must not panic");
+}
+
+fn on_stack<F>(stack_size: usize, f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    std::thread::Builder::new()
+        .stack_size(stack_size)
+        .spawn(f)
+        .expect("spawn depth-test thread")
+        .join()
+        .expect("depth-test thread must not panic");
+}
+
+const DEEP_NESTING: usize = 65_536;
+
+#[test]
+fn deeply_nested_python_expression_does_not_overflow_the_stack() {
+    on_big_stack(|| {
+        let src = format!(
+            "x = {}1{}\n",
+            "(".repeat(DEEP_NESTING),
+            ")".repeat(DEEP_NESTING)
+        );
+        let result = analyze(&input(RevisionSide::New, "src/a.py", &src)).unwrap();
+        assert_eq!(result.parse_status, ParseStatus::PartialParse);
+    });
+}
+
+#[test]
+fn deeply_nested_python_walrus_chain_does_not_overflow_the_stack() {
+    on_big_stack(|| {
+        let mut src = String::from("x = ");
+        for name in ["a", "b", "c"].iter().cycle().take(DEEP_NESTING) {
+            src.push('(');
+            src.push_str(name);
+            src.push_str(" := ");
+        }
+        src.push('1');
+        src.push_str(&")".repeat(DEEP_NESTING));
+        src.push('\n');
+        let result = analyze(&input(RevisionSide::New, "src/a.py", &src)).unwrap();
+        assert_eq!(result.parse_status, ParseStatus::PartialParse);
+    });
+}
+
+#[test]
+fn deeply_nested_declarator_pattern_does_not_overflow_the_stack() {
+    on_stack(4 * 1024 * 1024, || {
+        // Nested array-destructuring pattern in a binding position: this
+        // drives `collect_pattern_names`, which was unbounded before.
+        let src = format!(
+            "export const {}1{} = y;\n",
+            "[".repeat(DEEP_NESTING),
+            "]".repeat(DEEP_NESTING)
+        );
+        let result = analyze(&input(RevisionSide::New, "src/a.ts", &src)).unwrap();
+        assert_eq!(result.parse_status, ParseStatus::PartialParse);
+    });
+}
+
 #[test]
 fn old_and_new_sides_produce_disjoint_node_identities() {
     let src = "function f() { g(); }\n";

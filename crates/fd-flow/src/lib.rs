@@ -18,9 +18,14 @@
 //! - ERROR/MISSING subtrees of a partial parse are skipped entirely, while
 //!   valid nodes outside them are kept; per-node `partial` comes from
 //!   `Node::has_error` on the callable/call node itself;
-//! - extractor recursion is bounded at 2048; depth-limited results are marked
-//!   partial;
+//! - extractor recursion — every recursive walker included — is bounded at
+//!   2048; depth-limited results are marked partial;
 //! - invalid UTF-8 is rejected, never lossy-converted.
+//!
+//! Stack usage: even with every recursive walker bounded, a capped recursion
+//! of 2048 frames is several megabytes of stack in a debug build. Callers
+//! must run analysis on a thread with adequate headroom (the engine spawns
+//! its worker with a 16 MiB stack for this reason).
 //!
 //! Per-family rules (node kinds verified empirically against the pinned
 //! grammars):
@@ -918,14 +923,31 @@ fn ts_static_string(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<String>
 /// One plain Python string literal's decoded value, or `None` when the
 /// node is not a plain string (bytes/f-string prefixes, interpolated
 /// parts, or any escape sequence anywhere inside it). Adjacent literal
-/// concatenation is folded.
+/// concatenation is folded. Depth-bounded: nested concatenations deeper
+/// than [`MAX_EXTRACTOR_DEPTH`] report `None` (unresolvable) rather than
+/// overflowing the stack.
 fn python_plain_string(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<String> {
-    fn has_escape(node: tree_sitter::Node<'_>) -> bool {
+    python_plain_string_inner(node, bytes, 0)
+}
+
+fn python_plain_string_inner(
+    node: tree_sitter::Node<'_>,
+    bytes: &[u8],
+    depth: usize,
+) -> Option<String> {
+    fn has_escape(node: tree_sitter::Node<'_>, depth: usize) -> bool {
         if node.kind() == "escape_sequence" {
             return true;
         }
+        if depth >= MAX_EXTRACTOR_DEPTH {
+            return true;
+        }
         let mut cursor = node.walk();
-        node.named_children(&mut cursor).any(has_escape)
+        node.named_children(&mut cursor)
+            .any(|child| has_escape(child, depth + 1))
+    }
+    if depth >= MAX_EXTRACTOR_DEPTH {
+        return None;
     }
     match node.kind() {
         "string" => {
@@ -944,7 +966,7 @@ fn python_plain_string(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<Stri
                         }
                     }
                     "string_content" => {
-                        if has_escape(child) {
+                        if has_escape(child, depth + 1) {
                             return None;
                         }
                         out.push_str(node_text(&child, bytes)?);
@@ -959,7 +981,7 @@ fn python_plain_string(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<Stri
             let mut out = String::new();
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
-                out.push_str(&python_plain_string(child, bytes)?);
+                out.push_str(&python_plain_string_inner(child, bytes, depth + 1)?);
             }
             Some(out)
         }
@@ -1739,7 +1761,7 @@ impl Extractor<'_> {
     /// its initializer is callable: plain identifiers plus every name a
     /// destructuring pattern binds (`export const { f, g: h } = ...`
     /// occupies both `f` and `h`).
-    fn declarator_names(&self, node: tree_sitter::Node<'_>) -> Vec<String> {
+    fn declarator_names(&mut self, node: tree_sitter::Node<'_>) -> Vec<String> {
         let mut out = Vec::new();
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
@@ -1749,13 +1771,25 @@ impl Extractor<'_> {
             let Some(name) = child.child_by_field_name("name") else {
                 continue;
             };
-            self.collect_pattern_names(name, &mut out);
+            self.collect_pattern_names(name, &mut out, 0);
         }
         out
     }
 
-    /// Collect every identifier bound by one binding pattern node.
-    fn collect_pattern_names(&self, node: tree_sitter::Node<'_>, out: &mut Vec<String>) {
+    /// Collect every identifier bound by one binding pattern node. Bounded at
+    /// the same depth budget as the main walker; on overflow the remaining
+    /// pattern is dropped and the module is marked depth-limited so the parse
+    /// is reported as partial rather than silently under-collecting.
+    fn collect_pattern_names(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+        out: &mut Vec<String>,
+        depth: usize,
+    ) {
+        if depth >= MAX_EXTRACTOR_DEPTH {
+            self.depth_limited = true;
+            return;
+        }
         match node.kind() {
             "identifier" | "shorthand_property_identifier_pattern" => {
                 if let Some(local) = node_text(&node, self.bytes) {
@@ -1777,7 +1811,7 @@ impl Extractor<'_> {
             | "as_pattern_target" => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
-                    self.collect_pattern_names(child, out);
+                    self.collect_pattern_names(child, out, depth + 1);
                 }
             }
             "type" => {
@@ -1809,19 +1843,19 @@ impl Extractor<'_> {
             }
             "pair_pattern" => {
                 if let Some(value) = node.child_by_field_name("value") {
-                    self.collect_pattern_names(value, out);
+                    self.collect_pattern_names(value, out, depth + 1);
                 }
             }
             "rest_pattern" => {
                 if let Some(inner) = node.named_child(0) {
-                    self.collect_pattern_names(inner, out);
+                    self.collect_pattern_names(inner, out, depth + 1);
                 }
             }
             "assignment_pattern" | "object_assignment_pattern" => {
                 // `{ f = 1 }` shorthand-default: grammar kind is
                 // object_assignment_pattern with @left/@right fields.
                 if let Some(left) = node.child_by_field_name("left") {
-                    self.collect_pattern_names(left, out);
+                    self.collect_pattern_names(left, out, depth + 1);
                 }
             }
             _ => {}
@@ -1912,7 +1946,7 @@ impl Extractor<'_> {
 
     fn record_walrus_in(&mut self, node: tree_sitter::Node<'_>) {
         let mut bindings = Vec::new();
-        self.collect_walrus_bindings(node, &mut bindings);
+        self.collect_walrus_bindings(node, &mut bindings, 0);
         self.record_walrus_bindings(bindings);
     }
 
@@ -1930,7 +1964,7 @@ impl Extractor<'_> {
             if Some(child.id()) == body {
                 continue;
             }
-            self.collect_walrus_bindings(child, &mut bindings);
+            self.collect_walrus_bindings(child, &mut bindings, 0);
         }
         bindings
     }
@@ -2052,7 +2086,7 @@ impl Extractor<'_> {
             "type_alias_statement" => {
                 if let Some(left) = node.child_by_field_name("left") {
                     let mut names = Vec::new();
-                    self.collect_pattern_names(left, &mut names);
+                    self.collect_pattern_names(left, &mut names, 0);
                     for name in names {
                         self.record_python_opaque(name);
                     }
@@ -2064,13 +2098,13 @@ impl Extractor<'_> {
                 }
             }
             "delete_statement" => {
-                if self.subtree_has_all_subscript(node) {
+                if self.subtree_has_all_subscript(node, 0) {
                     self.mark_all_unresolved();
                 }
                 let mut names = Vec::new();
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
-                    self.collect_pattern_names(child, &mut names);
+                    self.collect_pattern_names(child, &mut names, 0);
                     self.record_walrus_in(child);
                 }
                 for name in names {
@@ -2087,18 +2121,18 @@ impl Extractor<'_> {
             "if_statement" | "for_statement" | "while_statement" | "with_statement"
             | "try_statement" | "match_statement" => {
                 let mut names = Vec::new();
-                self.collect_python_bound_names(node, &mut names);
+                self.collect_python_bound_names(node, &mut names, 0);
                 for name in names {
                     if name == "__all__" {
                         self.mark_all_unresolved();
                     }
                     self.record_python_opaque(name);
                 }
-                if self.subtree_has_all_subscript(node) {
+                if self.subtree_has_all_subscript(node, 0) {
                     self.mark_all_unresolved();
                 }
                 let mut stars = Vec::new();
-                self.collect_python_conditional_stars(node, &mut stars);
+                self.collect_python_conditional_stars(node, &mut stars, 0);
                 for module in stars {
                     self.unresolved_star_export = true;
                     // A conditional star may also have rebound names.
@@ -2352,7 +2386,7 @@ impl Extractor<'_> {
                 break;
             }
             if let Some(inner_left) = current.child_by_field_name("left") {
-                if self.subtree_has_all_subscript(inner_left) {
+                if self.subtree_has_all_subscript(inner_left, 0) {
                     self.mark_all_unresolved();
                     self.record_python_opaque("__all__".to_owned());
                 }
@@ -2363,7 +2397,7 @@ impl Extractor<'_> {
                     }
                 } else {
                     let mut names = Vec::new();
-                    self.collect_pattern_names(inner_left, &mut names);
+                    self.collect_pattern_names(inner_left, &mut names, 0);
                     targets.extend(names.into_iter().map(ChainedTarget::Pattern));
                 }
             }
@@ -2384,11 +2418,11 @@ impl Extractor<'_> {
         // Walrus bindings anywhere in the target subtree (subscripted slices
         // such as `d[h := 1] = 'a'`) bind at module scope too.
         self.record_walrus_in(left);
-        if self.subtree_has_all_subscript(left) {
+        if self.subtree_has_all_subscript(left, 0) {
             self.mark_all_unresolved();
             self.record_python_opaque("__all__".to_owned());
             let mut names = Vec::new();
-            self.collect_pattern_names(left, &mut names);
+            self.collect_pattern_names(left, &mut names, 0);
             for name in names {
                 if name != "__all__" {
                     self.record_python_opaque(name);
@@ -2470,7 +2504,7 @@ impl Extractor<'_> {
             return;
         }
         let mut names = Vec::new();
-        self.collect_pattern_names(left, &mut names);
+        self.collect_pattern_names(left, &mut names, 0);
         for name in names {
             if name == "__all__" {
                 // A pattern destructures the RHS, so `__all__` receives one
@@ -2584,11 +2618,11 @@ impl Extractor<'_> {
         // Walrus bindings anywhere in the target subtree (subscripted slices
         // such as `d[h := 1] += 2`) bind at module scope too.
         self.record_walrus_in(left);
-        if self.subtree_has_all_subscript(left) {
+        if self.subtree_has_all_subscript(left, 0) {
             self.mark_all_unresolved();
             self.record_python_opaque("__all__".to_owned());
             let mut names = Vec::new();
-            self.collect_pattern_names(left, &mut names);
+            self.collect_pattern_names(left, &mut names, 0);
             for name in names {
                 if name != "__all__" {
                     self.record_python_opaque(name);
@@ -2625,7 +2659,7 @@ impl Extractor<'_> {
             return;
         }
         let mut names = Vec::new();
-        self.collect_pattern_names(left, &mut names);
+        self.collect_pattern_names(left, &mut names, 0);
         for name in names {
             if name == "__all__" {
                 self.mark_all_unresolved();
@@ -2731,12 +2765,16 @@ impl Extractor<'_> {
     /// parentheses), as in `__all__[0] = ...` or `del (__all__)[0]`: any
     /// such mutation makes the literal contents unknowable. Does not
     /// descend into nested function/class/lambda scopes.
-    fn subtree_has_all_subscript(&self, node: tree_sitter::Node<'_>) -> bool {
+    fn subtree_has_all_subscript(&mut self, node: tree_sitter::Node<'_>, depth: usize) -> bool {
         if matches!(
             node.kind(),
             "function_definition" | "class_definition" | "lambda"
         ) {
             return false;
+        }
+        if depth >= MAX_EXTRACTOR_DEPTH {
+            self.depth_limited = true;
+            return true;
         }
         if node.kind() == "subscript"
             && let Some(value) = node.child_by_field_name("value")
@@ -2746,13 +2784,22 @@ impl Extractor<'_> {
         }
         let mut cursor = node.walk();
         node.named_children(&mut cursor)
-            .any(|child| self.subtree_has_all_subscript(child))
+            .any(|child| self.subtree_has_all_subscript(child, depth + 1))
     }
 
     /// Collect module specifiers of conditional star imports
     /// (`from mod import *` inside a top-level compound statement),
     /// without descending into nested scopes.
-    fn collect_python_conditional_stars(&self, node: tree_sitter::Node<'_>, out: &mut Vec<String>) {
+    fn collect_python_conditional_stars(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+        out: &mut Vec<String>,
+        depth: usize,
+    ) {
+        if depth >= MAX_EXTRACTOR_DEPTH {
+            self.depth_limited = true;
+            return;
+        }
         match node.kind() {
             "function_definition" | "class_definition" | "lambda" | "decorated_definition" => {}
             "import_from_statement" => {
@@ -2771,7 +2818,7 @@ impl Extractor<'_> {
             _ => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
-                    self.collect_python_conditional_stars(child, out);
+                    self.collect_python_conditional_stars(child, out, depth + 1);
                 }
             }
         }
@@ -2781,7 +2828,7 @@ impl Extractor<'_> {
     /// compound-binding collector, whose events are opaque by design.
     fn collect_walrus_names(&mut self, node: tree_sitter::Node<'_>, out: &mut Vec<String>) {
         let mut bindings = Vec::new();
-        self.collect_walrus_bindings(node, &mut bindings);
+        self.collect_walrus_bindings(node, &mut bindings, 0);
         out.extend(
             bindings
                 .into_iter()
@@ -2795,7 +2842,12 @@ impl Extractor<'_> {
         &mut self,
         node: tree_sitter::Node<'tree>,
         out: &mut Vec<WalrusBinding<'tree>>,
+        depth: usize,
     ) {
+        if depth >= MAX_EXTRACTOR_DEPTH {
+            self.depth_limited = true;
+            return;
+        }
         match node.kind() {
             "function_definition" | "class_definition" | "decorated_definition" => {}
             "lambda" => {
@@ -2808,12 +2860,12 @@ impl Extractor<'_> {
                     if body.is_some_and(|body| body.id() == child.id()) {
                         continue;
                     }
-                    self.collect_walrus_bindings(child, out);
+                    self.collect_walrus_bindings(child, out, depth + 1);
                 }
             }
             "named_expression" => {
                 if let Some(value) = node.child_by_field_name("value") {
-                    self.collect_walrus_bindings(value, out);
+                    self.collect_walrus_bindings(value, out, depth + 1);
                 }
                 if let Some(name) = node
                     .child_by_field_name("name")
@@ -2828,7 +2880,7 @@ impl Extractor<'_> {
                 // Arguments are evaluated before the call mutates `__all__`.
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
-                    self.collect_walrus_bindings(child, out);
+                    self.collect_walrus_bindings(child, out, depth + 1);
                 }
                 if let Some(function) = node.child_by_field_name("function")
                     && function.kind() == "attribute"
@@ -2841,7 +2893,7 @@ impl Extractor<'_> {
             _ => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
-                    self.collect_walrus_bindings(child, out);
+                    self.collect_walrus_bindings(child, out, depth + 1);
                 }
             }
         }
@@ -2850,7 +2902,16 @@ impl Extractor<'_> {
     /// Collect module names bound anywhere inside a top-level compound
     /// statement (conditional imports,defs, assignments, walrus, loop
     /// targets...), without descending into nested function/class scopes.
-    fn collect_python_bound_names(&mut self, node: tree_sitter::Node<'_>, out: &mut Vec<String>) {
+    fn collect_python_bound_names(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+        out: &mut Vec<String>,
+        depth: usize,
+    ) {
+        if depth >= MAX_EXTRACTOR_DEPTH {
+            self.depth_limited = true;
+            return;
+        }
         match node.kind() {
             "function_definition" | "class_definition" => {
                 // Def-time evaluation (defaults, bases, return annotations,
@@ -2876,7 +2937,7 @@ impl Extractor<'_> {
                     self.collect_walrus_names(child, out);
                 }
                 if let Some(definition) = node.child_by_field_name("definition") {
-                    self.collect_python_bound_names(definition, out);
+                    self.collect_python_bound_names(definition, out, depth + 1);
                 }
             }
             "lambda" => {
@@ -2889,7 +2950,7 @@ impl Extractor<'_> {
                     if body.is_some_and(|body| body.id() == child.id()) {
                         continue;
                     }
-                    self.collect_python_bound_names(child, out);
+                    self.collect_python_bound_names(child, out, depth + 1);
                 }
             }
             "import_statement" => {
@@ -2944,7 +3005,7 @@ impl Extractor<'_> {
             }
             "assignment" | "augmented_assignment" => {
                 if let Some(left) = node.child_by_field_name("left") {
-                    self.collect_pattern_names(left, out);
+                    self.collect_pattern_names(left, out, 0);
                     // Walrus bindings in subscripted targets
                     // (`d[h := 1] = 'a'`) bind at module scope too.
                     self.collect_walrus_names(left, out);
@@ -2955,7 +3016,7 @@ impl Extractor<'_> {
                     self.note_all_alias();
                 }
                 if let Some(right) = node.child_by_field_name("right") {
-                    self.collect_python_bound_names(right, out);
+                    self.collect_python_bound_names(right, out, depth + 1);
                 }
             }
             "named_expression" => {
@@ -2963,7 +3024,7 @@ impl Extractor<'_> {
                     if python_is_all_alias_value(value, self.bytes) {
                         self.note_all_alias();
                     }
-                    self.collect_python_bound_names(value, out);
+                    self.collect_python_bound_names(value, out, depth + 1);
                 }
                 if let Some(name) = node
                     .child_by_field_name("name")
@@ -2974,12 +3035,12 @@ impl Extractor<'_> {
             }
             "for_statement" => {
                 if let Some(left) = node.child_by_field_name("left") {
-                    self.collect_pattern_names(left, out);
+                    self.collect_pattern_names(left, out, 0);
                     self.collect_walrus_names(left, out);
                 }
                 for field in ["right", "body", "alternative"] {
                     if let Some(child) = node.child_by_field_name(field) {
-                        self.collect_python_bound_names(child, out);
+                        self.collect_python_bound_names(child, out, depth + 1);
                     }
                 }
             }
@@ -2992,7 +3053,7 @@ impl Extractor<'_> {
                 }
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
-                    self.collect_python_bound_names(child, out);
+                    self.collect_python_bound_names(child, out, depth + 1);
                 }
             }
             "as_pattern" => {
@@ -3000,7 +3061,7 @@ impl Extractor<'_> {
                 // (possibly parenthesized). Match `case ... as x`: the
                 // alias identifier is the last named child, unfielded.
                 if let Some(alias) = node.child_by_field_name("alias") {
-                    self.collect_pattern_names(alias, out);
+                    self.collect_pattern_names(alias, out, 0);
                 } else {
                     let mut cursor = node.walk();
                     let children: Vec<tree_sitter::Node<'_>> =
@@ -3015,7 +3076,7 @@ impl Extractor<'_> {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
                     if child.kind() != "identifier" {
-                        self.collect_python_bound_names(child, out);
+                        self.collect_python_bound_names(child, out, depth + 1);
                     }
                 }
             }
@@ -3041,7 +3102,7 @@ impl Extractor<'_> {
                             out.push(text.to_owned());
                         }
                     } else {
-                        self.collect_python_bound_names(child, out);
+                        self.collect_python_bound_names(child, out, depth + 1);
                     }
                 }
             }
@@ -3052,7 +3113,7 @@ impl Extractor<'_> {
                 let children: Vec<tree_sitter::Node<'_>> =
                     node.named_children(&mut cursor).collect();
                 for child in children.iter().skip(1) {
-                    self.collect_python_bound_names(*child, out);
+                    self.collect_python_bound_names(*child, out, depth + 1);
                 }
             }
             "dict_pattern" => {
@@ -3061,7 +3122,7 @@ impl Extractor<'_> {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
                     if matches!(child.kind(), "case_pattern" | "splat_pattern") {
-                        self.collect_python_bound_names(child, out);
+                        self.collect_python_bound_names(child, out, depth + 1);
                     }
                 }
             }
@@ -3079,13 +3140,13 @@ impl Extractor<'_> {
                             out.push(text.to_owned());
                         }
                     } else {
-                        self.collect_python_bound_names(*child, out);
+                        self.collect_python_bound_names(*child, out, depth + 1);
                     }
                 }
             }
             "type_alias_statement" => {
                 if let Some(left) = node.child_by_field_name("left") {
-                    self.collect_pattern_names(left, out);
+                    self.collect_pattern_names(left, out, 0);
                 }
             }
             "call" => {
@@ -3103,20 +3164,20 @@ impl Extractor<'_> {
                 }
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
-                    self.collect_python_bound_names(child, out);
+                    self.collect_python_bound_names(child, out, depth + 1);
                 }
             }
             "delete_statement" => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
-                    self.collect_pattern_names(child, out);
+                    self.collect_pattern_names(child, out, 0);
                     self.collect_walrus_names(child, out);
                 }
             }
             _ => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
-                    self.collect_python_bound_names(child, out);
+                    self.collect_python_bound_names(child, out, depth + 1);
                 }
             }
         }
