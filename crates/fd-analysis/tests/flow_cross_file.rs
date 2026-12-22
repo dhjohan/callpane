@@ -1118,6 +1118,37 @@ fn export_lookup_carries_bound_and_submodule() {
 }
 
 #[test]
+fn a_module_level_call_never_claims_a_nested_only_definition() {
+    // `f` exists only inside outer's scope; a module-level call cannot
+    // reach it, so no candidate may be claimed (no stars involved).
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "def outer():\n    def f():\n        return 0\nf()\n",
+    );
+    let graph = graph_of(RevisionSide::New, vec![a.clone()]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::Unresolved, "{resolved:?}");
+    assert_eq!(resolved.reason, Some(UnresolvedReason::NoCandidateInFile));
+    assert!(resolved.candidates.is_empty(), "{resolved:?}");
+
+    // With stars, the module-level replace path keeps only the decisive
+    // star binding: never the nested def, never the earlier star.
+    let one = unchanged(RevisionSide::New, "one.py", "def f():\n    return 1\n");
+    let two = unchanged(RevisionSide::New, "two.py", "def f():\n    return 2\n");
+    let a2 = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from one import *\ndef outer():\n    def f():\n        return 0\nfrom two import *\nf()\n",
+    );
+    let expected = callable_named(&two, "f");
+    let graph2 = graph_of(RevisionSide::New, vec![a2.clone(), one, two]);
+    let resolved2 = site_by_callee(&a2, &resolve_file_with_graph(&a2, &graph2), "f");
+    assert_eq!(resolved2.level, TruthLevel::PossibleCall, "{resolved2:?}");
+    assert_eq!(resolved2.callee, Some(expected), "{resolved2:?}");
+}
+
+#[test]
 fn a_python_class_binding_and_rebinding_shadow_star_candidates() {
     // Class defined after the star import: last binding wins (occupied).
     let a = unchanged(
