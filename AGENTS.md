@@ -18,7 +18,11 @@ worktree reads, imara-diff line diffing, changed-range contracts, deterministic
 committed-range and local manifests), `fd-analysis` (the engine: bounded command
 channel, generation-scoped events, pinned-revision source views), and
 `fd-grammars` (structural grammar registry for TS/JSX/JS/Python/Rust/Go), plus two
-CI workflows (`guardrails` and `ci`). The headless CLI supports bare local
+CI workflows (`guardrails` and `ci`). Command bursts coalesce per kind at the
+kind's first slot with the latest payload; an older-generation `Open`/`Reload`
+is ignored, and a stale `AnalyzeFlow` still analyzes the current session with
+its events and report stamped with the session's generation. The headless CLI
+supports bare local
 reading, `A..B` and single-revision ranges, `list`, `print`, and `doctor`; `pr` is
 an explicit unimplemented error until its own slice lands. Local targets can also
 select their base and untracked policy explicitly (`--base <revision>`,
@@ -39,11 +43,18 @@ instead of claiming a possibly wrong edge. Rust/Go cross-file resolution
 lands in later S11 slices. The engine's
 `AnalyzeFlow` command runs the whole analysis under a private cooperative
 30-second flow deadline; local worktree entries are re-fingerprinted before
-analysis so a file whose presence, length, or mtime changed after `Open` fails
-as stale rather than being mixed with the old manifest, and the local manifest
-brackets each worktree read with agreeing before/after fingerprints (bounded
-retries, then a typed build error) so an entry changing mid-build fails closed
-instead of pairing old metadata with new bytes. Each analyzed side also
+analysis and the analysis read itself is bracketed by agreeing before/after
+fingerprints (bounded retries, then a typed `Stale`), so a file whose presence,
+length, or mtime changed after `Open` or during the read fails as stale rather
+than being mixed with the old manifest, and the local manifest brackets each
+worktree read the same way (bounded retries, then a typed build error) so an
+entry changing mid-build fails closed instead of pairing old metadata with new
+bytes. Gitlink (submodule) entries are
+a distinct non-analyzable class: a mode-`160000` tree entry names a commit in
+another repository (whose object may not exist in this object database), so both
+manifest flavors record it as `submodule` and never read, hash, or sniff it, and
+the engine skips both sides as `unsupportedTarget` with a notice rather than
+failing the whole analysis. Each analyzed side also
 carries a code-free projection (`SideProjection`; ADR 0009): the nodes referenced
 by the raw `changed`/`impacted`/`boundaries` evidence, sorted in `NodeId` order,
 with evidence expressed as per-side indices; raw evidence stays authoritative.
@@ -58,8 +69,13 @@ return path; a failure carries no snapshot and no partial report. The
 CLI-owned DTO (`flow_output.rs`): text and JSON share it, every path carries
 `path`/`pathHex`/`pathIsLossy`, counts are CLI-computed, exit 0 includes
 skipped/partial sides, exit 1 (no stdout on the primary error path) covers
-open/flow/engine failures, and the CLI never builds a manifest itself. Content hashing lands with the
-cache slice. Binding/constructor modelling and the Rust/Go cross-file slices are next.
+open/flow/engine failures, and the CLI never builds a manifest itself. Every CLI
+output path (version/help, manifest, doctor, flow) writes stdout through a
+checked write and flush, so a closed pipe is a typed exit-1 error rather than
+a panic; manifest text and JSON both render recorded notices and the
+`path`/`pathHex`/`pathIsLossy` (plus `oldPath` trio) identity fields. Content
+hashing lands with the cache slice. Binding/constructor modelling and the
+Rust/Go cross-file slices are next.
 
 Dependency direction and the workspace's architectural rules are now enforced by
 tests, not only by review: `crates/fd-core/tests/architecture.rs` (workspace
@@ -136,10 +152,13 @@ never build a manifest itself.
 5. Invalid UTF-8 is never lossy-converted before diffing or parsing (it changes
    byte offsets). Display lossiness carries an explicit notice.
 6. Budgets are contract, not tuning knobs: worktree/diff 4 MB, total revision bytes
-   16 MB, parser file 1 MB, parser request 16 MB, recursion depth 2048, and a
+   16 MB, parser file 1 MB, parser request 16 MB, recursion depth 2048 (bounded in
+   every recursive walker, not only the main tree traversal), and a
    private 30-second cooperative flow-analysis deadline. Deadline checks run
    only between bounded work units (files and sides), never inside Tree-sitter
-   or an individual impact-walk step.
+   or an individual impact-walk step. The engine worker itself runs on a 16 MiB
+   stack (see `WORKER_STACK_SIZE`): a depth-capped recursion still needs a few
+   megabytes in a debug build, which the default spawned-thread stack lacks.
 7. Serialized enums are camelCase, including notice levels; golden JSON locks this.
 
 ## Hard prohibitions (Don't / Instead / Because)

@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 /// An isolated temporary Git repository fixture.
 struct Fixture {
@@ -517,4 +517,99 @@ fn version_and_help_keep_working() {
     let output = cli(temp.path(), &["--help"]);
     assert_eq!(output.status.code(), Some(0));
     assert!(stdout(&output).contains("Usage: callpane"));
+}
+
+#[test]
+fn manifest_text_and_json_carry_notices_and_path_identity_fields() {
+    let fixture = Fixture::new();
+    fixture.write("base.rs", b"fn base() {}\n");
+    fixture.commit_all("base");
+    // A worktree file over the 4 MB content-hash budget makes fd-git record a
+    // manifest notice instead of silently dropping the hash.
+    let oversized = vec![b'x'; 4 * 1024 * 1024 + 1];
+    fixture.write("big.txt", &oversized);
+
+    let text_out = cli(fixture.root(), &["list"]);
+    assert_eq!(
+        text_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr(&text_out)
+    );
+    let text = stdout(&text_out);
+    assert!(
+        text.contains("notices:\n  [manifest] warning: "),
+        "the manifest text must render recorded notices: {text}"
+    );
+    assert!(
+        text.contains("big.txt exceeds the 4194304 byte budget"),
+        "the notice must name the oversized file: {text}"
+    );
+    assert!(
+        text.contains("added big.txt\n  pathHex: 6269672e747874 pathIsLossy: false\n"),
+        "each text entry carries its exact hex path and lossiness: {text}"
+    );
+
+    let json_out = cli(fixture.root(), &["list", "--format", "json"]);
+    assert_eq!(
+        json_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr(&json_out)
+    );
+    let doc = json(&json_out);
+    let entry = doc["entries"]
+        .as_array()
+        .expect("entries array")
+        .iter()
+        .find(|entry| entry["path"] == "big.txt")
+        .expect("the oversized untracked file is listed");
+    assert_eq!(entry["pathHex"], "6269672e747874");
+    assert_eq!(entry["pathIsLossy"], false);
+    let notices = doc["notices"].as_array().expect("notices array");
+    assert!(
+        notices.iter().any(|notice| {
+            notice["level"] == "warning"
+                && notice["message"].as_str().is_some_and(|message| {
+                    message.contains("big.txt exceeds the 4194304 byte budget")
+                })
+        }),
+        "the same manifest notice is present in JSON: {doc}"
+    );
+}
+
+#[test]
+fn a_closed_stdout_pipe_is_a_reported_error_not_a_panic() {
+    let fixture = Fixture::new();
+    fixture.write("base.txt", b"base\n");
+    fixture.commit_all("base");
+    // Enough entries that the document exceeds any pipe buffer: the child
+    // cannot finish writing into the pipe before the read end is dropped.
+    for index in 0..1000 {
+        fixture.write(&format!("f{index:04}.txt"), b"x\n");
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_callpane"))
+        .current_dir(fixture.root())
+        .args(["list", "--format", "json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn callpane");
+    // Close the read end immediately: stdout now fails with a broken pipe.
+    drop(child.stdout.take());
+    let output = child.wait_with_output().expect("wait for callpane");
+    let err = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a broken stdout pipe is a normal CLI error, not a panic: stderr={err}"
+    );
+    assert!(
+        err.contains("writing output failed") || err.contains("flushing output failed"),
+        "the failure must be reported as a typed write error: {err}"
+    );
+    assert!(
+        !err.contains("panicked"),
+        "the CLI must never panic on a closed stdout: {err}"
+    );
 }

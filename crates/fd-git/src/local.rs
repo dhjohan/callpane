@@ -9,7 +9,11 @@
 //! gix directory walk (`Repository::dirwalk`, which honors `.gitignore`).
 //! Worktree file content is hashed in memory as a blob OID with
 //! `gix::objs::compute_hash`, so content identity is compared by OID without
-//! persisting anything.
+//! persisting anything. Text bytes are canonicalized the way Git's clean
+//! filter would (`core.autocrlf`/`core.eol`, see [`crate::diff::canonicalize`])
+//! before hashing, so a worktree untouched since checkout under
+//! `core.autocrlf=true` compares equal to its committed blob instead of being
+//! reported as modified; symlink targets are never canonicalized.
 //!
 //! Merge semantics: each canonical path yields at most one entry whose
 //! `staged_status` (HEAD vs index) and `worktree_status` (index vs worktree)
@@ -25,7 +29,8 @@
 //! and the new path B is absent from HEAD, is reported as `Renamed` with
 //! `old_path = A` (the smallest such A in path-byte order wins). The rename
 //! merge keeps the new path's per-side statuses and drops the old path's own
-//! entry.
+//! entry. Each Deleted source is the rename source of at most one Added entry:
+//! two Added entries sharing a blob cannot both claim the same `old_path`.
 //!
 //! Every worktree read is bracketed by before/after fingerprint captures that
 //! must agree (bounded retries, then a typed build error), so an entry whose
@@ -38,6 +43,14 @@
 //! unknown), else of the HEAD blob through the same bounded preflight read as
 //! the committed-range manifest.
 //!
+//! Gitlink (submodule) paths are a distinct non-analyzable class: their
+//! worktree side is a nested repository whose contents are never read,
+//! hashed, or sniffed, and whose commit object may not exist in this object
+//! database at all. A gitlink path is decided from the HEAD/index entry modes
+//! plus ONE unbracketed presence stat (no content read, no bracketed
+//! fingerprint), recorded with [`LocalFileChange::submodule`] and a structured
+//! notice; the engine skips such entries before any freshness check or read.
+//!
 //! Entries are sorted by canonical path bytes (BTreeMap construction, no
 //! HashMap anywhere in output construction), and two distinct non-UTF-8 paths
 //! that would collapse to the same lossy display label are a typed error
@@ -49,9 +62,9 @@ use std::sync::atomic::AtomicBool;
 
 use fd_core::{Notice, NoticeLevel};
 
-use crate::diff::is_binary;
+use crate::diff::{TextConversion, canonicalize, is_binary};
 use crate::manifest::{
-    ChangeStatus, check_path_display_labels, is_git_path, language_for_path_bytes,
+    ChangeStatus, check_path_display_labels, is_git_path, is_gitlink_mode, language_for_path_bytes,
     sniff_blob_binary,
 };
 use crate::{GitError, RepoContext, WorktreeContent, worktree_absolute_path};
@@ -79,10 +92,19 @@ pub struct LocalFileChange {
     pub status: crate::manifest::ChangeStatus,
     /// Language classification from fd-core's extension table.
     pub language: fd_core::Language,
-    /// Whether either side's content looks binary (bounded sniff).
+    /// Whether either side's content looks binary (bounded sniff). Always
+    /// false for submodule entries, whose contents are never read.
     pub binary: bool,
+    /// Whether the entry is a gitlink (submodule): the worktree side is a
+    /// nested repository whose contents are never read here. The engine
+    /// skips such entries before any freshness check or read.
+    pub submodule: bool,
     /// The worktree fingerprint bracketing the content read at manifest-build
-    /// time: the read ran between two agreeing before/after captures.
+    /// time: the read ran between two agreeing before/after captures. For a
+    /// submodule entry this is a single unbracketed presence stat of the
+    /// path (no content read), recorded so the field stays meaningful; the
+    /// engine never revalidates it because submodule entries are skipped
+    /// before the freshness check.
     pub fingerprint: crate::ranges::WorktreeFingerprint,
 }
 
@@ -150,6 +172,10 @@ impl RepoContext {
             None => self.pinned_commit("HEAD")?,
         };
         let repository = self.open()?;
+        // The text conversion is read once and applied to every worktree
+        // content hash, so an untouched checkout under `core.autocrlf` does
+        // not compare as modified against its own committed blob.
+        let conversion = self.text_conversion()?;
 
         // The base commit's committed tree, flattened to canonical path bytes.
         let mut head_map: BTreeMap<Vec<u8>, HeadEntry> = BTreeMap::new();
@@ -214,15 +240,9 @@ impl RepoContext {
                         "canonical path is not representable as a worktree path on this platform: {error:#}"
                     ),
                 })?;
-            // The worktree read is bracketed by two fingerprint captures that
-            // must agree, so an entry that changes while it is being read
-            // fails the build closed instead of pairing old metadata with new
-            // bytes (see read_worktree_entry_bracketed).
-            let (worktree, fingerprint) =
-                self.read_worktree_entry_bracketed(&repository, relative, &mut notices, |path| {
-                    self.fingerprint(path)
-                })?;
 
+            // The HEAD and index sides need no worktree read, and a gitlink
+            // path must be decided without one, so both are computed first.
             let head_side: Side = head.map(|head| (head.mode.kind(), Some(head.id)));
             let index_side: Side = stage0.map(|entry| {
                 // An index mode that maps to no tree mode (sparse-checkout
@@ -233,6 +253,83 @@ impl RepoContext {
                     .map_or(gix::objs::tree::EntryKind::Tree, |mode| mode.kind());
                 (kind, Some(entry.id))
             });
+
+            // Gitlink (submodule) path: the worktree side is a nested
+            // repository whose contents are never read, hashed, or sniffed,
+            // and whose commit object may not exist in this object database
+            // at all. The entry is decided from the HEAD/index entry modes
+            // plus ONE unbracketed presence stat (no content read, no
+            // bracketed fingerprint); the engine skips these entries before
+            // any freshness check or read.
+            let head_gitlink = head.is_some_and(|head| is_gitlink_mode(head.mode));
+            let index_gitlink =
+                stage0.is_some_and(|entry| entry.mode == gix::index::entry::Mode::COMMIT);
+            if head_gitlink || index_gitlink {
+                let fingerprint = self.fingerprint(relative)?;
+                let status = if conflict {
+                    ChangeStatus::Unmerged
+                } else if head_gitlink {
+                    if fingerprint.present {
+                        // The submodule's own HEAD is never compared here,
+                        // so a present checkout reports as Modified: "not
+                        // analyzed" is the honest claim, and the notice says
+                        // why.
+                        ChangeStatus::Modified
+                    } else {
+                        ChangeStatus::Deleted
+                    }
+                } else if fingerprint.present {
+                    ChangeStatus::Added
+                } else {
+                    // HEAD absent + worktree absent: not a local change, the
+                    // same rule a staged addition later deleted follows.
+                    continue;
+                };
+                notices.push(Notice {
+                    level: NoticeLevel::Warning,
+                    message: format!(
+                        "{}: submodule entry skipped (contents are not analyzed)",
+                        relative.display()
+                    ),
+                });
+                let staged_status = if conflict {
+                    Some(ChangeStatus::Unmerged)
+                } else {
+                    compare(head_side, index_side)
+                };
+                let language = language_for_path_bytes(&path);
+                entries.insert(
+                    path.clone(),
+                    LocalFileChange {
+                        path,
+                        old_path: None,
+                        staged_status,
+                        // The index-to-worktree comparison is never
+                        // computed: the worktree side lives in another
+                        // repository.
+                        worktree_status: None,
+                        status,
+                        language,
+                        binary: false,
+                        submodule: true,
+                        fingerprint,
+                    },
+                );
+                continue;
+            }
+
+            // The worktree read is bracketed by two fingerprint captures that
+            // must agree, so an entry that changes while it is being read
+            // fails the build closed instead of pairing old metadata with new
+            // bytes (see read_worktree_entry_bracketed).
+            let (worktree, fingerprint) = self.read_worktree_entry_bracketed(
+                &repository,
+                relative,
+                &mut notices,
+                &conversion,
+                |path| self.fingerprint(path),
+            )?;
+
             let (worktree_side, worktree_blob): (Side, Option<gix::ObjectId>) = match &worktree {
                 WorktreeState::Absent => (None, None),
                 WorktreeState::Present { mode, blob, .. } => (Some((mode.kind(), *blob)), *blob),
@@ -281,6 +378,7 @@ impl RepoContext {
                     status,
                     language,
                     binary,
+                    submodule: false,
                     fingerprint,
                 },
             );
@@ -291,8 +389,12 @@ impl RepoContext {
         // (a Deleted entry) and B absent from HEAD — becomes Renamed with
         // old_path = A. The smallest such A in path-byte order wins; the new
         // path's per-side statuses are kept and the old path's entry is
-        // dropped.
+        // dropped. Each Deleted source can be the rename source of AT MOST one
+        // Added entry: two Added entries with the same blob must not both claim
+        // the same old_path, so a source already claimed is skipped (the next
+        // Added entry in path order that matches an unclaimed source wins).
         let mut renames: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut claimed_sources: BTreeSet<Vec<u8>> = BTreeSet::new();
         for (path, entry) in &entries {
             if entry.status != ChangeStatus::Added {
                 continue;
@@ -302,10 +404,12 @@ impl RepoContext {
             };
             let Some((old_path, _)) = entries.iter().find(|(candidate, candidate_entry)| {
                 candidate_entry.status == ChangeStatus::Deleted
+                    && !claimed_sources.contains(*candidate)
                     && head_map.get(*candidate).is_some_and(|head| head.id == blob)
             }) else {
                 continue;
             };
+            claimed_sources.insert(old_path.clone());
             renames.push((path.clone(), old_path.clone()));
         }
         for (new_path, old_path) in renames {
@@ -339,6 +443,7 @@ impl RepoContext {
         repository: &gix::Repository,
         relative: &Path,
         notices: &mut Vec<Notice>,
+        conversion: &TextConversion,
     ) -> Result<WorktreeState, GitError> {
         let absolute = worktree_absolute_path(self.path(), relative)?;
         let metadata = match std::fs::symlink_metadata(&absolute) {
@@ -361,7 +466,12 @@ impl RepoContext {
         match self.read_worktree_entry(relative, crate::MAX_WORKTREE_FILE_BYTES)? {
             WorktreeContent::Missing => Ok(WorktreeState::Absent),
             WorktreeContent::File(bytes) => {
-                let blob = blob_oid(repository, &bytes)?;
+                // Hash the canonical form Git's clean filter would produce, so
+                // a worktree that differs only by line-ending conversion is
+                // not reported as modified. Binary content is never converted
+                // (canonicalize says so itself); symlink targets are not
+                // regular-file content and are never canonicalized either.
+                let blob = blob_oid(repository, &canonicalize(&bytes, conversion))?;
                 Ok(WorktreeState::Present {
                     mode: file_entry_mode(&metadata),
                     blob: Some(blob),
@@ -423,6 +533,7 @@ impl RepoContext {
         repository: &gix::Repository,
         relative: &Path,
         notices: &mut Vec<Notice>,
+        conversion: &TextConversion,
         fingerprint: impl Fn(&Path) -> Result<crate::ranges::WorktreeFingerprint, GitError>,
     ) -> Result<(WorktreeState, crate::ranges::WorktreeFingerprint), GitError> {
         /// Bounded retries: fail closed rather than mix states.
@@ -430,7 +541,7 @@ impl RepoContext {
         for _ in 0..MAX_READ_ATTEMPTS {
             let notice_mark = notices.len();
             let before = fingerprint(relative)?;
-            let state = self.inspect_worktree(repository, relative, notices)?;
+            let state = self.inspect_worktree(repository, relative, notices, conversion)?;
             let after = fingerprint(relative)?;
             if !before.is_stale(&after) {
                 return Ok((state, after));
@@ -624,10 +735,12 @@ mod bracket_tests {
     ) {
         let mut notices = Vec::new();
         let calls = Cell::new(0);
+        let conversion = TextConversion::default();
         let result = context.read_worktree_entry_bracketed(
             repository,
             Path::new("main.ts"),
             &mut notices,
+            &conversion,
             |path| {
                 calls.set(calls.get() + 1);
                 fingerprint(path)

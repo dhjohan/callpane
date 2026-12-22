@@ -641,3 +641,57 @@ fn flow_json_carries_python_cross_file_evidence_at_schema_version_1() {
     assert_eq!(caller["path"], "a.py");
     assert_eq!(caller["name"], "f");
 }
+
+#[test]
+fn flow_exits_zero_on_a_repository_containing_a_submodule() {
+    // Acceptance for the submodule fix: a repo with a committed gitlink whose
+    // commit object is absent from the parent's object database must NOT fail
+    // `callpane flow` (before the fix this exited 1 with "An object with id
+    // ... could not be found"). The gitlink is reported as a skipped side.
+    let fixture = Fixture::new();
+    fixture.write("ok.ts", b"export const a = 1;\n");
+    fixture.commit_all("c1");
+    fixture.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "160000,0123456789abcdef0123456789abcdef01234567,vendor",
+    ]);
+    fixture.git(&["commit", "-q", "-m", "submodule"]);
+
+    let output = cli(fixture.root(), &["flow", "--format", "json"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a submodule must not fail the flow command: {}",
+        stderr(&output)
+    );
+    let doc = json(&output);
+    let files = doc["files"].as_array().expect("files array");
+    let vendor = files
+        .iter()
+        .find(|file| file["path"] == "vendor")
+        .expect("the submodule entry is listed");
+    assert_eq!(vendor["old"]["outcome"], "skipped");
+    assert_eq!(vendor["old"]["suppression"], "unsupportedTarget");
+    assert_eq!(vendor["new"]["outcome"], "skipped");
+    assert_eq!(vendor["new"]["suppression"], "unsupportedTarget");
+
+    // The text rendering agrees and also exits 0.
+    let text_out = cli(fixture.root(), &["flow"]);
+    assert_eq!(
+        text_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr(&text_out)
+    );
+    let text = stdout(&text_out);
+    assert!(
+        text.contains("vendor"),
+        "text output names the submodule: {text}"
+    );
+    assert!(
+        text.contains("unsupportedTarget"),
+        "text output states the suppression: {text}"
+    );
+}

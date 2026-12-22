@@ -16,8 +16,8 @@
 //!
 //! Worktree reads are byte-safe: [`RepoContext::read_worktree_entry`] distinguishes
 //! missing entries, exact file bytes, symlink target bytes, and a size-budget rejection
-//! checked before any read, and it propagates I/O errors instead of substituting other
-//! content.
+//! that never materializes more than `max_bytes` of file content, and it propagates I/O
+//! errors instead of substituting other content.
 
 #![deny(missing_docs)]
 // Repository restriction lints: production code here may never crash or swallow
@@ -136,7 +136,9 @@ pub enum WorktreeContent {
     /// representation; never the linked file's content.
     Symlink(Vec<u8>),
     /// The entry is a regular file whose length exceeded the budget. The size
-    /// was checked before any read, so no bytes were materialized.
+    /// is checked on the opened handle and the read itself is capped at the
+    /// budget plus one byte, so a file that grows mid-read still materializes
+    /// at most `max_bytes`.
     TooLarge,
 }
 
@@ -238,11 +240,15 @@ impl RepoContext {
     /// `relative` must be a worktree-relative path: absolute paths and paths
     /// containing a `..` component are rejected with
     /// [`GitError::InvalidPath`]. The entry is inspected with
-    /// `symlink_metadata`, so symlinks are never followed. A regular file whose
-    /// metadata length exceeds `max_bytes` yields [`WorktreeContent::TooLarge`]
-    /// without reading any bytes; smaller files are read exactly. Read and stat
-    /// failures propagate as [`GitError::Io`]; no other content (HEAD, index) is
-    /// ever substituted. Nothing is cached between calls.
+    /// `symlink_metadata`, so symlinks are never followed. A regular file is
+    /// read through a bounded handle opened for reading: the size is checked on
+    /// the open handle (not just on the pre-open `symlink_metadata`, which could
+    /// be stale) and the read itself is capped at `max_bytes` plus one, so a
+    /// file that grows between the two observations can never materialize more
+    /// than `max_bytes` (the extra byte only detects the growth). A file whose
+    /// size exceeds the budget yields [`WorktreeContent::TooLarge`]. Read and
+    /// stat failures propagate as [`GitError::Io`]; no other content (HEAD,
+    /// index) is ever substituted. Nothing is cached between calls.
     pub fn read_worktree_entry(
         &self,
         relative: &Path,
@@ -266,9 +272,25 @@ impl RepoContext {
             if metadata.len() > max_bytes as u64 {
                 return Ok(WorktreeContent::TooLarge);
             }
-            let bytes = std::fs::read(&absolute).map_err(|error| {
+            let file = std::fs::File::open(&absolute).map_err(|error| {
+                GitError::Io(format!("open {} failed: {error}", relative.display()))
+            })?;
+            // The pre-open stat can be stale: re-check on the open handle so a
+            // file that grew after `symlink_metadata` still yields TooLarge
+            // instead of being read in full.
+            let open_metadata = file.metadata().map_err(|error| {
+                GitError::Io(format!("stat {} failed: {error}", relative.display()))
+            })?;
+            if open_metadata.len() > max_bytes as u64 {
+                return Ok(WorktreeContent::TooLarge);
+            }
+            let bytes = read_capped(file, max_bytes).map_err(|error| {
                 GitError::Io(format!("read {} failed: {error}", relative.display()))
             })?;
+            if bytes.len() > max_bytes {
+                // The file grew between the open and the read; the cap held.
+                return Ok(WorktreeContent::TooLarge);
+            }
             Ok(WorktreeContent::File(bytes))
         } else if metadata.file_type().is_symlink() {
             let target = std::fs::read_link(&absolute).map_err(|error| {
@@ -287,6 +309,20 @@ impl RepoContext {
             )))
         }
     }
+}
+
+/// Read at most `max_bytes` + 1 bytes from `reader`.
+///
+/// The extra byte exists so the caller can distinguish "exactly at budget"
+/// from "over budget" without ever materializing more than one byte past the
+/// limit, no matter how much data the reader actually holds.
+fn read_capped(reader: impl std::io::Read, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Validate a worktree-relative path and join it onto the worktree root.
@@ -381,5 +417,35 @@ fn enforce_filter_policy(repository: &gix::Repository) -> Result<(), GitError> {
         Err(GitError::UnsafeRepositoryConfig {
             offending: offending.into_iter().collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_capped;
+
+    #[test]
+    fn read_capped_never_reads_past_the_budget_plus_one() {
+        let source = vec![b'x'; 1024];
+        let bytes = read_capped(&source[..], 4).expect("read from memory");
+        assert_eq!(
+            bytes,
+            vec![b'x'; 5],
+            "the cap is max_bytes + 1, however much the reader holds"
+        );
+    }
+
+    #[test]
+    fn read_capped_returns_everything_below_the_budget() {
+        let source = b"abc".to_vec();
+        let bytes = read_capped(&source[..], 4).expect("read from memory");
+        assert_eq!(bytes, b"abc");
+    }
+
+    #[test]
+    fn read_capped_at_exactly_budget_reads_all_bytes() {
+        let source = vec![b'y'; 4];
+        let bytes = read_capped(&source[..], 4).expect("read from memory");
+        assert_eq!(bytes, source);
     }
 }

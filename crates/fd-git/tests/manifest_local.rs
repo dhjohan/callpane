@@ -48,9 +48,30 @@ impl Fixture {
     /// Stage everything and commit, returning the new commit OID.
     fn commit_all(&self, message: &str) -> String {
         git(&self.root, &["add", "-A"]);
+        self.commit_staged(message)
+    }
+
+    /// Commit the index as staged, returning the new commit OID. Used for
+    /// fixtures that stage a gitlink directly (never `add -A`, which would
+    /// stage a deletion when the submodule directory is absent).
+    fn commit_staged(&self, message: &str) -> String {
         git(&self.root, &["commit", "-q", "-m", message]);
         git(&self.root, &["rev-parse", "HEAD"])
     }
+}
+
+/// Stage a gitlink at `path` pointing at `oid_hex` (the OID need not exist in
+/// this object database, exactly like a real submodule's commit).
+fn stage_gitlink(fixture: &Fixture, path: &str, oid_hex: &str) {
+    git(
+        fixture.root(),
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{oid_hex},{path}"),
+        ],
+    );
 }
 
 // The Git CLI is used only for fixture setup. CI has Git installed, and these
@@ -186,6 +207,85 @@ fn staged_rename_then_worktree_rename_edit_preserves_old_path() {
     // in the index and is untracked in the worktree.
     assert_eq!(entry.staged_status, None);
     assert_eq!(entry.worktree_status, Some(ChangeStatus::Added));
+}
+
+#[test]
+fn two_added_entries_sharing_a_blob_do_not_both_claim_one_rename_source() {
+    let fixture = Fixture::new();
+    fixture.write("a.txt", b"same content\n");
+    fixture.commit_all("base");
+
+    // Delete the committed file and add two untracked files with identical
+    // content: only one of them may claim a.txt as a rename source. Without
+    // the one-claim-per-source rule both b.txt and c.txt would be Renamed from
+    // a.txt, and a.txt (a single path) could not be the source of two renames.
+    fs::remove_file(fixture.root().join("a.txt")).expect("remove committed file");
+    fixture.write("b.txt", b"same content\n");
+    fixture.write("c.txt", b"same content\n");
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, true)
+        .expect("local manifest");
+
+    let claiming: Vec<&LocalFileChange> = manifest
+        .entries
+        .iter()
+        .filter(|entry| entry.old_path.as_deref() == Some(b"a.txt".as_slice()))
+        .collect();
+    assert_eq!(
+        claiming.len(),
+        1,
+        "exactly one entry may claim a.txt as its rename source: {:?}",
+        manifest.entries
+    );
+    assert!(
+        manifest.entries.iter().all(|entry| entry.path != b"a.txt"),
+        "the rename source is consumed by the rename"
+    );
+    // The first Added path in path-byte order (b.txt) wins the source; the
+    // twin (c.txt) has no unclaimed source left and stays a plain addition.
+    let b = entry(&manifest, b"b.txt");
+    assert_eq!(b.status, ChangeStatus::Renamed);
+    assert_eq!(b.old_path.as_deref(), Some(b"a.txt".as_slice()));
+    let c = entry(&manifest, b"c.txt");
+    assert_eq!(c.status, ChangeStatus::Added);
+    assert_eq!(c.old_path, None);
+}
+
+#[test]
+fn each_deleted_source_is_claimed_by_a_distinct_added_entry() {
+    let fixture = Fixture::new();
+    fixture.write("a.txt", b"same content\n");
+    fixture.write("d.txt", b"same content\n");
+    fixture.commit_all("base");
+
+    // Two deleted files and two added files, all with the same content: each
+    // deleted source is claimed by a distinct added entry instead of piling
+    // every rename onto one source.
+    fs::remove_file(fixture.root().join("a.txt")).expect("remove a.txt");
+    fs::remove_file(fixture.root().join("d.txt")).expect("remove d.txt");
+    fixture.write("b.txt", b"same content\n");
+    fixture.write("c.txt", b"same content\n");
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, true)
+        .expect("local manifest");
+
+    let b = entry(&manifest, b"b.txt");
+    assert_eq!(b.status, ChangeStatus::Renamed);
+    assert_eq!(b.old_path.as_deref(), Some(b"a.txt".as_slice()));
+    let c = entry(&manifest, b"c.txt");
+    assert_eq!(c.status, ChangeStatus::Renamed);
+    assert_eq!(c.old_path.as_deref(), Some(b"d.txt".as_slice()));
+    assert!(
+        manifest
+            .entries
+            .iter()
+            .all(|entry| entry.path != b"a.txt" && entry.path != b"d.txt"),
+        "both rename sources are consumed"
+    );
 }
 
 #[test]
@@ -482,4 +582,193 @@ fn manifest_fingerprints_bracket_their_content_read_and_stay_fresh_after_build()
             fresh
         );
     }
+}
+
+// A gitlink (submodule) path's worktree side is a nested repository whose
+// contents are never read, hashed, or sniffed, and whose commit object may
+// not exist in the parent's object database at all. These fixtures stage the
+// gitlink with `update-index --cacheinfo` (the referenced OID is deliberately
+// absent) and never run `add -A`, so the absent directory never stages a
+// deletion. Before the fix, the binary sniff tried to read the absent commit
+// object and failed the WHOLE manifest with "object not found".
+
+#[test]
+fn a_committed_submodule_with_a_worktree_directory_reports_modified_and_a_notice() {
+    let fixture = Fixture::new();
+    fixture.write("main.rs", b"fn a() {}\n");
+    fixture.commit_all("base");
+    stage_gitlink(
+        &fixture,
+        "vendor",
+        "0123456789abcdef0123456789abcdef01234567",
+    );
+    fixture.commit_staged("submodule");
+    // The checked-out submodule directory is present. Its contents are never
+    // read; only its presence is recorded.
+    fs::create_dir(fixture.root().join("vendor")).expect("create submodule directory");
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, false)
+        .expect("a submodule must not fail the local manifest build");
+    let vendor = entry(&manifest, b"vendor");
+    assert!(vendor.submodule, "the gitlink entry is a submodule");
+    assert_eq!(
+        vendor.status,
+        ChangeStatus::Modified,
+        "a present submodule checkout reports as Modified: its own HEAD is never compared"
+    );
+    assert!(!vendor.binary, "a gitlink has no blob here to sniff");
+    assert_eq!(
+        vendor.staged_status, None,
+        "HEAD and index carry the same gitlink"
+    );
+    assert_eq!(
+        vendor.worktree_status, None,
+        "the index-to-worktree comparison is never computed for a submodule"
+    );
+    assert!(
+        manifest.notices.iter().any(|notice| {
+            notice.level == fd_core::NoticeLevel::Warning
+                && notice.message.contains("vendor")
+                && notice.message.contains("submodule")
+        }),
+        "a structured notice must record the skip, got {:?}",
+        manifest.notices
+    );
+    assert!(
+        !manifest.entries.iter().any(|e| e.path == b"main.rs"),
+        "unchanged files do not appear"
+    );
+}
+
+#[test]
+fn a_committed_submodule_absent_from_the_worktree_reports_deleted() {
+    let fixture = Fixture::new();
+    fixture.write("main.rs", b"fn a() {}\n");
+    fixture.commit_all("base");
+    stage_gitlink(
+        &fixture,
+        "vendor",
+        "0123456789abcdef0123456789abcdef01234567",
+    );
+    fixture.commit_staged("submodule");
+    // The submodule directory is NOT created: the worktree side is absent.
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, false)
+        .expect("an absent submodule must not fail the local manifest build");
+    let vendor = entry(&manifest, b"vendor");
+    assert!(vendor.submodule);
+    assert_eq!(
+        vendor.status,
+        ChangeStatus::Deleted,
+        "HEAD has the gitlink, the worktree does not"
+    );
+    assert!(!vendor.binary);
+    assert!(manifest.notices.iter().any(|notice| notice
+        .message
+        .contains("vendor")
+        && notice.message.contains("submodule")));
+}
+
+#[test]
+fn a_newly_staged_submodule_directory_reports_added() {
+    let fixture = Fixture::new();
+    fixture.write("main.rs", b"fn a() {}\n");
+    fixture.commit_all("base");
+    // Stage a gitlink WITHOUT committing: HEAD has no gitlink, the index does.
+    stage_gitlink(
+        &fixture,
+        "vendor",
+        "0123456789abcdef0123456789abcdef01234567",
+    );
+    fs::create_dir(fixture.root().join("vendor")).expect("create submodule directory");
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, false)
+        .expect("a staged submodule must not fail the local manifest build");
+    let vendor = entry(&manifest, b"vendor");
+    assert!(vendor.submodule);
+    assert_eq!(
+        vendor.status,
+        ChangeStatus::Added,
+        "HEAD lacks the gitlink, the index and worktree have it"
+    );
+    assert!(!vendor.binary);
+    assert_eq!(
+        vendor.staged_status,
+        Some(ChangeStatus::Added),
+        "HEAD absent + index gitlink is a staged addition"
+    );
+    assert!(manifest.notices.iter().any(|notice| notice
+        .message
+        .contains("vendor")
+        && notice.message.contains("submodule")));
+}
+
+#[test]
+fn autocrlf_checkout_of_untouched_file_is_not_reported_modified() {
+    let fixture = Fixture::new();
+    git(fixture.root(), &["config", "core.autocrlf", "true"]);
+    fixture.write("a.txt", b"line one\nline two\n");
+    fixture.commit_all("initial");
+    // Simulate the working tree as Git materializes it under
+    // core.autocrlf=true: the same logical text with CRLF endings, which
+    // hashes differently from the committed LF blob unless the read path
+    // canonicalizes exactly like Git's clean filter.
+    fixture.write("a.txt", b"line one\r\nline two\r\n");
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, true)
+        .expect("manifest builds");
+    assert!(
+        manifest.entries.iter().all(|entry| entry.path != b"a.txt"),
+        "an untouched CRLF worktree under core.autocrlf=true must not be reported: {:?}",
+        manifest.entries
+    );
+}
+
+#[test]
+fn autocrlf_real_edit_is_reported_modified() {
+    let fixture = Fixture::new();
+    git(fixture.root(), &["config", "core.autocrlf", "true"]);
+    fixture.write("a.txt", b"line one\nline two\n");
+    fixture.commit_all("initial");
+    fixture.write("a.txt", b"line one\r\nline two changed\r\n");
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, true)
+        .expect("manifest builds");
+    let entry = entry(&manifest, b"a.txt");
+    assert_eq!(entry.status, ChangeStatus::Modified);
+    assert_eq!(entry.worktree_status, Some(ChangeStatus::Modified));
+}
+
+#[test]
+fn autocrlf_exact_rename_is_detected_from_canonical_bytes() {
+    let fixture = Fixture::new();
+    git(fixture.root(), &["config", "core.autocrlf", "true"]);
+    fixture.write("a.txt", b"same content\n");
+    fixture.commit_all("initial");
+    // A CRLF copy under a new name: identical after the clean filter, so the
+    // rename must be detected even though the raw bytes differ from HEAD.
+    fixture.write("b.txt", b"same content\r\n");
+    fs::remove_file(fixture.root().join("a.txt")).expect("remove a.txt");
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, true)
+        .expect("manifest builds");
+    let entry = entry(&manifest, b"b.txt");
+    assert_eq!(entry.status, ChangeStatus::Renamed);
+    assert_eq!(entry.old_path.as_deref(), Some(b"a.txt".as_slice()));
+    assert!(
+        manifest.entries.iter().all(|entry| entry.path != b"a.txt"),
+        "the rename source is consumed by the rename"
+    );
 }

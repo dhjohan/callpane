@@ -68,6 +68,15 @@ use gix::odb::HeaderExt as _;
 /// termination even when this send gives up.
 const SHUTDOWN_SEND_TIMEOUT: Duration = Duration::from_millis(50);
 
+/// Stack reserved for the engine worker.
+///
+/// The flow analysis recurses up to the workspace depth budget (2048), and a
+/// debug build's stack frames are far larger than a release build's, so the
+/// platform default for a spawned thread (2 MiB) is not enough: the cap would
+/// turn a deep-but-legal file into a stack overflow. 16 MiB keeps even a
+/// debug build comfortable; release builds use far less of it.
+const WORKER_STACK_SIZE: usize = 16 * 1024 * 1024;
+
 /// A user request to the engine worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineCommand {
@@ -92,9 +101,12 @@ pub enum EngineCommand {
     },
     /// Analyze the active session's flow (generation-scoped). Joins the
     /// replaceable-burst set: within one batch only the latest survives,
-    /// exactly like Open, Reload, and Select.
+    /// in the first slot this kind occupied, exactly like Open, Reload, and
+    /// Select. The result is stamped with the active session's generation: a
+    /// stale request still analyzes the current session rather than being
+    /// dropped, and never labels that report with its own stale generation.
     AnalyzeFlow {
-        /// The generation this analysis belongs to.
+        /// The generation this analysis request belongs to.
         generation: u64,
     },
     /// Stop the engine. Highest priority: never reordered behind other commands.
@@ -165,9 +177,10 @@ pub enum EngineUiEvent {
     },
     /// The flow analysis for a generation is ready. Exactly one terminal
     /// flow event (this or [`EngineUiEvent::FlowFailed`]) is delivered per
-    /// processed `AnalyzeFlow` command.
+    /// processed `AnalyzeFlow` command, stamped with the active session's
+    /// generation.
     FlowReady {
-        /// The generation this report answers to.
+        /// The generation this report answers to (the active session's).
         generation: u64,
         /// The immutable report.
         report: Arc<FileImpactReport>,
@@ -175,7 +188,8 @@ pub enum EngineUiEvent {
     /// The flow analysis for a generation failed as a whole; no partial
     /// report is delivered (ADR 0002).
     FlowFailed {
-        /// The generation this failure answers to.
+        /// The generation this failure answers to (the active session's, or
+        /// the request's when no session is open).
         generation: u64,
         /// Why the analysis failed as a whole.
         reason: FlowFailureReason,
@@ -319,14 +333,31 @@ impl EngineHandle {
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let worker_events = Arc::clone(&events);
         let worker_stop = std::sync::Arc::clone(&stop);
-        let worker = thread::spawn(move || {
-            run_worker(repo, receiver, worker_events, worker_stop, event_sink);
-        });
-        Self {
-            sender: Some(sender),
-            events,
-            stop,
-            worker: Some(worker),
+        let worker = thread::Builder::new()
+            .stack_size(WORKER_STACK_SIZE)
+            .spawn(move || {
+                run_worker(repo, receiver, worker_events, worker_stop, event_sink);
+            });
+        match worker {
+            Ok(worker) => Self {
+                sender: Some(sender),
+                events,
+                stop,
+                worker: Some(worker),
+            },
+            Err(_) => {
+                // The worker never started and the channel receiver died with
+                // it. Stay infallible for callers: a handle with no sender
+                // rejects every send, so callers report a typed failure
+                // instead of crashing the process.
+                stop.store(true, Ordering::SeqCst);
+                Self {
+                    sender: None,
+                    events,
+                    stop,
+                    worker: None,
+                }
+            }
         }
     }
 
@@ -513,7 +544,8 @@ fn run_worker(
 }
 
 /// Coalesce only replaceable bursts: the latest Open, the latest Reload, the
-/// latest Select, and the latest AnalyzeFlow in a batch. Other commands keep
+/// latest Select, and the latest AnalyzeFlow in a batch. Each kind keeps the
+/// first slot it occupied and takes the latest payload; other commands keep
 /// their order.
 fn coalesce(batch: Vec<EngineCommand>) -> Vec<EngineCommand> {
     let mut out: Vec<EngineCommand> = Vec::new();
@@ -601,6 +633,12 @@ fn open_session(
     emit: &mut impl FnMut(EngineUiEvent, &Arc<Mutex<Vec<EngineUiEvent>>>) -> bool,
     events: &Arc<Mutex<Vec<EngineUiEvent>>>,
 ) -> bool {
+    // Generations are monotonic: a newer generation invalidates older ones,
+    // so an older open/reload that arrives after a newer active session is
+    // ignored rather than replacing that session with stale state.
+    if session.snapshot.is_some() && generation < session.generation {
+        return true;
+    }
     if !emit(
         EngineUiEvent::ProgressChanged(ProgressState::ReadingGit),
         events,
@@ -879,14 +917,26 @@ fn read_revision_bytes(
 
 /// Handle `EngineCommand::AnalyzeFlow`: mark the phase, analyze the active
 /// session's manifest, and deliver exactly one terminal flow event
-/// (FlowReady or FlowFailed) for the generation.
+/// (FlowReady or FlowFailed).
+///
+/// The result is stamped with the active session's generation, not the
+/// request's generation: a stale `AnalyzeFlow` (request generation different
+/// from the session generation) is not dropped, it analyzes the current
+/// session under the session's own label so a report can never pair one
+/// generation's manifest with another generation's number. With no session
+/// open there is nothing to analyze and the failure answers to the request.
 fn analyze_flow(
     repo: &RepoContext,
     session: &Session,
-    generation: u64,
+    request_generation: u64,
     emit: &mut impl FnMut(EngineUiEvent, &Arc<Mutex<Vec<EngineUiEvent>>>) -> bool,
     events: &Arc<Mutex<Vec<EngineUiEvent>>>,
 ) -> bool {
+    let generation = if session.snapshot.is_some() {
+        session.generation
+    } else {
+        request_generation
+    };
     if !emit(
         EngineUiEvent::ProgressChanged(ProgressState::AnalyzingFlow),
         events,
@@ -914,6 +964,10 @@ struct FlowEntry {
     status: ChangeStatus,
     language: Language,
     binary: bool,
+    /// Whether the entry is a gitlink (submodule). Its contents live in
+    /// another repository and are never read: both sides are skipped with a
+    /// stated suppression before any freshness check or read.
+    submodule: bool,
     /// The local worktree state captured by the manifest. Committed ranges
     /// have no worktree side to revalidate.
     worktree_fingerprint: Option<WorktreeFingerprint>,
@@ -926,6 +980,7 @@ impl FlowEntry {
         status: ChangeStatus,
         language: Language,
         binary: bool,
+        submodule: bool,
         worktree_fingerprint: Option<WorktreeFingerprint>,
     ) -> Self {
         Self {
@@ -934,6 +989,7 @@ impl FlowEntry {
             status,
             language,
             binary,
+            submodule,
             worktree_fingerprint,
         }
     }
@@ -1029,6 +1085,7 @@ fn run_flow_analysis_with_deadline(
                     entry.status,
                     entry.language,
                     entry.binary,
+                    entry.submodule,
                     None,
                 )
             })
@@ -1043,6 +1100,7 @@ fn run_flow_analysis_with_deadline(
                     entry.status,
                     entry.language,
                     entry.binary,
+                    entry.submodule,
                     Some(entry.fingerprint.clone()),
                 )
             })
@@ -1181,6 +1239,26 @@ fn prepare_flow_entry(
     state: &mut FlowAnalysisState<'_>,
 ) -> Result<PreparedEntry, FlowFailureReason> {
     let label = crate::projection::display_path(&entry.path);
+    // A submodule (gitlink) entry is a per-file non-analyzable condition:
+    // its contents live in another repository and may not even exist in this
+    // object database. Skip BOTH sides with a stated suppression BEFORE any
+    // freshness check or read, so the worktree directory is never statted or
+    // read as a source file and a missing submodule commit never becomes a
+    // whole-analysis read failure.
+    if entry.submodule {
+        state.notices.push(Notice {
+            level: NoticeLevel::Info,
+            message: format!("{label}: submodule entry skipped (contents are not analyzed)"),
+        });
+        return Ok(PreparedEntry {
+            path: entry.path.clone(),
+            old_path: entry.old_path.clone(),
+            status: entry.status,
+            language: entry.language,
+            old: PreparedSide::Skipped(RevisionSuppression::UnsupportedTarget),
+            new: PreparedSide::Skipped(RevisionSuppression::UnsupportedTarget),
+        });
+    }
     let old_present = entry.status != ChangeStatus::Added;
     let new_present = entry.status != ChangeStatus::Deleted;
     // Every local entry is validated before ANY manifest-based shortcut
@@ -1238,7 +1316,23 @@ fn prepare_flow_entry(
                 )?
             }
             DiffTarget::Local { .. } => {
-                read_worktree_side(repo, &entry.path, &entry.path, &mut state.total_read)?
+                let Some(expected) = entry.worktree_fingerprint.as_ref() else {
+                    // ensure_worktree_fresh already rejects a local entry
+                    // without a fingerprint; this is unreachable, but fail
+                    // closed rather than read without a freshness bracket.
+                    return Err(FlowFailureReason::Read {
+                        path: entry.path.clone(),
+                        reason: "local flow entry has no worktree fingerprint".to_owned(),
+                    });
+                };
+                read_worktree_side(
+                    repo,
+                    &entry.path,
+                    &entry.path,
+                    expected,
+                    &mut state.total_read,
+                    |relative| repo.fingerprint(relative),
+                )?
             }
         }
     };
@@ -1400,38 +1494,70 @@ fn ensure_worktree_fresh(repo: &RepoContext, entry: &FlowEntry) -> Result<(), Fl
     Ok(())
 }
 
-/// Read the local new side from the worktree. The caller has already
-/// revalidated the manifest fingerprint. `read_worktree_entry` checks the
-/// entry's metadata length against the per-file parser budget BEFORE reading,
-/// so an oversized file yields TooLarge without reading it. A read failure is a
-/// terminal `Read` failure, never a HEAD/index substitution.
+/// Read the local new side from the worktree, bracketed by before/after
+/// fingerprint captures.
+///
+/// The manifest's fingerprint must describe the exact worktree state this read
+/// captures: `before` is checked against the manifest fingerprint (a file that
+/// changed since the pre-read freshness check is stale here, not something to
+/// read), and `after` must agree with `before` so a file changing mid-read is
+/// not mixed with the manifest. A persistently changing entry is retried a
+/// bounded number of times, then fails closed as [`FlowFailureReason::Stale`].
+/// `read_worktree_entry` checks the entry's metadata length against the
+/// per-file parser budget before reading, so an oversized file yields TooLarge
+/// without reading it. A read failure is a terminal `Read` failure, never a
+/// HEAD/index substitution. The `fingerprint` closure is the deterministic test
+/// seam: production passes [`RepoContext::fingerprint`], tests pass synthetic
+/// pairs.
 fn read_worktree_side(
     repo: &RepoContext,
     path: &[u8],
     entry_path: &[u8],
+    expected: &WorktreeFingerprint,
     total_read: &mut usize,
+    fingerprint: impl Fn(&std::path::Path) -> Result<WorktreeFingerprint, GitError>,
 ) -> Result<SideRead, FlowFailureReason> {
-    let relative = gix::path::from_byte_slice(path).map_err(|error| FlowFailureReason::Read {
+    let read_failed = |reason: String| FlowFailureReason::Read {
         path: entry_path.to_vec(),
-        reason: format!("{error:#}"),
-    })?;
-    match repo.read_worktree_entry(relative, MAX_PARSER_FILE_BYTES) {
-        Err(error) => Err(FlowFailureReason::Read {
-            path: entry_path.to_vec(),
-            reason: error.to_string(),
-        }),
-        Ok(WorktreeContent::Missing) => Ok(SideRead::Absent),
-        Ok(WorktreeContent::TooLarge) => Ok(SideRead::Skipped(RevisionSuppression::Oversized)),
-        Ok(WorktreeContent::File(bytes)) | Ok(WorktreeContent::Symlink(bytes)) => {
-            *total_read += bytes.len();
-            if *total_read > MAX_MANIFEST_REVISION_BYTES {
-                return Err(FlowFailureReason::Truncated {
-                    reason: "manifest revision-byte budget (16 MB) exceeded".to_owned(),
-                });
-            }
-            Ok(SideRead::Bytes(bytes))
+        reason,
+    };
+    let relative =
+        gix::path::from_byte_slice(path).map_err(|error| read_failed(format!("{error:#}")))?;
+    // Bounded retries: fail closed rather than mix two worktree states.
+    const MAX_READ_ATTEMPTS: usize = 3;
+    for _attempt in 0..MAX_READ_ATTEMPTS {
+        let before = fingerprint(relative).map_err(|error| read_failed(error.to_string()))?;
+        if expected.is_stale(&before) {
+            // The worktree state this read would capture is not the state the
+            // manifest described: stale, never a read.
+            return Err(FlowFailureReason::Stale {
+                path: entry_path.to_vec(),
+            });
         }
+        let content = repo.read_worktree_entry(relative, MAX_PARSER_FILE_BYTES);
+        let after = fingerprint(relative).map_err(|error| read_failed(error.to_string()))?;
+        if before.is_stale(&after) {
+            // The entry changed while it was being read; retry the whole read.
+            continue;
+        }
+        return match content {
+            Err(error) => Err(read_failed(error.to_string())),
+            Ok(WorktreeContent::Missing) => Ok(SideRead::Absent),
+            Ok(WorktreeContent::TooLarge) => Ok(SideRead::Skipped(RevisionSuppression::Oversized)),
+            Ok(WorktreeContent::File(bytes)) | Ok(WorktreeContent::Symlink(bytes)) => {
+                *total_read += bytes.len();
+                if *total_read > MAX_MANIFEST_REVISION_BYTES {
+                    return Err(FlowFailureReason::Truncated {
+                        reason: "manifest revision-byte budget (16 MB) exceeded".to_owned(),
+                    });
+                }
+                Ok(SideRead::Bytes(bytes))
+            }
+        };
     }
+    Err(FlowFailureReason::Stale {
+        path: entry_path.to_vec(),
+    })
 }
 
 /// Run the syntax tier for one side of a changed entry. Per-side problems
@@ -2282,6 +2408,7 @@ mod deadline_tests {
             status: ChangeStatus::Added,
             language: Language::TypeScript,
             binary: false,
+            submodule: false,
             fingerprint,
         }
     }
@@ -2453,6 +2580,192 @@ mod deadline_tests {
             clock.checks.get(),
             6,
             "exactly the phase-one checkpoints plus the first graph checkpoint ran"
+        );
+    }
+}
+
+#[cfg(test)]
+mod worktree_read_tests {
+    use super::{
+        FlowFailureReason, RepoContext, SideRead, WorktreeFingerprint, read_worktree_side,
+    };
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+
+    fn fp(length: u64) -> WorktreeFingerprint {
+        WorktreeFingerprint {
+            path: PathBuf::from("main.ts"),
+            present: true,
+            length,
+            modified: Some(SystemTime::UNIX_EPOCH),
+            content_hash: None,
+        }
+    }
+
+    /// A one-file fixture repository built with gix alone: fd-analysis
+    /// production code must never spawn a process, so even a test fixture
+    /// cannot use the Git CLI here.
+    fn fixture() -> (tempfile::TempDir, RepoContext) {
+        let temp = tempfile::tempdir().expect("create fixture directory");
+        gix::init(temp.path()).expect("init repository");
+        std::fs::write(temp.path().join("main.ts"), b"export const a = 1;\n")
+            .expect("write fixture file");
+        let repo = RepoContext::discover(temp.path()).expect("discover repository");
+        (temp, repo)
+    }
+
+    /// A fingerprint seam that replays `values` in order, two per attempt.
+    fn sequence(
+        values: Vec<WorktreeFingerprint>,
+    ) -> impl Fn(&std::path::Path) -> Result<WorktreeFingerprint, fd_git::GitError> {
+        let queue = RefCell::new(VecDeque::from(values));
+        move |_relative| {
+            queue.borrow_mut().pop_front().ok_or(fd_git::GitError::Git {
+                source: "fingerprint sequence exhausted".to_owned(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_read_bracketed_by_matching_fingerprints_returns_the_bytes() {
+        let (_temp, repo) = fixture();
+        let mut total = 0;
+        let bytes = match read_worktree_side(
+            &repo,
+            b"main.ts",
+            b"main.ts",
+            &fp(20),
+            &mut total,
+            sequence(vec![fp(20), fp(20)]),
+        ) {
+            Ok(SideRead::Bytes(bytes)) => bytes,
+            Ok(_) => panic!("expected the read to return bytes"),
+            Err(error) => panic!("expected a successful read, got {error:?}"),
+        };
+        assert_eq!(bytes, b"export const a = 1;\n");
+        assert_eq!(total, bytes.len(), "the read is charged to the budget");
+    }
+
+    #[test]
+    fn a_file_that_changed_during_the_read_is_retried_then_stale() {
+        let (_temp, repo) = fixture();
+        let mut total = 0;
+        // Every attempt: before matches the manifest but after disagrees, so
+        // the read is discarded and retried; after the bounded attempts the
+        // analysis fails closed as stale rather than mixing states.
+        let failure = match read_worktree_side(
+            &repo,
+            b"main.ts",
+            b"main.ts",
+            &fp(20),
+            &mut total,
+            sequence(vec![fp(20), fp(30), fp(20), fp(30), fp(20), fp(30)]),
+        ) {
+            Ok(_) => panic!("expected a stale failure, got a read"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            failure,
+            FlowFailureReason::Stale {
+                path: b"main.ts".to_vec(),
+            }
+        );
+        assert_eq!(total, 0, "discarded reads are never charged");
+    }
+
+    #[test]
+    fn a_file_that_changed_since_the_manifest_is_stale_immediately() {
+        let (_temp, repo) = fixture();
+        let mut total = 0;
+        // The worktree state captured for the read differs from the manifest's
+        // fingerprint: stale before any bytes are read.
+        let failure = match read_worktree_side(
+            &repo,
+            b"main.ts",
+            b"main.ts",
+            &fp(20),
+            &mut total,
+            sequence(vec![fp(30)]),
+        ) {
+            Ok(_) => panic!("expected a stale failure, got a read"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            failure,
+            FlowFailureReason::Stale {
+                path: b"main.ts".to_vec(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_transient_change_is_retried_and_then_succeeds() {
+        let (_temp, repo) = fixture();
+        let mut total = 0;
+        // Attempt 1: before matches but after disagrees (discard). Attempt 2:
+        // before and after agree (read).
+        let bytes = match read_worktree_side(
+            &repo,
+            b"main.ts",
+            b"main.ts",
+            &fp(20),
+            &mut total,
+            sequence(vec![fp(20), fp(30), fp(20), fp(20)]),
+        ) {
+            Ok(SideRead::Bytes(bytes)) => bytes,
+            Ok(_) => panic!("expected the read to return bytes"),
+            Err(error) => panic!("expected a successful read, got {error:?}"),
+        };
+        assert_eq!(bytes, b"export const a = 1;\n");
+    }
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::{EngineCommand, coalesce};
+    use fd_core::DiffTarget;
+
+    fn open(generation: u64) -> EngineCommand {
+        EngineCommand::Open {
+            target: DiffTarget::Local {
+                base_commit: None,
+                include_untracked: true,
+            },
+            generation,
+        }
+    }
+
+    #[test]
+    fn coalescing_keeps_the_first_position_of_a_coalesced_command_kind() {
+        let batch = vec![
+            open(1),
+            EngineCommand::Select {
+                path: b"a.ts".to_vec(),
+                request_id: 1,
+            },
+            EngineCommand::AnalyzeFlow { generation: 1 },
+            open(2),
+            EngineCommand::Select {
+                path: b"b.ts".to_vec(),
+                request_id: 2,
+            },
+            EngineCommand::Reload { generation: 2 },
+            EngineCommand::AnalyzeFlow { generation: 2 },
+        ];
+        assert_eq!(
+            coalesce(batch),
+            vec![
+                open(2),
+                EngineCommand::Select {
+                    path: b"b.ts".to_vec(),
+                    request_id: 2,
+                },
+                EngineCommand::AnalyzeFlow { generation: 2 },
+                EngineCommand::Reload { generation: 2 },
+            ],
+            "each kind keeps its first slot with the latest payload"
         );
     }
 }

@@ -207,6 +207,57 @@ fn burst_of_opens_coalesces_to_the_latest_generation() {
 }
 
 #[test]
+fn an_open_from_an_older_generation_is_not_applied_over_a_newer_session() {
+    let fixture = Fixture::new();
+    let handle = spawn(fixture.root());
+    handle.send(EngineCommand::Open {
+        target: local_target(),
+        generation: 2,
+    });
+    let events = drain_until(&handle, |events| !opened(events).is_empty(), 4000);
+    let opened_event = opened(&events);
+    let EngineUiEvent::SessionOpened(snapshot) = opened_event[0] else {
+        unreachable!("filtered to SessionOpened")
+    };
+    assert_eq!(snapshot.generation, 2);
+
+    // A stale open queued after the newer one must not replace the active
+    // generation-2 session with an older snapshot.
+    handle.send(EngineCommand::Open {
+        target: local_target(),
+        generation: 1,
+    });
+    settle();
+    let events = handle.try_recv_events();
+    assert!(
+        opened(&events).is_empty(),
+        "a stale open must not open another session: {events:?}"
+    );
+
+    // A stale reload is ignored the same way.
+    handle.send(EngineCommand::Reload { generation: 1 });
+    settle();
+    let events = handle.try_recv_events();
+    assert!(
+        opened(&events).is_empty(),
+        "a stale reload must not open another session: {events:?}"
+    );
+
+    // The active session remains generation 2: a selection answers with it.
+    handle.send(EngineCommand::Select {
+        path: b"a.ts".to_vec(),
+        request_id: 1,
+    });
+    let events = drain_until(&handle, |events| !ready(events).is_empty(), 4000);
+    assert_eq!(
+        ready(&events)[0].generation,
+        2,
+        "the newer generation must remain active"
+    );
+    handle.shutdown();
+}
+
+#[test]
 fn selection_response_is_accepted_only_for_a_current_request_and_path() {
     let fixture = Fixture::new();
     let handle = spawn(fixture.root());
