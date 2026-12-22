@@ -18,7 +18,19 @@ reports is tagged `PossibleCall` (an exact one-candidate syntax rule),
 `Ambiguous`, or `Unresolved` (ADR 0003). There is exactly one analysis path:
 the CLI reaches manifests through `fd_analysis::open_snapshot` and flow
 analysis through `fd_analysis::headless::analyze_flow_headless` — it never
-builds a manifest or resolves a call itself.
+builds a manifest or resolves a call itself. Command bursts coalesce per kind
+at the kind's first slot with the latest payload; an older-generation
+`Open`/`Reload` is ignored, and a stale `AnalyzeFlow` still analyzes the current
+session with its events and report stamped with the session's generation. Every
+CLI output path (version/help, manifest, doctor, flow) writes stdout through a
+checked write and flush, so a closed pipe is a typed exit-1 error rather than a
+panic; manifest text and JSON both render recorded notices and the
+`path`/`pathHex`/`pathIsLossy` (plus `oldPath` trio) identity fields. Gitlink
+(submodule) entries are a distinct non-analyzable class: a mode-`160000` tree
+entry names a commit in another repository, so both manifest flavors record it
+as `submodule` and never read, hash, or sniff it, and the engine skips both
+sides as `unsupportedTarget` with a notice rather than failing the whole
+analysis.
 
 ## Tech stack
 
@@ -225,8 +237,17 @@ to accept unknown values.
 1. **Revision endpoints are pinned once per analysis.** Source views and flow
    reuse the same OIDs the manifest pinned. A ref moving mid-analysis is a bug,
    not a race. `read_revision_bytes` takes a `gix::ObjectId`, never a revspec.
+   Local worktree reads are bracketed by agreeing before/after fingerprints
+   (bounded retries, then a typed `Stale` or build error), so a file changing
+   after `Open` or mid-read fails closed instead of being mixed with the old
+   manifest. Worktree reads are bounded by the entry budget through
+   `Read::take` on the open handle (not a pre-open stat), and worktree text is
+   hashed in its canonical form so autocrlf/eol-clean checkouts compare equal
+   to their blobs while EOL-only rename differences are still detected.
 2. **Old and new never resolve against each other.** Side is part of every
-   node identity (`NodeId` carries `side`).
+   node identity (`NodeId` carries `side`). Rename detection pairs each deleted
+   source with at most one added entry (first in path order), so two added
+   entries with identical bytes cannot both claim the same source.
 3. **Output ordering is deterministic**: `BTreeMap`/`BTreeSet`, sorted
    `NodeId` order (side, path, kind, byte range, ordinal).
 4. **Truth levels are exact**: `PossibleCall` (unique syntax candidate),
@@ -241,7 +262,11 @@ to accept unknown values.
    - 16 MB total revision bytes per manifest
    - 1 MB per parser file
    - 16 MB parser request (whole-analysis, before reads)
-   - 2048 recursion depth (tree walk and extractor)
+   - 2048 recursion depth (tree walk and every recursive walker, not only the
+     main traversal)
+   - 16 MiB engine worker stack (`WORKER_STACK_SIZE`): a depth-capped recursion
+     still needs a few megabytes in a debug build, which the default
+     spawned-thread stack lacks
    - 1,000,000 impact-walk visits (`MAX_IMPACT_VISITS`)
    - 30-second cooperative flow-analysis deadline (private, checked between
      bounded work units, never inside Tree-sitter or one walk step)
