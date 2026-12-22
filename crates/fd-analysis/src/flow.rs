@@ -478,7 +478,13 @@ fn resolve_site_with_graph(
             }
             None => {
                 // No explicit binding of the name: only star imports can
-                // provide it.
+                // provide it. They execute top to bottom, so each star that
+                // definitely binds the name replaces every earlier star's
+                // candidates (including with an empty set when the later
+                // binding is non-callable). A star that definitely does not
+                // bind the name leaves the earlier binding in place, and an
+                // incomplete lookup poisons completeness instead of guessing.
+                let mut star_candidates: BTreeSet<NodeId> = BTreeSet::new();
                 for module in &stars {
                     let Some(graph) = graph else {
                         complete = false;
@@ -487,13 +493,25 @@ fn resolve_site_with_graph(
                     match graph.resolve_spec(&result.module.id.path, module) {
                         SpecTarget::Found(target_path) => {
                             let lookup = graph.resolve_star_import(&target_path, name);
-                            candidates.extend(lookup.candidates);
-                            complete = complete && lookup.complete;
+                            if !lookup.complete {
+                                complete = false;
+                                star_candidates.extend(lookup.candidates);
+                            } else if lookup.bound {
+                                star_candidates = lookup.candidates;
+                            }
                         }
                         SpecTarget::Unavailable | SpecTarget::Missing => {
                             complete = false;
                         }
                     }
+                }
+                if nested_scope {
+                    // A nested call site may be shadowed by a same-file
+                    // definition, so keep those candidates alongside the
+                    // decisive star binding.
+                    candidates.extend(star_candidates);
+                } else {
+                    candidates = star_candidates;
                 }
             }
         }
