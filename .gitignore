@@ -58,5 +58,6 @@ tmp/
 /callpane
 /dist
 
-# --- Local handoff notes (status for the next session; never public history) ---
+# --- Local handoff/plan notes (status for the next session; never public history) ---
 /HANDOFF.md
+/PLAN.md

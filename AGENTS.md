@@ -5,6 +5,10 @@ No other agent-instruction file (`CLAUDE.md`, `.cursorrules`, ...) may exist; to
 overrides, if ever needed, must reference this file. Never add secrets, personal
 paths, or private URLs here: this repository is public.
 
+`ARCHITECTURE.md` is the public technical tour (tech stack and exact versions,
+layout, coding conventions, wire schema, invariants, do-not-touch rules). This
+file remains the binding rules; that file never overrides it.
+
 ## Current state (verify before assuming)
 
 Public Rust workspace for `callpane` (binary) that answers "what changed, and how
