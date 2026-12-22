@@ -120,6 +120,14 @@ pub struct ExportLookup {
     /// candidate set may then be partial, and uniqueness must not be
     /// claimed from it.
     pub complete: bool,
+    /// Whether the name is bound in the module namespace. Python star
+    /// resolution uses it to tell "the star binds nothing" (an earlier
+    /// binding survives) from "the star rebinds the name" (an earlier
+    /// candidate is replaced, even by a non-callable).
+    pub bound: bool,
+    /// The binding came from the package-submodule terminal (a submodule
+    /// file), not from the package namespace.
+    pub submodule: bool,
 }
 
 /// Internal lookup outcome: the public [`ExportLookup`] plus whether the
@@ -161,6 +169,8 @@ impl From<InternalLookup> for ExportLookup {
         Self {
             candidates: lookup.candidates,
             complete: lookup.complete,
+            bound: lookup.bound,
+            submodule: lookup.submodule,
         }
     }
 }
