@@ -458,24 +458,14 @@ fn range_target_deleted_file_uses_the_pinned_from_side_not_head() {
     git(&root, &["init", "-q"]);
     git(&root, &["config", "user.name", "Fixture"]);
     git(&root, &["config", "user.email", "fixture@example.invalid"]);
-    fs::write(
-        root.join("gone.ts"),
-        "v1
-",
-    )
-    .expect("write v1");
+    fs::write(root.join("gone.ts"), b"v1\n").expect("write v1");
     git(&root, &["add", "."]);
     git(&root, &["commit", "-q", "-m", "c1"]);
     let c1 = git_output(&root, &["rev-parse", "HEAD"]);
     git(&root, &["rm", "gone.ts"]);
     git(&root, &["commit", "-q", "-m", "c2"]);
     let c2 = git_output(&root, &["rev-parse", "HEAD"]);
-    fs::write(
-        root.join("gone.ts"),
-        "v3
-",
-    )
-    .expect("write v3");
+    fs::write(root.join("gone.ts"), b"v3\n").expect("write v3");
     git(&root, &["add", "."]);
     git(&root, &["commit", "-q", "-m", "c3"]);
 

@@ -227,6 +227,10 @@ impl RepoContext {
         let mut notices: Vec<Notice> = Vec::new();
         let mut entries: BTreeMap<Vec<u8>, LocalFileChange> = BTreeMap::new();
         let mut worktree_blobs: BTreeMap<Vec<u8>, Option<gix::ObjectId>> = BTreeMap::new();
+        // M10: the worktree entry kind per path, so the exact-blob rename
+        // merge can require a kind match (a deleted regular file and an added
+        // symlink whose target hashes to the same blob are not a rename).
+        let mut worktree_kinds: BTreeMap<Vec<u8>, gix::objs::tree::EntryKind> = BTreeMap::new();
         for path in paths {
             let head = head_map.get(&path);
             let index_entries = index_map.get(&path);
@@ -266,8 +270,18 @@ impl RepoContext {
                 stage0.is_some_and(|entry| entry.mode == gix::index::entry::Mode::COMMIT);
             if head_gitlink || index_gitlink {
                 let fingerprint = self.fingerprint(relative)?;
+                // M10: a HEAD entry swapped with a gitlink of the opposite
+                // kind (a file or symlink replaced by a submodule, or vice
+                // versa) is a type change, never an add or modify. The
+                // fingerprint cannot see entry kinds, so one metadata-only
+                // directory stat decides (no content is read and no object is
+                // opened); a stat failure keeps the previous behavior.
+                let worktree_is_dir = self.worktree_is_directory(relative).unwrap_or(head_gitlink);
+                let now_is_gitlink = index_gitlink || (fingerprint.present && worktree_is_dir);
                 let status = if conflict {
                     ChangeStatus::Unmerged
+                } else if head.is_some() && head_gitlink != now_is_gitlink {
+                    ChangeStatus::TypeChanged
                 } else if head_gitlink {
                     if fingerprint.present {
                         // The submodule's own HEAD is never compared here,
@@ -334,6 +348,7 @@ impl RepoContext {
                 WorktreeState::Absent => (None, None),
                 WorktreeState::Present { mode, blob, .. } => (Some((mode.kind(), *blob)), *blob),
             };
+            let worktree_kind = worktree_side.map(|(kind, _)| kind);
 
             // The effective status is worktree content vs HEAD content. HEAD
             // absent + worktree absent (e.g. a staged addition later deleted
@@ -368,6 +383,9 @@ impl RepoContext {
             };
             let language = language_for_path_bytes(&path);
             worktree_blobs.insert(path.clone(), worktree_blob);
+            if let Some(kind) = worktree_kind {
+                worktree_kinds.insert(path.clone(), kind);
+            }
             entries.insert(
                 path.clone(),
                 LocalFileChange {
@@ -403,9 +421,21 @@ impl RepoContext {
                 continue;
             };
             let Some((old_path, _)) = entries.iter().find(|(candidate, candidate_entry)| {
-                candidate_entry.status == ChangeStatus::Deleted
-                    && !claimed_sources.contains(*candidate)
-                    && head_map.get(*candidate).is_some_and(|head| head.id == blob)
+                if candidate_entry.status != ChangeStatus::Deleted
+                    || claimed_sources.contains(*candidate)
+                {
+                    return false;
+                }
+                // M10: the rename source must match the new entry's blob AND
+                // entry kind -- a deleted regular file and an added symlink
+                // whose target string hashes to the same blob are distinct
+                // objects, not a rename.
+                let Some(new_kind) = worktree_kinds.get(path) else {
+                    return false;
+                };
+                head_map
+                    .get(*candidate)
+                    .is_some_and(|head| head.id == blob && head.mode.kind() == *new_kind)
             }) else {
                 continue;
             };
@@ -499,7 +529,9 @@ impl RepoContext {
                     ),
                 });
                 let mut sniff = Vec::new();
-                std::fs::File::open(&absolute)
+                // O_NOFOLLOW on Unix: never follow a symlink swapped in after
+                // the `symlink_metadata` check, even for the bounded sniff.
+                crate::open_readonly_nofollow(&absolute)
                     .and_then(|file| {
                         use std::io::Read as _;
                         file.take(BINARY_SNIFF_LEN as u64).read_to_end(&mut sniff)
