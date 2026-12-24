@@ -3108,3 +3108,45 @@ fn an_unreadable_symlink_dependency_notices_once_per_side() {
     );
     handle.shutdown();
 }
+
+#[test]
+fn a_pathologically_long_python_specifier_does_not_exhaust_memory() {
+    // C7: a sub-1 MB Python file importing a 50,000-segment specifier must
+    // complete -- the segment cap refuses it as unavailable before any
+    // O(k^2) intermediate path is built -- and the call stays a boundary.
+    // Before the cap the loader built ~1.25 GB of path bytes and died; this
+    // test is fast on the fixed code and is the safety net for that.
+    let fixture = Fixture::new();
+    let segments = "a.".repeat(50_000);
+    let segments = segments.trim_end_matches('.');
+    let source = format!("from {segments} import x\n\ndef f():\n    x()\n    return 1\n");
+    assert!(
+        source.len() < MAX_PARSER_FILE_BYTES,
+        "the fixture must stay under the per-file parser budget: {}",
+        source.len()
+    );
+    fixture.write("a.py", &source);
+    fixture.commit_all("c1");
+    let changed = source.replace("return 1", "return 2");
+    fixture.write("a.py", &changed);
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 30000);
+    assert!(
+        !flow_ready(&events).is_empty(),
+        "the analysis must complete, not hang or exhaust memory: {events:?}"
+    );
+    let report = flow_ready(&events)[0];
+    let file = file_report(report, b"a.py");
+    let SideOutcome::Analyzed { boundaries, .. } = &file.new else {
+        panic!("the new side must be analyzed: {file:?}");
+    };
+    assert_eq!(
+        boundaries.len(),
+        1,
+        "the call stays a boundary: {boundaries:?}"
+    );
+    handle.shutdown();
+}

@@ -1977,3 +1977,37 @@ fn a_leading_dot_file_is_not_a_python_module_for_graph_dispatch() {
     assert!(!specifier_candidates(b".hidden.py", "pkg").is_empty());
     assert!(!specifier_candidates(b"pkg/mod.py", "pkg").is_empty());
 }
+
+#[test]
+fn a_pathologically_long_python_specifier_is_unavailable_not_missing() {
+    // C7: a specifier with more than the segment cap is refused as
+    // Unavailable (never Missing), so uniqueness stays poisoned and the
+    // O(k^2) intermediate/candidate paths are never built. A within-cap
+    // specifier still resolves normally.
+    let long = "a.".repeat(1_000);
+    let long = long.trim_end_matches('.');
+    let graph = graph_of(RevisionSide::New, vec![]);
+    assert_eq!(
+        graph.resolve_spec(b"main.py", long),
+        fd_analysis::module_graph::SpecTarget::Unavailable,
+        "an over-cap specifier must be unavailable, not missing"
+    );
+    assert!(
+        specifier_candidates(b"main.py", long).is_empty(),
+        "an over-cap specifier must produce no candidate paths"
+    );
+
+    // Exactly at the cap (256 segments) the specifier is still processed:
+    // no candidate is loaded, so it is Missing, not Unavailable.
+    let at_cap = "a.".repeat(256);
+    let at_cap = at_cap.trim_end_matches('.');
+    assert_eq!(
+        graph.resolve_spec(b"main.py", at_cap),
+        fd_analysis::module_graph::SpecTarget::Missing,
+        "a within-cap specifier with no loaded target is missing"
+    );
+    assert!(
+        !specifier_candidates(b"main.py", at_cap).is_empty(),
+        "a within-cap specifier produces candidate paths"
+    );
+}

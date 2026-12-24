@@ -1623,3 +1623,30 @@ fn method_classification_follows_scope_ancestry() {
         Some(fd_flow::CallableKind::Method)
     );
 }
+
+#[test]
+fn a_binding_dense_module_dedups_export_names_in_source_order() {
+    // M1 regression: the O(1) dedup mirrors and the `finalize_exports`
+    // indexes must preserve source-ordered, deduplicated explicit export
+    // names and the correct callable set in a binding-dense module (many
+    // bindings, including a rebinding). The pre-M1 linear-scan dedup
+    // produced the same output; this pins it at scale.
+    let mut src = String::new();
+    for i in 0..200 {
+        src.push_str(&format!("def f{i}():\n    return {i}\n"));
+    }
+    // Rebinding `f0` to a non-callable: a second Opaque event for `f0` that
+    // must not duplicate the export name.
+    src.push_str("f0 = 1\n");
+    let result = analyze(&py_input("src/main.py", &src)).expect("fixture must analyze");
+    let expected: Vec<String> = (0..200).map(|i| format!("f{i}")).collect();
+    assert_eq!(
+        result.explicit_export_names, expected,
+        "export names must be deduplicated and in source order"
+    );
+    assert_eq!(
+        result.callables.len(),
+        200,
+        "the 200 defs are the callables; the rebinding is an Opaque event"
+    );
+}
