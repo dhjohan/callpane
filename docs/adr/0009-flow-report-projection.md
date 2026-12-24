@@ -75,9 +75,13 @@ widen the contract recorded here without a new ADR.
   `{path} ({side}): parsed partially; nodes in error subtrees or beyond the
   extraction depth limit are omitted`. In THIS notice `{path}` is the path of
   the side that was actually parsed (the rename source for an old side) and
-  `{side}` is `old` or `new`; every other engine flow notice names the manifest
-  entry path and carries no side marker. A skipped side receives no partial
-  notice.
+  `{side}` is `old` or `new`. Per-side dependency notices (oversized,
+  unreadable, binary, invalid UTF-8, wrong-family, unsupported, internal, and
+  a dependency's own partial parse) carry the same `({side})` marker, so one
+  target's problem on each side is a distinct notice (ADR 0010: one warning
+  per target per side). The remaining engine flow notices (missing-import,
+  changed-range suppression, submodule skip) name the manifest entry path. A
+  skipped side receives no partial notice.
 - Engine flow notices render paths through one lossless helper: valid UTF-8 is
   unchanged; invalid UTF-8 is explicitly marked and carries its exact
   lowercase-hex bytes. Nothing is silently lossy.
