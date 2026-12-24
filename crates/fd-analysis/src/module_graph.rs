@@ -54,6 +54,12 @@ pub(crate) fn family_for_path(path: &[u8]) -> GraphFamily {
     let Some(dot) = file_name.iter().rposition(|byte| *byte == b'.') else {
         return GraphFamily::Other;
     };
+    if dot == 0 {
+        // A leading dot is part of the file name, not an extension
+        // separator: `.py` is a dotfile, not a Python module (same rule as
+        // fd-git's `language_for_path_bytes`).
+        return GraphFamily::Other;
+    }
     let extension: Vec<u8> = file_name[dot + 1..]
         .iter()
         .map(|byte| byte.to_ascii_lowercase())
@@ -545,7 +551,16 @@ impl ModuleGraph {
                         steps,
                     );
                     union.extend(found.candidates.iter().cloned());
-                    if found.complete {
+                    if found.complete && !found.bound {
+                        // `from source import name` against a module that
+                        // does not bind the name raises ImportError at
+                        // runtime: this is not a complete binding. Recording
+                        // it as the current binding would report the name as
+                        // bound (masking an earlier star or local provider),
+                        // so the lookup stays incomplete and unbound.
+                        current = Some(found);
+                        complete = false;
+                    } else if found.complete {
                         current = Some(found);
                     } else {
                         complete = false;
@@ -583,7 +598,10 @@ impl ModuleGraph {
             return InternalLookup {
                 candidates: if complete { current.candidates } else { union },
                 complete: complete && current.complete,
-                bound: true,
+                // Propagate the last binding's own flag: a re-export to a
+                // module that does not bind the name (ImportError at runtime)
+                // must not report the name as bound.
+                bound: current.bound,
                 submodule,
             };
         }
@@ -775,23 +793,27 @@ fn python_base_components(importer_path: &[u8], specifier: &str) -> Option<Vec<V
     Some(base)
 }
 
-/// The intermediate plain-module paths (`prefix.py` for every proper
-/// prefix of the resolved base) whose presence without a sibling
-/// `__init__.py` shadows the whole dotted specifier (CPython: an
-/// intermediate segment that is not a package makes the import fail).
-/// The engine probes these silently so the graph can apply the rule.
+/// The intermediate probe pairs for every proper prefix of the resolved
+/// base: `(prefix/__init__.py, prefix.py)`. A prefix that is a package
+/// (`__init__.py` present, loaded or unavailable) is not shadowed by a
+/// sibling `prefix.py`; a prefix that is only a plain module file shadows
+/// the whole dotted specifier (CPython: an intermediate segment that is not
+/// a package makes the import fail). The engine probes these silently,
+/// `__init__.py` first, so the graph can apply the rule.
 pub(crate) fn python_intermediate_module_paths(
     importer_path: &[u8],
     specifier: &str,
-) -> Vec<Vec<u8>> {
+) -> Vec<(Vec<u8>, Vec<u8>)> {
     let Some(base) = python_base_components(importer_path, specifier) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for end in 1..base.len() {
-        let mut path = base[..end].join(&b'/');
-        path.extend_from_slice(b".py");
-        out.push(path);
+        let mut init = base[..end].join(&b'/');
+        init.extend_from_slice(b"/__init__.py");
+        let mut module_file = base[..end].join(&b'/');
+        module_file.extend_from_slice(b".py");
+        out.push((init, module_file));
     }
     out
 }
