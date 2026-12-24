@@ -18,6 +18,7 @@
 *.json  text eol=lf
 *.toml  text eol=lf
 *.lock  text eol=lf
+.repomixignore text eol=lf
 LICENSE text eol=lf
 SECURITY.md text eol=lf
 

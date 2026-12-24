@@ -86,7 +86,7 @@ transitive set (181 packages). Workspace crates are path dependencies.
 ├── Cargo.lock               # Locked; never hand-edit
 ├── clippy.toml              # Test-code exemptions for the restriction lints
 ├── rust-toolchain.toml      # channel 1.100.0, rustfmt + clippy
-├── .gitignore, .gitattributes, .pre-commit-config.yaml
+├── .gitignore, .repomixignore, .gitattributes, .pre-commit-config.yaml
 ├── .github/
 │   ├── CODEOWNERS, dependabot.yml, PULL_REQUEST_TEMPLATE.md
 │   └── workflows/{ci.yml, guardrails.yml}   # Pinned action SHAs; never mutable tags
