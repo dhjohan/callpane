@@ -1161,10 +1161,18 @@ fn run_flow_analysis_with_deadline(
         });
     }
     // Identical notices (same level and message) are recorded once: two
-    // load requests for one missing target must not report it twice.
+    // load requests for one missing target must not report it twice. A
+    // `BTreeSet` of `(level rank, message)` keys keeps the first occurrence
+    // in insertion order without the quadratic `Vec::contains` scan.
+    let mut seen_notices: BTreeSet<(u8, String)> = BTreeSet::new();
     let mut notices: Vec<Notice> = Vec::new();
     for notice in state.notices {
-        if !notices.contains(&notice) {
+        let level_rank = match notice.level {
+            NoticeLevel::Info => 0_u8,
+            NoticeLevel::Warning => 1,
+            NoticeLevel::Error => 2,
+        };
+        if seen_notices.insert((level_rank, notice.message.clone())) {
             notices.push(notice);
         }
     }
@@ -1985,6 +1993,11 @@ fn analyze_dependency(
     python_graph: bool,
 ) -> Option<fd_flow::RevisionAnalysisResult> {
     let label = crate::projection::display_path(path);
+    // Every per-side dependency notice carries the side marker (ADR 0010:
+    // one warning notice per target per side), so identical problems on the
+    // old and new sides are distinct notices instead of one collapsed
+    // entry.
+    let side_label = flow_side_label(side);
     let mut warn = |message: String| {
         notices.push(Notice {
             level: NoticeLevel::Warning,
@@ -1993,7 +2006,7 @@ fn analyze_dependency(
     };
     if fd_git::diff::is_binary(&bytes) {
         warn(format!(
-            "{label}: import target is binary and was not analyzed"
+            "{label} ({side_label}): import target is binary and was not analyzed"
         ));
         return None;
     }
@@ -2009,7 +2022,9 @@ fn analyze_dependency(
         } else {
             "TypeScript/JavaScript"
         };
-        warn(format!("{label}: import target is not a {family} module"));
+        warn(format!(
+            "{label} ({side_label}): import target is not a {family} module"
+        ));
         return None;
     }
     if !matches!(
@@ -2021,7 +2036,7 @@ fn analyze_dependency(
             | Language::Python
     ) {
         warn(format!(
-            "{label}: language {} is outside the families supported by flow analysis",
+            "{label} ({side_label}): language {} is outside the families supported by flow analysis",
             language.grammar_id()
         ));
         return None;
@@ -2038,28 +2053,27 @@ fn analyze_dependency(
         Ok(result) => result,
         Err(FlowError::UnsupportedLanguage) => {
             warn(format!(
-                "{label}: language {} is outside the families supported by flow analysis",
+                "{label} ({side_label}): language {} is outside the families supported by flow analysis",
                 language.grammar_id()
             ));
             return None;
         }
         Err(FlowError::InvalidUtf8) => {
             warn(format!(
-                "{label}: bytes are not valid UTF-8; refusing lossy conversion"
+                "{label} ({side_label}): bytes are not valid UTF-8; refusing lossy conversion"
             ));
             return None;
         }
         Err(FlowError::Internal(message)) => {
             warn(format!(
-                "{label}: flow analysis failed internally: {message}"
+                "{label} ({side_label}): flow analysis failed internally: {message}"
             ));
             return None;
         }
     };
     if result.parse_status == fd_flow::ParseStatus::PartialParse {
         warn(format!(
-            "{label} ({}): parsed partially; nodes in error subtrees or beyond the extraction depth limit are omitted",
-            flow_side_label(side)
+            "{label} ({side_label}): parsed partially; nodes in error subtrees or beyond the extraction depth limit are omitted"
         ));
     }
     Some(result)
@@ -2085,6 +2099,11 @@ fn record_probe_outcome(
     python_graph: bool,
     notices: &mut Vec<Notice>,
 ) {
+    // Per-side dependency notices carry the side marker (ADR 0010), so the
+    // same problem on both sides is two notices instead of one collapsed
+    // entry.
+    let side_label = flow_side_label(side);
+    let label = crate::projection::display_path(path);
     match outcome {
         ProbeOutcome::Missing | ProbeOutcome::Directory => {}
         ProbeOutcome::Oversized => {
@@ -2092,8 +2111,7 @@ fn record_probe_outcome(
             notices.push(Notice {
                 level: NoticeLevel::Warning,
                 message: format!(
-                    "{}: import target exceeds the per-file parser budget and was not analyzed",
-                    crate::projection::display_path(path)
+                    "{label} ({side_label}): import target exceeds the per-file parser budget and was not analyzed"
                 ),
             });
         }
@@ -2102,8 +2120,7 @@ fn record_probe_outcome(
             notices.push(Notice {
                 level: NoticeLevel::Warning,
                 message: format!(
-                    "{}: import target could not be read ({reason})",
-                    crate::projection::display_path(path)
+                    "{label} ({side_label}): import target could not be read ({reason})"
                 ),
             });
         }

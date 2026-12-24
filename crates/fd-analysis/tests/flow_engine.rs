@@ -2904,3 +2904,207 @@ fn a_local_symlink_is_not_parsed_as_source() {
     );
     handle.shutdown();
 }
+
+/// The dependency notices for one target and reason, in report order.
+fn dependency_notices<'a>(
+    report: &'a FileImpactReport,
+    target: &str,
+    reason: &str,
+) -> Vec<&'a fd_core::Notice> {
+    report
+        .notices
+        .iter()
+        .filter(|notice| notice.message.contains(target) && notice.message.contains(reason))
+        .collect()
+}
+
+#[test]
+fn an_oversized_dependency_notices_once_per_side() {
+    // C6: the oversized-target notice carries the side marker, so the same
+    // problem on the old and new sides is two notices instead of one
+    // collapsed entry (ADR 0010: one warning per target per side).
+    let fixture = Fixture::new();
+    let line = b"// pad pad pad pad pad pad pad pad pad pad\n";
+    let mut big = Vec::new();
+    while big.len() + line.len() <= MAX_PARSER_FILE_BYTES + 1 {
+        big.extend_from_slice(line);
+    }
+    big.extend_from_slice(b"export function g() { return 1; }\n");
+    assert!(big.len() > MAX_PARSER_FILE_BYTES);
+    fixture.write("big.ts", &big);
+    fixture.write(
+        "a.ts",
+        "import { g } from \"./big\";\nexport function f() { g(); return 1; }\n",
+    );
+    fixture.commit_all("c1");
+    fixture.write(
+        "a.ts",
+        "import { g } from \"./big\";\nexport function f() { g(); return 2; }\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 30000);
+    let report = flow_ready(&events)[0];
+    let notices = dependency_notices(report, "big.ts", "per-file parser budget");
+    assert_eq!(
+        notices.len(),
+        2,
+        "one oversized notice per side: {notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.message.contains("(old)")),
+        "the old side must be marked: {notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.message.contains("(new)")),
+        "the new side must be marked: {notices:?}"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn a_binary_dependency_notices_once_per_side() {
+    let fixture = Fixture::new();
+    fixture.write("bin.ts", b"export const x = 1;\x00\x01\x02\n");
+    fixture.write(
+        "a.ts",
+        "import { x } from \"./bin\";\nexport function f() { x(); return 1; }\n",
+    );
+    fixture.commit_all("c1");
+    fixture.write(
+        "a.ts",
+        "import { x } from \"./bin\";\nexport function f() { x(); return 2; }\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    let notices = dependency_notices(report, "bin.ts", "binary");
+    assert_eq!(notices.len(), 2, "one binary notice per side: {notices:?}");
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.message.contains("(old)")),
+        "the old side must be marked: {notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.message.contains("(new)")),
+        "the new side must be marked: {notices:?}"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn an_invalid_utf8_dependency_notices_once_per_side() {
+    let fixture = Fixture::new();
+    // Invalid UTF-8 without a NUL byte: not binary, but unparseable.
+    fixture.write("bad.ts", b"export function g() { return \xff\xfe; }\n");
+    fixture.write(
+        "a.ts",
+        "import { g } from \"./bad\";\nexport function f() { g(); return 1; }\n",
+    );
+    fixture.commit_all("c1");
+    fixture.write(
+        "a.ts",
+        "import { g } from \"./bad\";\nexport function f() { g(); return 2; }\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    let notices = dependency_notices(report, "bad.ts", "not valid UTF-8");
+    assert_eq!(
+        notices.len(),
+        2,
+        "one invalid-UTF-8 notice per side: {notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.message.contains("(old)")),
+        "the old side must be marked: {notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.message.contains("(new)")),
+        "the new side must be marked: {notices:?}"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn an_unreadable_symlink_dependency_notices_once_per_side() {
+    // The unreadable case: a committed symlink target is refused by the
+    // probe on both sides of a range, and each side's refusal is its own
+    // marked notice.
+    let fixture = Fixture::new();
+    fixture.write(
+        "a.ts",
+        "import { g } from \"./link\";\nexport function f() { g(); return 1; }\n",
+    );
+    fixture.write("link-target.txt", &b"target.ts"[..]);
+    let blob = git_output(fixture.root(), &["hash-object", "-w", "link-target.txt"]);
+    git(
+        fixture.root(),
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("120000,{blob},link.ts"),
+        ],
+    );
+    git(fixture.root(), &["add", "a.ts"]);
+    git(fixture.root(), &["commit", "-q", "-m", "c1"]);
+    let from = git_output(fixture.root(), &["rev-parse", "HEAD"]);
+    fixture.write(
+        "a.ts",
+        "import { g } from \"./link\";\nexport function f() { g(); return 2; }\n",
+    );
+    git(fixture.root(), &["add", "a.ts"]);
+    git(fixture.root(), &["commit", "-q", "-m", "c2"]);
+    let to = git_output(fixture.root(), &["rev-parse", "HEAD"]);
+
+    let handle = spawn(fixture.root());
+    handle.send(EngineCommand::Open {
+        target: DiffTarget::Range { from, to },
+        generation: 1,
+    });
+    let events = drain_until(&handle, is_opened, 8000);
+    assert!(is_opened(&events), "range session must open: {events:?}");
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    let notices = dependency_notices(report, "link.ts", "could not be read");
+    assert_eq!(
+        notices.len(),
+        2,
+        "one unreadable notice per side: {notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.message.contains("(old)")),
+        "the old side must be marked: {notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.message.contains("(new)")),
+        "the new side must be marked: {notices:?}"
+    );
+    handle.shutdown();
+}
