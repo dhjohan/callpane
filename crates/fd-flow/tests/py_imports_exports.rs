@@ -1329,3 +1329,297 @@ fn grouping_paren_target_claims_the_value_provider() {
     let literal = analyze(&py_input("src/main.py", "(g) = 1\n")).expect("fixture must analyze");
     assert_eq!(provider_positions(&literal, "g"), vec!["opaque"]);
 }
+
+fn on_big_stack<F>(f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(f)
+        .expect("spawn depth-test thread")
+        .join()
+        .expect("depth-test thread must not panic");
+}
+
+#[test]
+fn assignment_rhs_walrus_binds_before_the_target_is_rebound() {
+    // The RHS is evaluated before the target: `f = [f := lambda: 1]` leaves
+    // `f` holding the list (opaque), never the lambda the walrus bound.
+    let list_rebind =
+        analyze(&py_input("src/main.py", "f = [f := lambda: 1]\n")).expect("fixture must analyze");
+    assert_eq!(
+        provider_positions(&list_rebind, "f"),
+        vec!["local", "opaque"],
+        "{list_rebind:?}"
+    );
+
+    // `f = (g := f)` reads the provider `f` had before the assignment, so
+    // the alias `g` binds the earlier `def f`, not the opaque target value.
+    let alias_rhs = analyze(&py_input(
+        "src/main.py",
+        "def f():\n    return 1\n\nf = (g := f)\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&alias_rhs, "f"), vec!["local", "opaque"]);
+    assert_eq!(
+        local_binding_ids(&alias_rhs, "g"),
+        vec![callable_id(&alias_rhs, "f")],
+        "{alias_rhs:?}"
+    );
+
+    // In a chain, the terminal RHS evaluates before the targets: the first
+    // target rebinds `h` to the list (opaque), hiding the walrus lambda.
+    let chained_rhs = analyze(&py_input("src/main.py", "h = other = [h := lambda: 1]\n"))
+        .expect("fixture must analyze");
+    assert_eq!(
+        provider_positions(&chained_rhs, "h"),
+        vec!["local", "opaque"],
+        "{chained_rhs:?}"
+    );
+    let chained_lambda = chained_rhs
+        .callables
+        .iter()
+        .find(|callable| callable.kind == fd_flow::CallableKind::Closure)
+        .expect("the walrus lambda must be extracted")
+        .id
+        .clone();
+    assert_eq!(local_binding_ids(&chained_rhs, "h"), vec![chained_lambda]);
+
+    // A chained target's own walrus evaluates when that target is assigned,
+    // after the earlier target was bound: the walrus is the last binding.
+    let chained_target = analyze(&py_input("src/main.py", "h = d[h := lambda: 1] = value\n"))
+        .expect("fixture must analyze");
+    assert_eq!(
+        provider_positions(&chained_target, "h"),
+        vec!["opaque", "local"],
+        "{chained_target:?}"
+    );
+    let lambda = chained_target
+        .callables
+        .iter()
+        .find(|callable| callable.kind == fd_flow::CallableKind::Closure)
+        .expect("the walrus lambda must be extracted")
+        .id
+        .clone();
+    assert_eq!(local_binding_ids(&chained_target, "h"), vec![lambda]);
+}
+
+#[test]
+fn bare_all_annotation_binds_nothing() {
+    let literal = analyze(&py_input(
+        "src/main.py",
+        "def f():\n    return 1\n\n__all__ = ['f']\n__all__: list[str]\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(literal.all_export_names, Some(vec!["f".to_owned()]));
+    assert!(!literal.all_export_unresolved, "{literal:?}");
+    assert_eq!(provider_positions(&literal, "__all__"), vec!["opaque"]);
+
+    let bare =
+        analyze(&py_input("src/main.py", "__all__: list[str]\n")).expect("fixture must analyze");
+    assert!(bare.all_export_names.is_none());
+    assert!(!bare.all_export_unresolved, "{bare:?}");
+    assert!(provider_positions(&bare, "__all__").is_empty(), "{bare:?}");
+}
+
+#[test]
+fn all_subscript_reads_do_not_poison_the_literal_list() {
+    for src in [
+        "__all__ = ['g']\nif __all__[0]:\n    pass\n",
+        "__all__ = ['g']\nif __all__[0]:\n    x = __all__[1]\n",
+        "__all__ = ['g']\nwhile __all__[0]:\n    pass\n",
+        "__all__ = ['g']\nfor x in __all__:\n    pass\n",
+        "__all__ = ['g']\nfor x in __all__[0:1]:\n    pass\n",
+        "__all__ = ['g']\nwith open(__all__[0]) as fh:\n    pass\n",
+        "__all__ = ['g']\ntry:\n    x = __all__[0]\nexcept Exception:\n    pass\n",
+        "__all__ = ['g']\nmatch __all__[0]:\n    case 1:\n        pass\n",
+        "__all__ = ['g']\nx = __all__[0]\n",
+        "__all__ = ['g']\nd[__all__[0]] = 1\n",
+    ] {
+        let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+        assert_eq!(
+            result.all_export_names,
+            Some(vec!["g".to_owned()]),
+            "{src:?}: {result:?}"
+        );
+        assert!(!result.all_export_unresolved, "{src:?}: {result:?}");
+    }
+    for src in [
+        "__all__ = ['g']\nif x:\n    __all__[0] = 'h'\n",
+        "__all__ = ['g']\nif x:\n    (__all__)[0] = 'h'\n",
+        "__all__ = ['g']\nif x:\n    __all__[0], y = 'h', 1\n",
+        "__all__ = ['g']\nif x:\n    del __all__[0]\n",
+        "__all__ = ['g']\nif x:\n    __all__[0] += 'h'\n",
+        "__all__ = ['g']\nwith ctx as __all__[0]:\n    pass\n",
+        "__all__ = ['g']\nwith ctx as (__all__[0]):\n    pass\n",
+        "__all__ = ['g']\nif x:\n    for y in xs:\n        __all__[0] = y\n",
+        "__all__ = ['g']\nif x:\n    __all__[0][1] = 'h'\n",
+        "__all__ = ['g']\ntry:\n    __all__[0] = 'h'\nexcept Exception:\n    pass\n",
+    ] {
+        let result = analyze(&py_input("src/main.py", src)).expect("fixture must analyze");
+        assert!(result.all_export_names.is_none(), "{src:?}: {result:?}");
+        assert!(result.all_export_unresolved, "{src:?}: {result:?}");
+    }
+}
+
+#[test]
+fn self_alias_keeps_the_live_provider() {
+    let local = analyze(&py_input(
+        "src/main.py",
+        "def f():\n    return 1\n\nf = f\n\ng = f\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&local, "f"), vec!["local"]);
+    assert_eq!(
+        local_binding_ids(&local, "f"),
+        vec![callable_id(&local, "f")]
+    );
+    assert_eq!(
+        local_binding_ids(&local, "g"),
+        vec![callable_id(&local, "f")],
+        "{local:?}"
+    );
+
+    let imported = analyze(&py_input(
+        "src/main.py",
+        "from b import f\n\nf = f\n\ng = f\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&imported, "f"), vec!["reexport"]);
+    assert_eq!(provider_positions(&imported, "g"), vec!["reexport"]);
+}
+
+#[test]
+fn comments_inside_grouped_targets_do_not_change_the_binding() {
+    let all = analyze(&py_input(
+        "src/main.py",
+        "__all__ = ['g']\n(__all__ # trailing comment\n) = ['h']\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(all.all_export_names, Some(vec!["h".to_owned()]), "{all:?}");
+    assert!(!all.all_export_unresolved, "{all:?}");
+
+    let value = analyze(&py_input(
+        "src/main.py",
+        "(g # trailing comment\n) = lambda: 1\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(provider_positions(&value, "g"), vec!["local"], "{value:?}");
+}
+
+#[test]
+fn nested_compound_collectors_share_the_depth_budget() {
+    on_big_stack(|| {
+        let ifs = 250;
+        let mut prefix = String::new();
+        for level in 0..ifs {
+            prefix.push_str(&" ".repeat(level));
+            prefix.push_str("if x:\n");
+        }
+        let base = " ".repeat(ifs);
+
+        // `if` nesting puts collect_python_bound_names ~500 frames deep; a
+        // ~1800-deep destructuring target would exceed the shared 2048
+        // budget unless collect_pattern_names inherits that depth.
+        let pattern_depth = 1800;
+        let mut src = prefix.clone();
+        src.push_str(&base);
+        src.push_str(&"[".repeat(pattern_depth));
+        src.push_str("deep_target");
+        src.push_str(&"]".repeat(pattern_depth));
+        src.push_str(" = value\n");
+        let result = analyze(&py_input("src/main.py", &src)).expect("fixture must analyze");
+        assert!(result.parse_status == fd_flow::ParseStatus::PartialParse);
+        assert_eq!(
+            provider_positions(&result, "deep_target"),
+            Vec::<&str>::new(),
+            "{result:?}"
+        );
+
+        // The same reset bug existed for walrus names collected from a
+        // compound assignment's target.
+        let walrus_depth = 1800;
+        let mut src = prefix.clone();
+        src.push_str(&base);
+        src.push_str("d[");
+        for _ in 0..walrus_depth - 1 {
+            src.push_str("(h := ");
+        }
+        src.push_str("(deep_walrus := 1)");
+        src.push_str(&")".repeat(walrus_depth));
+        src.push_str("] = value\n");
+        let result = analyze(&py_input("src/main.py", &src)).expect("fixture must analyze");
+        assert!(result.parse_status == fd_flow::ParseStatus::PartialParse);
+        assert_eq!(
+            provider_positions(&result, "deep_walrus"),
+            Vec::<&str>::new(),
+            "{result:?}"
+        );
+
+        // Definition-time evaluation (a function default) also inherits the
+        // compound-statement depth instead of resetting it.
+        let default_depth = 1800;
+        let mut src = prefix;
+        src.push_str(&base);
+        src.push_str("def f(x=");
+        src.push_str(&"[".repeat(default_depth));
+        src.push_str("(deep_default := 1)");
+        src.push_str(&"]".repeat(default_depth));
+        src.push_str("):\n");
+        src.push_str(&base);
+        src.push_str("    pass\n");
+        let result = analyze(&py_input("src/main.py", &src)).expect("fixture must analyze");
+        assert!(result.parse_status == fd_flow::ParseStatus::PartialParse);
+        assert_eq!(
+            provider_positions(&result, "deep_default"),
+            Vec::<&str>::new(),
+            "{result:?}"
+        );
+    });
+}
+
+#[test]
+fn method_classification_follows_scope_ancestry() {
+    let kind = |result: &fd_flow::RevisionAnalysisResult, name: &str| {
+        result
+            .callables
+            .iter()
+            .find(|callable| callable.name.as_deref() == Some(name))
+            .map(|callable| callable.kind)
+    };
+    let py = analyze(&py_input(
+        "src/main.py",
+        "def top():\n    def inner():\n        return 1\n\nclass C:\n    @deco\n    def method(self):\n        def nested():\n            return 1\n        return nested\n    class Inner:\n        def deep_method(self):\n            return 1\n    if x:\n        def conditional_method(self):\n            return 1\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(kind(&py, "top"), Some(fd_flow::CallableKind::Function));
+    assert_eq!(kind(&py, "inner"), Some(fd_flow::CallableKind::Function));
+    assert_eq!(kind(&py, "method"), Some(fd_flow::CallableKind::Method));
+    assert_eq!(kind(&py, "nested"), Some(fd_flow::CallableKind::Function));
+    assert_eq!(
+        kind(&py, "deep_method"),
+        Some(fd_flow::CallableKind::Method)
+    );
+    assert_eq!(
+        kind(&py, "conditional_method"),
+        Some(fd_flow::CallableKind::Method)
+    );
+
+    let rs = analyze(&py_input(
+        "src/main.rs",
+        "fn top() {\n    fn nested() {}\n}\nstruct S;\nimpl S {\n    fn method(&self) {\n        fn nested_impl() {}\n    }\n}\ntrait T {\n    fn default_method(&self) {}\n}\n",
+    ))
+    .expect("fixture must analyze");
+    assert_eq!(kind(&rs, "top"), Some(fd_flow::CallableKind::Function));
+    assert_eq!(kind(&rs, "nested"), Some(fd_flow::CallableKind::Function));
+    assert_eq!(kind(&rs, "method"), Some(fd_flow::CallableKind::Method));
+    assert_eq!(
+        kind(&rs, "nested_impl"),
+        Some(fd_flow::CallableKind::Function)
+    );
+    assert_eq!(
+        kind(&rs, "default_method"),
+        Some(fd_flow::CallableKind::Method)
+    );
+}

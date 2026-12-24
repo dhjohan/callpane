@@ -1855,3 +1855,57 @@ fn a_chained_pattern_all_assignment_poisons_a_star_lookup() {
     assert_eq!(resolved.level, TruthLevel::Unresolved, "{resolved:?}");
     assert!(resolved.candidates.is_empty(), "{resolved:?}");
 }
+
+#[test]
+fn an_assignment_rhs_walrus_does_not_leave_a_rebound_name_callable() {
+    // `f = [f := lambda: 1]` evaluates the RHS walrus first, then binds `f`
+    // to the list: a later `f()` cannot claim the lambda as PossibleCall.
+    let a = unchanged(RevisionSide::New, "a.py", "f = [f := lambda: 1]\nf()\n");
+    let graph = graph_of(RevisionSide::New, vec![a.clone()]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::Unresolved, "{resolved:?}");
+    assert!(resolved.candidates.is_empty(), "{resolved:?}");
+}
+
+#[test]
+fn a_python_self_alias_keeps_the_definition_callable() {
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "def f():\n    return 1\n\nf = f\nf()\n",
+    );
+    let expected = callable_named(&a, "f");
+    let graph = graph_of(RevisionSide::New, vec![a.clone()]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::PossibleCall, "{resolved:?}");
+    assert_eq!(resolved.callee, Some(expected));
+}
+
+#[test]
+fn all_reads_and_bare_annotations_keep_a_star_export_searchable() {
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from b import *\ndef caller():\n    g()\n",
+    );
+    let read = unchanged(
+        RevisionSide::New,
+        "b.py",
+        "def g():\n    return 1\n\n__all__ = ['g']\nif __all__[0]:\n    pass\n",
+    );
+    let expected = callable_named(&read, "g");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), read]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "g");
+    assert_eq!(resolved.level, TruthLevel::PossibleCall, "{resolved:?}");
+    assert_eq!(resolved.callee, Some(expected.clone()));
+
+    let annotated = unchanged(
+        RevisionSide::New,
+        "b.py",
+        "def g():\n    return 1\n\n__all__ = ['g']\n__all__: list[str]\n",
+    );
+    let graph2 = graph_of(RevisionSide::New, vec![a.clone(), annotated]);
+    let resolved2 = site_by_callee(&a, &resolve_file_with_graph(&a, &graph2), "g");
+    assert_eq!(resolved2.level, TruthLevel::PossibleCall, "{resolved2:?}");
+    assert_eq!(resolved2.callee, Some(expected));
+}
