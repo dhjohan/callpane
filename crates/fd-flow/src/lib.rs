@@ -298,7 +298,10 @@ pub enum ImportBinding {
 }
 
 /// A static export edge extracted from one module.
-#[derive(Debug, Clone, PartialEq, Eq)]
+// `Ord` is derived only so `finalize_exports` can dedup pushed bindings with
+// a `BTreeSet` instead of a linear `Vec::contains` scan (M1); it is not part
+// of the serialized contract.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ExportBinding {
     /// `export function f`, `export const f = () => {}`, or `export { f }`.
     Local {
@@ -577,12 +580,15 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
         explicit_export_names: Vec::new(),
         unresolved_import_locals: Vec::new(),
         unresolved_export_names: Vec::new(),
+        explicit_export_names_seen: BTreeSet::new(),
+        unresolved_import_locals_seen: BTreeSet::new(),
+        unresolved_export_names_seen: BTreeSet::new(),
         unresolved_star_export: false,
         all_export_names: None,
         all_export_unresolved: false,
         all_alias_seen: false,
         module_bindings: Vec::new(),
-        live_providers: Vec::new(),
+        live_providers: BTreeMap::new(),
         ordinals: BTreeMap::new(),
         depth_limited: false,
     };
@@ -1149,12 +1155,46 @@ fn finalize_exports(
     module_bindings: &[(String, std::ops::Range<usize>)],
     imports: &[ImportBinding],
 ) -> Vec<ExportBinding> {
+    // M1: index the three lookup tables once (O(callables + module_bindings +
+    // imports)) so each pending export does an O(log n) lookup instead of a
+    // linear scan; the O(pending * callables) worst case becomes
+    // O(pending * log callables).
+    let mut callables_by_range: BTreeMap<(usize, usize), Vec<NodeId>> = BTreeMap::new();
+    for callable in callables {
+        callables_by_range
+            .entry((callable.id.byte_range.start, callable.id.byte_range.end))
+            .or_default()
+            .push(callable.id.clone());
+    }
+    let mut module_bindings_by_name: BTreeMap<&str, Vec<&std::ops::Range<usize>>> = BTreeMap::new();
+    for (name, range) in module_bindings {
+        module_bindings_by_name
+            .entry(name.as_str())
+            .or_default()
+            .push(range);
+    }
+    let mut imports_by_local: BTreeMap<&str, Vec<&ImportBinding>> = BTreeMap::new();
+    for import in imports {
+        let local = match import {
+            ImportBinding::Named { local, .. }
+            | ImportBinding::Default { local, .. }
+            | ImportBinding::Namespace { local, .. } => local,
+            ImportBinding::Star { .. } | ImportBinding::SideEffect { .. } => continue,
+        };
+        imports_by_local
+            .entry(local.as_str())
+            .or_default()
+            .push(import);
+    }
+
     let mut exports: Vec<ExportBinding> = Vec::new();
-    let push_export = |exports: &mut Vec<ExportBinding>, binding: ExportBinding| {
-        // Opaque occupancy events are positional (last-binding-wins): a
-        // repeat after a callable provider is a distinct, decisive event
-        // and must not be deduplicated away.
-        if matches!(binding, ExportBinding::Opaque { .. }) || !exports.contains(&binding) {
+    // M1: dedup pushed bindings with a BTreeSet (O(log n)) instead of the
+    // linear `Vec::contains` scan. Opaque occupancy events are positional
+    // (last-binding-wins): a repeat after a callable provider is a distinct,
+    // decisive event and must not be deduplicated away.
+    let mut seen: BTreeSet<ExportBinding> = BTreeSet::new();
+    let mut push_export = |exports: &mut Vec<ExportBinding>, binding: ExportBinding| {
+        if matches!(binding, ExportBinding::Opaque { .. }) || seen.insert(binding.clone()) {
             exports.push(binding);
         }
     };
@@ -1164,15 +1204,14 @@ fn finalize_exports(
                 exported_name,
                 range,
             } => {
-                for callable in callables
-                    .iter()
-                    .filter(|callable| callable.id.byte_range == range)
-                {
-                    let binding = ExportBinding::Local {
-                        exported_name: exported_name.clone(),
-                        callable: callable.id.clone(),
-                    };
-                    push_export(&mut exports, binding);
+                if let Some(ids) = callables_by_range.get(&(range.start, range.end)) {
+                    for callable in ids {
+                        let binding = ExportBinding::Local {
+                            exported_name: exported_name.clone(),
+                            callable: callable.clone(),
+                        };
+                        push_export(&mut exports, binding);
+                    }
                 }
             }
             PendingExport::LocalName {
@@ -1184,13 +1223,10 @@ fn finalize_exports(
                 // functions and methods with the same name, which are not
                 // module exports.
                 let mut ids = BTreeSet::new();
-                for (name, range) in module_bindings {
-                    if name == &local_name {
-                        for callable in callables
-                            .iter()
-                            .filter(|callable| &callable.id.byte_range == range)
-                        {
-                            ids.insert(callable.id.clone());
+                if let Some(ranges) = module_bindings_by_name.get(local_name.as_str()) {
+                    for range in ranges {
+                        if let Some(matched) = callables_by_range.get(&(range.start, range.end)) {
+                            ids.extend(matched.iter().cloned());
                         }
                     }
                 }
@@ -1205,28 +1241,30 @@ fn finalize_exports(
                 // imported binding. It has no local callable range, so it
                 // becomes a re-export edge through the import's module.
                 // Namespace imports are not callable edges.
-                for import in imports {
-                    let binding = match import {
-                        ImportBinding::Named {
-                            module,
-                            local,
-                            exported: source_name,
-                        } if local == &local_name => Some(ExportBinding::ReExport {
-                            module: module.clone(),
-                            exported_name: exported_name.clone(),
-                            source_name: source_name.clone(),
-                        }),
-                        ImportBinding::Default { module, local } if local == &local_name => {
-                            Some(ExportBinding::ReExport {
+                if let Some(matched) = imports_by_local.get(local_name.as_str()) {
+                    for import in matched {
+                        let binding = match import {
+                            ImportBinding::Named {
+                                module,
+                                exported: source_name,
+                                ..
+                            } => Some(ExportBinding::ReExport {
                                 module: module.clone(),
                                 exported_name: exported_name.clone(),
-                                source_name: "default".to_owned(),
-                            })
+                                source_name: source_name.clone(),
+                            }),
+                            ImportBinding::Default { module, .. } => {
+                                Some(ExportBinding::ReExport {
+                                    module: module.clone(),
+                                    exported_name: exported_name.clone(),
+                                    source_name: "default".to_owned(),
+                                })
+                            }
+                            _ => None,
+                        };
+                        if let Some(binding) = binding {
+                            push_export(&mut exports, binding);
                         }
-                        _ => None,
-                    };
-                    if let Some(binding) = binding {
-                        push_export(&mut exports, binding);
                     }
                 }
             }
@@ -1287,12 +1325,18 @@ struct Extractor<'a> {
     explicit_export_names: Vec<String>,
     unresolved_import_locals: Vec<String>,
     unresolved_export_names: Vec<String>,
+    // O(1) dedup mirrors for the three `Vec<String>` outputs above: the Vecs
+    // carry source order for the public result, while the sets make the
+    // "already recorded?" check O(log n) instead of a linear scan (M1).
+    explicit_export_names_seen: BTreeSet<String>,
+    unresolved_import_locals_seen: BTreeSet<String>,
+    unresolved_export_names_seen: BTreeSet<String>,
     unresolved_star_export: bool,
     all_export_names: Option<Vec<String>>,
     all_export_unresolved: bool,
     all_alias_seen: bool,
     module_bindings: Vec<(String, std::ops::Range<usize>)>,
-    live_providers: Vec<(String, LiveProvider)>,
+    live_providers: BTreeMap<String, LiveProvider>,
     ordinals: BTreeMap<(NodeKind, usize, usize), u32>,
     depth_limited: bool,
 }
@@ -1458,7 +1502,7 @@ impl Extractor<'_> {
                     match child.kind() {
                         "identifier" => {
                             if let Some(local) = node_text(&child, self.bytes)
-                                && !self.unresolved_import_locals.contains(&local.to_owned())
+                                && self.unresolved_import_locals_seen.insert(local.to_owned())
                             {
                                 self.unresolved_import_locals.push(local.to_owned());
                             }
@@ -1481,7 +1525,7 @@ impl Extractor<'_> {
                                     .child_by_field_name("alias")
                                     .and_then(|alias| ts_symbol_text(alias, self.bytes))
                                     .unwrap_or(exported);
-                                if !self.unresolved_import_locals.contains(&local) {
+                                if self.unresolved_import_locals_seen.insert(local.clone()) {
                                     self.unresolved_import_locals.push(local);
                                 }
                             }
@@ -1551,7 +1595,7 @@ impl Extractor<'_> {
     /// names shadow same-named star re-exports in the resolver, including
     /// non-callable exports that produce no callable edge.
     fn record_explicit_export(&mut self, name: String) {
-        if !self.explicit_export_names.contains(&name) {
+        if self.explicit_export_names_seen.insert(name.clone()) {
             self.explicit_export_names.push(name);
         }
     }
@@ -1559,7 +1603,7 @@ impl Extractor<'_> {
     /// Record one escaped-source explicit export name (deduplicated) so
     /// export lookup reaching it reports incomplete instead of empty.
     fn record_unresolved_export(&mut self, name: String) {
-        if !self.unresolved_export_names.contains(&name) {
+        if self.unresolved_export_names_seen.insert(name.clone()) {
             self.unresolved_export_names.push(name);
         }
     }
@@ -1920,7 +1964,7 @@ impl Extractor<'_> {
     /// Record one explicit non-callable Python binding at its source
     /// position: occupancy plus an ordered `Opaque` provider event.
     fn record_python_opaque(&mut self, name: String) {
-        self.live_providers.retain(|(live, _)| live != &name);
+        self.live_providers.remove(&name);
         self.record_explicit_export(name.clone());
         self.pending_exports.push(PendingExport::Opaque {
             exported_name: name,
@@ -2007,8 +2051,9 @@ impl Extractor<'_> {
     }
 
     fn set_live_provider(&mut self, name: &str, provider: LiveProvider) {
-        self.live_providers.retain(|(live, _)| live != name);
-        self.live_providers.push((name.to_owned(), provider));
+        // One provider per name (the old Vec kept at most one entry per name
+        // via retain-then-push); a map insert replaces it in O(log n).
+        self.live_providers.insert(name.to_owned(), provider);
     }
 
     fn mark_all_unresolved(&mut self) {
@@ -2178,7 +2223,7 @@ impl Extractor<'_> {
                 range,
             });
         } else {
-            self.live_providers.retain(|(live, _)| live != &name);
+            self.live_providers.remove(&name);
             self.pending_exports.push(PendingExport::Opaque {
                 exported_name: name,
             });
@@ -2538,16 +2583,14 @@ impl Extractor<'_> {
                 return None;
             }
             let source = node_text(&value, self.bytes)?;
-            self.live_providers
-                .iter()
-                .rev()
-                .find(|binding| binding.0.as_str() == source)
-                .map(|binding| binding.1.clone())
+            // live_providers is a BTreeMap with one provider per name, so a
+            // direct lookup is the last (only) binding -- no reverse scan.
+            self.live_providers.get(source).cloned()
         });
         // Any value assignment rebinds the name: clear its live provider
         // first (lambda/alias arms re-establish one below). Without this,
         // `f = 42; g = f` would still claim the stale def's range.
-        self.live_providers.retain(|(live, _)| live != &name);
+        self.live_providers.remove(&name);
         self.record_explicit_export(name.clone());
         let Some(value) = value else {
             self.pending_exports.push(PendingExport::Opaque {
@@ -2575,6 +2618,11 @@ impl Extractor<'_> {
                     });
                     return;
                 }
+                // Positional occupancy is recorded by the match below: a
+                // resolvable alias pushes its Local/ReExport edge, an
+                // unresolvable one pushes Opaque. Resolution is point-in-time
+                // against the alias_provider captured BEFORE `name` was
+                // cleared, so `f = f` reads the provider `f` already had.
                 match alias_provider {
                     Some(LiveProvider::Range(range)) => {
                         self.module_bindings.push((name.clone(), range.clone()));

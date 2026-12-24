@@ -102,6 +102,27 @@ pub(crate) fn join_python_specifier(module: &str, member: &str) -> String {
 /// rather than silently returning a partial candidate set.
 const MAX_EXPORT_LOOKUP_STEPS: usize = 1024;
 
+/// The maximum number of dot-separated segments a Python specifier may
+/// have before it is refused. A pathologically long specifier (tens of
+/// thousands of segments in one sub-1 MB file) would otherwise build
+/// O(k^2) intermediate/candidate path bytes before any Git probe or
+/// deadline check. Over-limit specifiers resolve to `Unavailable` -- never
+/// `Missing` -- so uniqueness stays poisoned rather than claimed
+/// (invariant 4): an unsearchable specifier is not a proof of absence.
+const MAX_PYTHON_SPECIFIER_SEGMENTS: usize = 256;
+
+/// Whether a Python specifier has more dotted segments than
+/// [`MAX_PYTHON_SPECIFIER_SEGMENTS`]. The leading-dot import level is not
+/// counted as a segment; a dots-only specifier (`.` / `..`) has none.
+fn python_specifier_too_long(specifier: &str) -> bool {
+    let level = specifier.bytes().take_while(|byte| *byte == b'.').count();
+    let remainder = &specifier[level..];
+    if remainder.is_empty() {
+        return false;
+    }
+    remainder.split('.').count() > MAX_PYTHON_SPECIFIER_SEGMENTS
+}
+
 /// Where one module specifier landed inside a loaded graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpecTarget {
@@ -262,6 +283,12 @@ impl ModuleGraph {
     /// existing candidate cannot be distinguished from a missing one.
     pub fn resolve_spec(&self, importer_path: &[u8], specifier: &str) -> SpecTarget {
         let importer_family = family_for_path(importer_path);
+        if importer_family == GraphFamily::Python && python_specifier_too_long(specifier) {
+            // Refuse a pathologically long specifier as unavailable (never
+            // missing): uniqueness stays poisoned and the O(k^2)
+            // intermediate/candidate paths are never built.
+            return SpecTarget::Unavailable;
+        }
         if importer_family == GraphFamily::Python
             && let Some(base) = python_base_components(importer_path, specifier)
         {
@@ -804,6 +831,9 @@ pub(crate) fn python_intermediate_module_paths(
     importer_path: &[u8],
     specifier: &str,
 ) -> Vec<(Vec<u8>, Vec<u8>)> {
+    if python_specifier_too_long(specifier) {
+        return Vec::new();
+    }
     let Some(base) = python_base_components(importer_path, specifier) else {
         return Vec::new();
     };
@@ -827,6 +857,9 @@ pub(crate) fn python_intermediate_module_paths(
 /// external modules simply probe missing there. `.pyi` stubs are never
 /// probe targets: they carry no runtime callables.
 pub(crate) fn python_specifier_candidates(importer_path: &[u8], specifier: &str) -> Vec<Vec<u8>> {
+    if python_specifier_too_long(specifier) {
+        return Vec::new();
+    }
     let Some(base) = python_base_components(importer_path, specifier) else {
         return Vec::new();
     };

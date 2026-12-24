@@ -1107,6 +1107,15 @@ fn run_flow_analysis_with_deadline(
             .collect(),
     };
     deadline.check()?;
+    // M2: open the policy-checked repository handle once for the whole
+    // analysis. Committed reads and dependency probes reuse it instead of
+    // each doing a fresh isolated open (which re-reads config and re-checks
+    // the filter policy on every call). The open sits after the first
+    // deadline checkpoint so an already-expired analysis never opens it.
+    let repository = repo.open().map_err(|error| FlowFailureReason::Read {
+        path: Vec::new(),
+        reason: format!("could not open the repository: {error}"),
+    })?;
     let mut state = FlowAnalysisState {
         deadline,
         total_read: 0,
@@ -1119,6 +1128,7 @@ fn run_flow_analysis_with_deadline(
         state.deadline.check()?;
         prepared.push(prepare_flow_entry(
             repo,
+            &repository,
             pinned,
             &session.target,
             entry,
@@ -1134,6 +1144,7 @@ fn run_flow_analysis_with_deadline(
         FlowSide::Old,
         &prepared,
         repo,
+        &repository,
         pinned,
         &session.target,
         &mut state,
@@ -1143,6 +1154,7 @@ fn run_flow_analysis_with_deadline(
         FlowSide::New,
         &prepared,
         repo,
+        &repository,
         pinned,
         &session.target,
         &mut state,
@@ -1240,6 +1252,7 @@ impl SideRead {
 /// and impact wait for the per-side module graphs.
 fn prepare_flow_entry(
     repo: &RepoContext,
+    repository: &gix::Repository,
     pinned: PinnedSides,
     target: &DiffTarget,
     entry: &FlowEntry,
@@ -1295,7 +1308,7 @@ fn prepare_flow_entry(
     let old_path = entry.old_path.as_deref().unwrap_or(&entry.path);
     let old = if old_present {
         read_committed_side(
-            repo,
+            repository,
             pinned.old,
             old_path,
             &entry.path,
@@ -1316,7 +1329,7 @@ fn prepare_flow_entry(
                     });
                 };
                 read_committed_side(
-                    repo,
+                    repository,
                     new_oid,
                     &entry.path,
                     &entry.path,
@@ -1429,7 +1442,7 @@ fn prepare_flow_entry(
 /// manifest revision-byte budget aborts the whole analysis before the read.
 /// No revision name is ever resolved here; `revision` is a pinned OID.
 fn read_committed_side(
-    repo: &RepoContext,
+    repository: &gix::Repository,
     revision: gix::ObjectId,
     path: &[u8],
     entry_path: &[u8],
@@ -1441,9 +1454,8 @@ fn read_committed_side(
     };
     let relative =
         gix::path::from_byte_slice(path).map_err(|error| read_failed(format!("{error:#}")))?;
-    let repository = repo
-        .open()
-        .map_err(|error| read_failed(error.to_string()))?;
+    // M2: the repository handle is opened once per flow analysis and passed
+    // in, instead of a fresh isolated open per committed read.
     let commit = repository
         .find_commit(revision)
         .map_err(|error| read_failed(format!("{error:#}")))?;
@@ -1735,7 +1747,7 @@ fn flow_side_label(side: FlowSide) -> &'static str {
 /// would exhaust the shared 16 MB budget is the terminal `Truncated`.
 /// No revision name is resolved; `revision` is a pinned OID.
 fn probe_committed_target(
-    repo: &RepoContext,
+    repository: &gix::Repository,
     revision: gix::ObjectId,
     path: &[u8],
     total_read: &mut usize,
@@ -1746,9 +1758,8 @@ fn probe_committed_target(
         ));
     };
     let failed = |reason: String| Ok(ProbeOutcome::Failed(reason));
-    let Ok(repository) = repo.open() else {
-        return failed("could not open the repository".to_owned());
-    };
+    // M2: the repository handle is opened once per flow analysis and passed
+    // in, instead of a fresh isolated open per probe.
     let Ok(commit) = repository.find_commit(revision) else {
         return failed("pinned revision is not a commit".to_owned());
     };
@@ -1882,6 +1893,7 @@ fn probe_worktree_target(
 /// side. Never a revision name, never HEAD/index substitution.
 fn probe_side_target(
     repo: &RepoContext,
+    repository: &gix::Repository,
     pinned: PinnedSides,
     target: &DiffTarget,
     side: FlowSide,
@@ -1889,10 +1901,10 @@ fn probe_side_target(
     total_read: &mut usize,
 ) -> Result<ProbeOutcome, FlowFailureReason> {
     match side {
-        FlowSide::Old => probe_committed_target(repo, pinned.old, path, total_read),
+        FlowSide::Old => probe_committed_target(repository, pinned.old, path, total_read),
         FlowSide::New => match target {
             DiffTarget::Range { .. } => match pinned.new {
-                Some(new_oid) => probe_committed_target(repo, new_oid, path, total_read),
+                Some(new_oid) => probe_committed_target(repository, new_oid, path, total_read),
                 None => Ok(ProbeOutcome::Failed(
                     "range session has no pinned new revision".to_owned(),
                 )),
@@ -2190,12 +2202,18 @@ fn build_side_graph(
     side: FlowSide,
     prepared: &[PreparedEntry],
     repo: &RepoContext,
+    repository: &gix::Repository,
     pinned: PinnedSides,
     target: &DiffTarget,
     state: &mut FlowAnalysisState<'_>,
 ) -> Result<ModuleGraph, FlowFailureReason> {
     let mut graph = ModuleGraph::new(side);
     let mut queue: BTreeSet<(Vec<u8>, LoadSpec)> = BTreeSet::new();
+    // M2: negative probe cache. A path probed absent (or a directory) on this
+    // side is recorded here so other importers, specifiers, and fallback
+    // member requests skip the re-probe: the pinned revision cannot have
+    // produced it since, so the outcome is stable for the whole side.
+    let mut missing: BTreeSet<Vec<u8>> = BTreeSet::new();
     for entry in prepared {
         match prepared_side(entry, side) {
             PreparedSide::Analyzed {
@@ -2266,9 +2284,17 @@ fn build_side_graph(
                 for (init_path, module_path) in
                     crate::module_graph::python_intermediate_module_paths(&importer, specifier)
                 {
-                    if graph.get(&init_path).is_none() && !graph.is_unavailable(&init_path) {
+                    // The cooperative deadline is checked between bounded
+                    // work units (each probe), so a long chain of
+                    // intermediates cannot run past expiry unnoticed.
+                    state.deadline.check()?;
+                    if graph.get(&init_path).is_none()
+                        && !graph.is_unavailable(&init_path)
+                        && !missing.contains(&init_path)
+                    {
                         let outcome = probe_side_target(
                             repo,
+                            repository,
                             pinned,
                             target,
                             side,
@@ -2284,6 +2310,9 @@ fn build_side_graph(
                             python_graph,
                             &mut state.notices,
                         );
+                        if graph.get(&init_path).is_none() && !graph.is_unavailable(&init_path) {
+                            missing.insert(init_path.clone());
+                        }
                     }
                     if graph.get(&init_path).is_some() || graph.is_unavailable(&init_path) {
                         // The prefix is a package: a sibling `prefix.py` is
@@ -2291,9 +2320,13 @@ fn build_side_graph(
                         // charged.
                         continue;
                     }
-                    if graph.get(&module_path).is_none() && !graph.is_unavailable(&module_path) {
+                    if graph.get(&module_path).is_none()
+                        && !graph.is_unavailable(&module_path)
+                        && !missing.contains(&module_path)
+                    {
                         let outcome = probe_side_target(
                             repo,
+                            repository,
                             pinned,
                             target,
                             side,
@@ -2309,6 +2342,10 @@ fn build_side_graph(
                             python_graph,
                             &mut state.notices,
                         );
+                        if graph.get(&module_path).is_none() && !graph.is_unavailable(&module_path)
+                        {
+                            missing.insert(module_path.clone());
+                        }
                     }
                     if graph.get(&module_path).is_some() || graph.is_unavailable(&module_path) {
                         shadowed = true;
@@ -2329,6 +2366,10 @@ fn build_side_graph(
             }
             any_candidates = true;
             for candidate in &candidates {
+                // The cooperative deadline is checked between bounded work
+                // units (each candidate probe), so a wide candidate list
+                // cannot run past expiry unnoticed.
+                state.deadline.check()?;
                 // First-hit in probe order: a candidate already in the graph
                 // (a changed seed or a module loaded through another specifier)
                 // wins only once every earlier candidate has been probed and
@@ -2340,8 +2381,13 @@ fn build_side_graph(
                     decided_path = Some(candidate.clone());
                     break;
                 }
+                // M2: skip a candidate already probed absent on this side.
+                if missing.contains(candidate) {
+                    continue;
+                }
                 let outcome = probe_side_target(
                     repo,
+                    repository,
                     pinned,
                     target,
                     side,
@@ -2362,6 +2408,9 @@ fn build_side_graph(
                     decided_path = Some(candidate.clone());
                     break;
                 }
+                // The probe fell through (missing or directory): remember it
+                // so other importers/specifiers skip the re-probe.
+                missing.insert(candidate.to_vec());
             }
             if decided {
                 // A loaded package `__init__.py` that does not bind the
@@ -2724,6 +2773,72 @@ mod deadline_tests {
             clock.checks.get(),
             6,
             "exactly the phase-one checkpoints plus the first graph checkpoint ran"
+        );
+    }
+
+    struct CountingClock {
+        checks: Cell<usize>,
+    }
+
+    impl AnalysisClock for CountingClock {
+        fn check(&self) -> Result<(), FlowFailureReason> {
+            self.checks.set(self.checks.get() + 1);
+            Ok(())
+        }
+    }
+
+    /// Run one single-entry local analysis of `main_ts` and return the
+    /// number of deadline checks it performed.
+    fn run_counting(main_ts: &str) -> usize {
+        let temp = tempfile::tempdir().expect("create fixture directory");
+        gix::init(temp.path()).expect("initialize repository");
+        let repo = RepoContext::discover(temp.path()).expect("discover fixture repository");
+        let base = null_base();
+        std::fs::write(repo.path().join("main.ts"), main_ts).expect("write fixture file");
+        let fingerprint = repo
+            .fingerprint(Path::new("main.ts"))
+            .expect("fingerprint fixture file");
+        let session = synthetic_session(
+            &repo,
+            local_target(),
+            base,
+            LocalManifest {
+                base,
+                entries: vec![LocalFileChange {
+                    path: b"main.ts".to_vec(),
+                    old_path: None,
+                    staged_status: None,
+                    worktree_status: Some(ChangeStatus::Added),
+                    status: ChangeStatus::Added,
+                    language: Language::TypeScript,
+                    binary: false,
+                    submodule: false,
+                    fingerprint,
+                }],
+                notices: Vec::new(),
+            },
+        );
+        let clock = CountingClock {
+            checks: Cell::new(0),
+        };
+        run_flow_analysis_with_deadline(&repo, &session, 0, &clock)
+            .expect("the analysis must complete");
+        clock.checks.get()
+    }
+
+    #[test]
+    fn the_inner_probe_loop_checks_the_deadline_per_candidate() {
+        // Phase two's candidate probe loop checks the cooperative deadline
+        // per candidate, so an analysis whose single import probes many
+        // absent candidates (TS: exact + 8 extensions + 8 index forms) runs
+        // strictly more deadline checks than the same analysis without the
+        // import. Without the inner check both run the same outer-only
+        // number of checks (just the queue-item checkpoint).
+        let without = run_counting("export const a = 1;\n");
+        let with = run_counting("import { x } from \"./missing\";\nexport function f() { x(); }\n");
+        assert!(
+            with >= without + 8,
+            "the candidate loop must add a deadline check per probed candidate: without={without} with={with}"
         );
     }
 }
