@@ -121,6 +121,52 @@ impl std::error::Error for GitError {}
 /// This budget is contract, not a tuning knob; see the repository invariants.
 pub const MAX_WORKTREE_FILE_BYTES: usize = 4 * 1024 * 1024;
 
+/// `O_NOFOLLOW` for `OpenOptionsExt::custom_flags`, per platform. Platforms
+/// without a known value degrade to `0`, which keeps the pre-existing
+/// behavior (the `symlink_metadata` pre-check still runs) instead of passing
+/// an undefined flag to the kernel. `O_NOFOLLOW` only guards the final
+/// path component, but that is exactly the race between our `symlink_metadata`
+/// check and the open: an attacker who swaps in a symlink cannot redirect the
+/// read to another file.
+// Linux and Android: O_NOFOLLOW = 00400000 (octal) = 1 << 17.
+// (1 << 18 is O_NOATIME, which does NOT refuse symlinks.)
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const O_NOFOLLOW: i32 = 0o400000;
+// macOS and iOS (XNU): O_NOFOLLOW = 0x00000100.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const O_NOFOLLOW: i32 = 0x0000_0100;
+// Every other Unix target: no known value, so no flag is added and the
+// behavior matches the pre-O_NOFOLLOW code.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))
+))]
+const O_NOFOLLOW: i32 = 0;
+
+/// Open `absolute` for reading with `O_NOFOLLOW` on Unix: the final
+/// component must be a regular file or opening fails, so a symlink swapped
+/// in after the `symlink_metadata` check is rejected instead of followed.
+/// Non-Unix platforms open without the flag (no symlink-open race there).
+#[cfg(unix)]
+fn open_readonly_nofollow(absolute: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    options.custom_flags(O_NOFOLLOW);
+    options.open(absolute)
+}
+
+/// Open `absolute` for reading; see the Unix variant for the contract.
+#[cfg(not(unix))]
+fn open_readonly_nofollow(absolute: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(absolute)
+}
+
 /// The byte-safe outcome of reading one worktree entry.
 ///
 /// The entry's own metadata decides the variant: symlinks are never followed,
@@ -272,26 +318,13 @@ impl RepoContext {
             if metadata.len() > max_bytes as u64 {
                 return Ok(WorktreeContent::TooLarge);
             }
-            let file = std::fs::File::open(&absolute).map_err(|error| {
+            // O_NOFOLLOW on Unix: the pre-open stat cannot close the race
+            // between the check and the open, so the kernel rejects a symlink
+            // swapped in in between instead of following it.
+            let file = open_readonly_nofollow(&absolute).map_err(|error| {
                 GitError::Io(format!("open {} failed: {error}", relative.display()))
             })?;
-            // The pre-open stat can be stale: re-check on the open handle so a
-            // file that grew after `symlink_metadata` still yields TooLarge
-            // instead of being read in full.
-            let open_metadata = file.metadata().map_err(|error| {
-                GitError::Io(format!("stat {} failed: {error}", relative.display()))
-            })?;
-            if open_metadata.len() > max_bytes as u64 {
-                return Ok(WorktreeContent::TooLarge);
-            }
-            let bytes = read_capped(file, max_bytes).map_err(|error| {
-                GitError::Io(format!("read {} failed: {error}", relative.display()))
-            })?;
-            if bytes.len() > max_bytes {
-                // The file grew between the open and the read; the cap held.
-                return Ok(WorktreeContent::TooLarge);
-            }
-            Ok(WorktreeContent::File(bytes))
+            opened_file_content(file, relative, max_bytes)
         } else if metadata.file_type().is_symlink() {
             let target = std::fs::read_link(&absolute).map_err(|error| {
                 GitError::Io(format!(
@@ -323,6 +356,34 @@ fn read_capped(reader: impl std::io::Read, max_bytes: usize) -> std::io::Result<
         .take(max_bytes.saturating_add(1) as u64)
         .read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+/// Read an already-opened regular file within the byte budget.
+///
+/// The size is re-checked on the open handle (not just the pre-open
+/// `symlink_metadata`, which could be stale) and the read itself is capped at
+/// `max_bytes` plus one, so a file that grows between the two observations
+/// still yields [`WorktreeContent::TooLarge`] instead of materializing more
+/// than `max_bytes`. Extracted from [`RepoContext::read_worktree_entry`] so
+/// the open-handle re-check is directly testable.
+fn opened_file_content(
+    file: std::fs::File,
+    relative: &Path,
+    max_bytes: usize,
+) -> Result<WorktreeContent, GitError> {
+    let open_metadata = file
+        .metadata()
+        .map_err(|error| GitError::Io(format!("stat {} failed: {error}", relative.display())))?;
+    if open_metadata.len() > max_bytes as u64 {
+        return Ok(WorktreeContent::TooLarge);
+    }
+    let bytes = read_capped(file, max_bytes)
+        .map_err(|error| GitError::Io(format!("read {} failed: {error}", relative.display())))?;
+    if bytes.len() > max_bytes {
+        // The file grew between the open and the read; the cap held.
+        return Ok(WorktreeContent::TooLarge);
+    }
+    Ok(WorktreeContent::File(bytes))
 }
 
 /// Validate a worktree-relative path and join it onto the worktree root.
@@ -422,7 +483,7 @@ fn enforce_filter_policy(repository: &gix::Repository) -> Result<(), GitError> {
 
 #[cfg(test)]
 mod tests {
-    use super::read_capped;
+    use super::{WorktreeContent, read_capped};
 
     #[test]
     fn read_capped_never_reads_past_the_budget_plus_one() {
@@ -447,5 +508,56 @@ mod tests {
         let source = vec![b'y'; 4];
         let bytes = read_capped(&source[..], 4).expect("read from memory");
         assert_eq!(bytes, source);
+    }
+
+    #[test]
+    fn the_open_handle_recheck_rejects_a_file_over_budget() {
+        // The pre-open `symlink_metadata` check is bypassed by calling the
+        // post-open helper directly, so the open-handle re-check is what
+        // rejects an over-budget file (the growth-between-stat-and-open race).
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("big.txt");
+        std::fs::write(&path, vec![b'x'; 100]).expect("write fixture");
+        let file = std::fs::File::open(&path).expect("open fixture");
+        let result = super::opened_file_content(file, &path, 10).expect("read");
+        assert_eq!(result, WorktreeContent::TooLarge);
+    }
+
+    #[test]
+    fn the_open_handle_reads_a_file_within_budget() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("small.txt");
+        std::fs::write(&path, b"hello").expect("write fixture");
+        let file = std::fs::File::open(&path).expect("open fixture");
+        let result = super::opened_file_content(file, &path, 10).expect("read");
+        assert_eq!(result, WorktreeContent::File(b"hello".to_vec()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_readonly_nofollow_refuses_a_symlink_and_reads_a_regular_file() {
+        use super::open_readonly_nofollow;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let target = temp.path().join("target.txt");
+        std::fs::write(&target, b"payload").expect("write target");
+        let link = temp.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+
+        let mut file = open_readonly_nofollow(&target).expect("regular file opens");
+        use std::io::Read as _;
+        let mut buffer = Vec::new();
+        file.read_to_end(&mut buffer).expect("read target");
+        assert_eq!(buffer, b"payload");
+
+        let error = open_readonly_nofollow(&link).expect_err("symlink must be refused");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::FilesystemLoop,
+            "the refusal must be ELOOP (the open followed nothing): {error:?}"
+        );
+        assert!(
+            error.raw_os_error().is_some(),
+            "the refusal must carry an OS error: {error:?}"
+        );
     }
 }

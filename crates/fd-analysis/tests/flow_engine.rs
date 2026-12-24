@@ -696,12 +696,21 @@ fn an_impact_budget_exhaustion_fails_the_whole_analysis() {
 }
 
 #[test]
-fn only_the_latest_generation_flow_result_is_delivered() {
+fn a_coalesced_analyze_flow_burst_is_stamped_with_the_session_generation() {
+    // Session generation vs request generation: `AnalyzeFlow { generation }`
+    // carries the REQUEST's generation, but the delivered `FlowReady` is
+    // always stamped with the active SESSION's generation (see the
+    // `EngineCommand::AnalyzeFlow` / `EngineUiEvent::FlowReady` rustdoc and
+    // `a_stale_analyze_flow_analyzes_the_current_session_under_its_generation`
+    // below). This test drives a coalesced burst and pins that the single
+    // result carries the SESSION's generation (1), never the latest request's
+    // (2). The old name ("only the latest generation ... is delivered")
+    // implied the request generation reached the report, which it does not.
     let fixture = modified_ts_fixture();
     let context = fd_git::RepoContext::discover(fixture.root()).expect("discover fixture");
     // The sink stalls on the session event, so both AnalyzeFlow commands are
-    // queued before the worker drains them: one batch, coalesced to the
-    // latest generation.
+    // queued before the worker drains them: one batch, coalesced to a single
+    // analysis of the current session.
     let (entered_tx, entered_rx) = channel::<()>();
     let handle = EngineHandle::spawn(context, move |event| {
         if matches!(event, EngineUiEvent::SessionOpened(_)) {
@@ -3147,6 +3156,53 @@ fn a_pathologically_long_python_specifier_does_not_exhaust_memory() {
         boundaries.len(),
         1,
         "the call stays a boundary: {boundaries:?}"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn a_depth_budget_file_completes_on_the_engine_worker() {
+    // The engine worker runs on a 16 MiB stack (WORKER_STACK_SIZE): flow
+    // analysis recurses to the workspace depth budget (2048) and a debug
+    // build's frames are large, so the platform default (2 MiB) would turn a
+    // deep-but-legal file into a stack overflow. This drives a file nested
+    // far past the budget through the real worker: the extractor stops at the
+    // depth cap (PartialParse) and the worker must complete, not overflow.
+    // The nested-bracket shape is the one fd-flow's own depth test proves
+    // parses within 4 MiB, so the 16 MiB worker has ample headroom.
+    let fixture = Fixture::new();
+    let source = format!(
+        "export const {}1{} = y;\n",
+        "[".repeat(65_536),
+        "]".repeat(65_536)
+    );
+    assert!(
+        source.len() < MAX_PARSER_FILE_BYTES,
+        "the fixture must stay under the per-file parser budget: {}",
+        source.len()
+    );
+    fixture.write("main.ts", "export const a = 1;\n");
+    fixture.commit_all("c1");
+    fixture.write("main.ts", &source);
+
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 30000);
+    assert!(
+        !flow_ready(&events).is_empty(),
+        "the worker must complete a depth-budget file, not overflow: {events:?}"
+    );
+    let report = flow_ready(&events)[0];
+    let file = file_report(report, b"main.ts");
+    let SideOutcome::Analyzed { parse_status, .. } = &file.new else {
+        panic!("the new side must be analyzed: {file:?}");
+    };
+    assert_eq!(
+        *parse_status,
+        fd_flow::ParseStatus::PartialParse,
+        "the depth cap makes the file a partial parse"
     );
     handle.shutdown();
 }

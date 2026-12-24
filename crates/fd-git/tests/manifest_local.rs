@@ -254,6 +254,49 @@ fn two_added_entries_sharing_a_blob_do_not_both_claim_one_rename_source() {
 }
 
 #[test]
+fn a_deleted_symlink_and_an_added_file_with_the_same_bytes_are_not_a_rename() {
+    let fixture = Fixture::new();
+    // HEAD contains a symlink `old.ts` whose blob is the bytes "foo"; the
+    // worktree then deletes it and adds a REGULAR file `new.ts` with those
+    // same bytes. The two hash identically but are distinct entry kinds, so
+    // they are not a rename (M10: the exact-blob merge must match kinds).
+    fixture.write("payload.txt", b"foo");
+    let blob = git(fixture.root(), &["hash-object", "-w", "payload.txt"]);
+    git(
+        fixture.root(),
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("120000,{blob},old.ts"),
+        ],
+    );
+    fixture.commit_staged("c1");
+    fixture.write("new.ts", b"foo");
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, true)
+        .expect("local manifest");
+
+    let new_entry = entry(&manifest, b"new.ts");
+    assert_eq!(
+        new_entry.status,
+        ChangeStatus::Added,
+        "a kind mismatch must not pair a rename: {:?}",
+        manifest.entries
+    );
+    assert_eq!(new_entry.old_path, None);
+    let old_entry = entry(&manifest, b"old.ts");
+    assert_eq!(
+        old_entry.status,
+        ChangeStatus::Deleted,
+        "the symlink source stays deleted: {:?}",
+        manifest.entries
+    );
+}
+
+#[test]
 fn each_deleted_source_is_claimed_by_a_distinct_added_entry() {
     let fixture = Fixture::new();
     fixture.write("a.txt", b"same content\n");
@@ -707,6 +750,80 @@ fn a_newly_staged_submodule_directory_reports_added() {
         .message
         .contains("vendor")
         && notice.message.contains("submodule")));
+}
+
+#[test]
+fn a_staged_gitlink_over_a_tracked_regular_file_is_reported_as_a_submodule() {
+    let fixture = Fixture::new();
+    fixture.write("tracked.rs", b"fn t() {}\n");
+    fixture.commit_all("base");
+    // Stage a gitlink over the tracked regular file. Without the gitlink
+    // branch this path would fall through to the ordinary file comparison:
+    // worktree content identical to HEAD means no entry at all, or an
+    // ordinary one — never a flagged submodule.
+    stage_gitlink(
+        &fixture,
+        "tracked.rs",
+        "0123456789abcdef0123456789abcdef01234567",
+    );
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, false)
+        .expect("local manifest");
+    let tracked = entry(&manifest, b"tracked.rs");
+    assert!(
+        tracked.submodule,
+        "a staged gitlink over a tracked file must be flagged as a submodule"
+    );
+    assert_eq!(
+        tracked.status,
+        ChangeStatus::TypeChanged,
+        "a tracked regular file replaced by a gitlink is a type change: {tracked:?}"
+    );
+    assert_eq!(
+        tracked.staged_status,
+        Some(ChangeStatus::TypeChanged),
+        "HEAD regular file vs staged gitlink is a staged type change"
+    );
+}
+
+#[test]
+fn a_committed_gitlink_replaced_by_a_regular_file_is_a_type_change() {
+    let fixture = Fixture::new();
+    // HEAD contains a gitlink at app.ts.
+    stage_gitlink(
+        &fixture,
+        "app.ts",
+        "0123456789abcdef0123456789abcdef01234567",
+    );
+    fixture.commit_staged("submodule");
+    // Replace the index entry with a regular file and materialize the file
+    // in the worktree: HEAD keeps the gitlink, the index and worktree now
+    // hold a regular file.
+    fixture.write("payload.txt", b"payload\n");
+    let blob = git(fixture.root(), &["hash-object", "-w", "payload.txt"]);
+    git(
+        fixture.root(),
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("100644,{blob},app.ts"),
+        ],
+    );
+    fixture.write("app.ts", b"payload\n");
+
+    let manifest = fixture
+        .context()
+        .local_manifest(None, false)
+        .expect("local manifest");
+    let entry = entry(&manifest, b"app.ts");
+    assert_eq!(
+        entry.status,
+        ChangeStatus::TypeChanged,
+        "a HEAD gitlink replaced by a regular file is a type change: {entry:?}"
+    );
+    assert!(entry.submodule);
 }
 
 #[test]
