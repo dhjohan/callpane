@@ -1909,3 +1909,71 @@ fn all_reads_and_bare_annotations_keep_a_star_export_searchable() {
     assert_eq!(resolved2.level, TruthLevel::PossibleCall, "{resolved2:?}");
     assert_eq!(resolved2.callee, Some(expected));
 }
+
+#[test]
+fn a_reexport_to_a_module_that_lacks_the_name_stays_unbound_and_incomplete() {
+    // M9: `from b import f` against a module that does not bind `f` raises
+    // ImportError at runtime, so the re-export is not a complete binding.
+    // The lookup must stay incomplete and unbound instead of claiming the
+    // name is bound (which would mask earlier star or local providers).
+    let a = unchanged(
+        RevisionSide::New,
+        "main.py",
+        "from pkg import f\ndef caller():\n    f()\n",
+    );
+    let init = unchanged(RevisionSide::New, "pkg/__init__.py", "from b import f\n");
+    let b = unchanged(RevisionSide::New, "b.py", "def g():\n    return 1\n");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), init, b.clone()]);
+    let lookup = graph.resolve_python_import(b"main.py", "pkg", "f");
+    assert!(
+        !lookup.bound,
+        "a missing re-export target is not bound: {lookup:?}"
+    );
+    assert!(
+        !lookup.complete,
+        "a missing re-export target is not a complete lookup: {lookup:?}"
+    );
+    assert!(lookup.candidates.is_empty(), "{lookup:?}");
+
+    // An earlier star binding must survive: the broken re-export behind it
+    // stays incomplete instead of replacing the star candidate with an
+    // empty-but-bound answer.
+    let star = unchanged(RevisionSide::New, "star.py", "def f():\n    return 1\n");
+    let star_f = callable_named(&star, "f");
+    let init2 = unchanged(
+        RevisionSide::New,
+        "pkg2/__init__.py",
+        "from star import *\nfrom b import f\n",
+    );
+    let a2 = unchanged(
+        RevisionSide::New,
+        "main2.py",
+        "from pkg2 import f\ndef caller():\n    f()\n",
+    );
+    let graph2 = graph_of(RevisionSide::New, vec![a2, init2, star, b]);
+    let lookup2 = graph2.resolve_python_import(b"main2.py", "pkg2", "f");
+    assert!(
+        !lookup2.complete,
+        "the broken re-export keeps the lookup incomplete: {lookup2:?}"
+    );
+    assert!(
+        !lookup2.bound,
+        "the broken re-export must not report the name bound: {lookup2:?}"
+    );
+    assert!(
+        lookup2.candidates.contains(&star_f),
+        "the earlier star candidate survives the broken re-export: {lookup2:?}"
+    );
+}
+
+#[test]
+fn a_leading_dot_file_is_not_a_python_module_for_graph_dispatch() {
+    // M12: `.py` is a dotfile, not a Python module: it gets no Python
+    // specifier candidates (parity with fd-git's language_for_path_bytes,
+    // which rejects a leading dot as an extension separator).
+    assert!(specifier_candidates(b".py", "pkg").is_empty());
+    assert!(specifier_candidates(b".pkg", "x").is_empty());
+    // A dot inside the name still decides the extension.
+    assert!(!specifier_candidates(b".hidden.py", "pkg").is_empty());
+    assert!(!specifier_candidates(b"pkg/mod.py", "pkg").is_empty());
+}

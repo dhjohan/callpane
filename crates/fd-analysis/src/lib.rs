@@ -1337,6 +1337,33 @@ fn prepare_flow_entry(
         }
     };
 
+    // A symlink side's bytes are a target path, not source: never parse them
+    // as code. `SideRead::Skipped(UnsupportedTarget)` from a read is the
+    // symlink marker (the only other read-produced skip is Oversized), so
+    // both sides are skipped with a stated reason before ranges are computed.
+    if matches!(
+        old,
+        SideRead::Skipped(RevisionSuppression::UnsupportedTarget)
+    ) || matches!(
+        new,
+        SideRead::Skipped(RevisionSuppression::UnsupportedTarget)
+    ) {
+        state.notices.push(Notice {
+            level: NoticeLevel::Warning,
+            message: format!(
+                "{label}: symlink entries are not analyzed; target paths are not source"
+            ),
+        });
+        return Ok(PreparedEntry {
+            path: entry.path.clone(),
+            old_path: entry.old_path.clone(),
+            status: entry.status,
+            language: entry.language,
+            old: PreparedSide::Skipped(RevisionSuppression::UnsupportedTarget),
+            new: PreparedSide::Skipped(RevisionSuppression::UnsupportedTarget),
+        });
+    }
+
     let (old_ranges, new_ranges) = revision_ranges(old.content(), new.content(), conversion);
     let (old_ranges, new_ranges) = match (old_ranges, new_ranges) {
         // A suppressed side suppresses BOTH sides: computing `changed` is
@@ -1431,6 +1458,12 @@ fn read_committed_side(
         return Err(read_failed(
             "path is a directory in the pinned revision".to_owned(),
         ));
+    }
+    if entry.mode().kind() == gix::objs::tree::EntryKind::Link {
+        // A symlink blob's bytes are a target path, not source: never parse
+        // them as code. `prepare_flow_entry` turns this skip into a stated
+        // notice for both sides.
+        return Ok(SideRead::Skipped(RevisionSuppression::UnsupportedTarget));
     }
     let header = repository
         .objects
@@ -1544,7 +1577,13 @@ fn read_worktree_side(
             Err(error) => Err(read_failed(error.to_string())),
             Ok(WorktreeContent::Missing) => Ok(SideRead::Absent),
             Ok(WorktreeContent::TooLarge) => Ok(SideRead::Skipped(RevisionSuppression::Oversized)),
-            Ok(WorktreeContent::File(bytes)) | Ok(WorktreeContent::Symlink(bytes)) => {
+            Ok(WorktreeContent::Symlink(_)) => {
+                // A symlink's bytes are a target path, not source: never
+                // parsed as code, never charged to the read budget.
+                // `prepare_flow_entry` turns this skip into a stated notice.
+                Ok(SideRead::Skipped(RevisionSuppression::UnsupportedTarget))
+            }
+            Ok(WorktreeContent::File(bytes)) => {
                 *total_read += bytes.len();
                 if *total_read > MAX_MANIFEST_REVISION_BYTES {
                     return Err(FlowFailureReason::Truncated {
@@ -1708,18 +1747,28 @@ fn probe_committed_target(
     let Ok(tree) = commit.tree() else {
         return failed("pinned revision has no readable tree".to_owned());
     };
-    let entry = match tree.lookup_entry(
+    // A lookup error means the path cannot be traversed in this tree: an
+    // intermediate gitlink (whose commit object lives in another repository
+    // and may not exist here), an intermediate blob, or a corrupt entry.
+    // None of those is a file at this path, so the candidate is missing and
+    // probing continues -- exactly as the worktree side treats an
+    // unchecked-out submodule directory. A genuine repository failure would
+    // already have failed the phase-one reads of the changed sides.
+    let Ok(Some(entry)) = tree.lookup_entry(
         relative
             .components()
             .map(|c| c.as_os_str().as_encoded_bytes()),
-    ) {
-        Ok(entry) => entry,
-        Err(error) => return failed(format!("{error:#}")),
-    };
-    let Some(entry) = entry else {
+    ) else {
         return Ok(ProbeOutcome::Missing);
     };
     if entry.mode().is_tree() {
+        return Ok(ProbeOutcome::Directory);
+    }
+    if entry.mode().kind() == gix::objs::tree::EntryKind::Commit {
+        // A gitlink names a commit in another repository whose object may
+        // not exist here; its tree is not readable from this object
+        // database. Treat it as a directory so probing falls through to
+        // later candidates exactly as the worktree side does.
         return Ok(ProbeOutcome::Directory);
     }
     if entry.mode().kind() == gix::objs::tree::EntryKind::Link {
@@ -2023,6 +2072,97 @@ fn prepared_side(entry: &PreparedEntry, side: FlowSide) -> &PreparedSide {
     }
 }
 
+/// Record one probed dependency target: analyzed bytes join the graph (and
+/// their own specifiers queue), every existing-but-unanalyzable outcome is
+/// marked unavailable with its notice, and a missing or directory candidate
+/// is silent.
+fn record_probe_outcome(
+    outcome: ProbeOutcome,
+    graph: &mut ModuleGraph,
+    queue: &mut BTreeSet<(Vec<u8>, LoadSpec)>,
+    side: FlowSide,
+    path: &[u8],
+    python_graph: bool,
+    notices: &mut Vec<Notice>,
+) {
+    match outcome {
+        ProbeOutcome::Missing | ProbeOutcome::Directory => {}
+        ProbeOutcome::Oversized => {
+            graph.mark_unavailable(path);
+            notices.push(Notice {
+                level: NoticeLevel::Warning,
+                message: format!(
+                    "{}: import target exceeds the per-file parser budget and was not analyzed",
+                    crate::projection::display_path(path)
+                ),
+            });
+        }
+        ProbeOutcome::Failed(reason) => {
+            graph.mark_unavailable(path);
+            notices.push(Notice {
+                level: NoticeLevel::Warning,
+                message: format!(
+                    "{}: import target could not be read ({reason})",
+                    crate::projection::display_path(path)
+                ),
+            });
+        }
+        ProbeOutcome::Bytes(bytes) => {
+            match analyze_dependency(side, path, bytes, notices, python_graph) {
+                Some(result) => {
+                    let loaded_path = result.module.id.path.clone();
+                    for nested in collect_specifiers(&result) {
+                        queue.insert((loaded_path.clone(), nested));
+                    }
+                    enqueue_package_all_submodules(queue, &result);
+                    graph.insert(result);
+                }
+                None => graph.mark_unavailable(path),
+            }
+        }
+    }
+}
+
+/// Whether a loaded module explicitly binds `name` as a namespace entry (a
+/// local export, a re-export, or an opaque occupancy binding). Such a
+/// binding wins over a same-named submodule for `from pkg import name`, so
+/// the loader must not probe the submodule fallback. Star re-exports and
+/// conditional stars are not unconditional bindings.
+fn module_binds_name(result: &fd_flow::RevisionAnalysisResult, name: &str) -> bool {
+    result.exports.iter().any(|binding| match binding {
+        ExportBinding::Local { exported_name, .. }
+        | ExportBinding::ReExport { exported_name, .. }
+        | ExportBinding::Opaque { exported_name } => exported_name == name,
+        ExportBinding::StarReExport { .. } | ExportBinding::ConditionalStar { .. } => false,
+    })
+}
+
+/// Whether the joined submodule fallback of a `from pkg import member`
+/// request still needs probing after the primary specifier decided: the
+/// winner must be a loaded package `__init__.py` that does not explicitly
+/// bind `member` (CPython then falls back to importing `pkg.member` as a
+/// submodule). A plain-module winner, an unavailable package marker, or a
+/// package that binds the member needs no fallback.
+fn submodule_fallback_needed(
+    graph: &ModuleGraph,
+    request: &LoadSpec,
+    decided_path: Option<&[u8]>,
+) -> bool {
+    let Some(member) = &request.fallback_member else {
+        return false;
+    };
+    let Some(path) = decided_path else {
+        return false;
+    };
+    if !crate::module_graph::is_package_init_path(path) {
+        return false;
+    }
+    let Some(module) = graph.get(path) else {
+        return false;
+    };
+    !module_binds_name(module, member)
+}
+
 /// Build one side's module graph: the prepared (present) changed results
 /// seed it and are never re-read; every other reachable target is probed
 /// in ADR candidate order, parsed once, and recorded unavailable (with
@@ -2081,7 +2221,9 @@ fn build_side_graph(
         let python_graph = crate::module_graph::is_python_module_path(&importer);
         let importer_label = crate::projection::display_path(&importer);
         // Primary specifier first, then the silent submodule fallback
-        // (Python namespace packages have no `__init__.py` to decide on).
+        // (Python `from pkg import sub`: `pkg` may be a namespace package
+        // with no `__init__.py`, or a package whose `__init__.py` does not
+        // bind `sub` -- CPython then falls back to the submodule import).
         let mut specs: Vec<(String, bool)> = vec![(request.module.clone(), false)];
         if let Some(member) = &request.fallback_member {
             specs.push((
@@ -2091,70 +2233,78 @@ fn build_side_graph(
         }
         let mut any_candidates = false;
         let mut decided = false;
-        for (specifier, _is_fallback) in &specs {
-            // Intermediate shadowing probes (Python): an intermediate
-            // segment that is a plain module file makes the whole
-            // specifier fail in CPython. Probe those files silently
-            // (missing is the common case) so `resolve_spec` can apply
-            // the rule; existing-but-unanalyzable intermediates notice
-            // like any other existing target.
+        let mut decided_path: Option<Vec<u8>> = None;
+        for (specifier, is_fallback) in &specs {
+            // Intermediate shadowing probes (Python): for every proper
+            // prefix, the package marker `prefix/__init__.py` is probed
+            // first. A present marker (loaded or unavailable) makes the
+            // prefix a package, so a sibling `prefix.py` never shadows the
+            // specifier. A prefix that is only a plain module file makes
+            // the whole specifier fail in CPython, and every deeper target
+            // is unreachable -- probing stops there. Missing intermediates
+            // are the common case and stay silent; existing-but-
+            // unanalyzable ones notice like any other existing target.
+            let mut shadowed = false;
             if python_graph {
-                for intermediate in
+                for (init_path, module_path) in
                     crate::module_graph::python_intermediate_module_paths(&importer, specifier)
                 {
-                    if graph.get(&intermediate).is_some() || graph.is_unavailable(&intermediate) {
+                    if graph.get(&init_path).is_none() && !graph.is_unavailable(&init_path) {
+                        let outcome = probe_side_target(
+                            repo,
+                            pinned,
+                            target,
+                            side,
+                            &init_path,
+                            &mut state.total_read,
+                        )?;
+                        record_probe_outcome(
+                            outcome,
+                            &mut graph,
+                            &mut queue,
+                            side,
+                            &init_path,
+                            python_graph,
+                            &mut state.notices,
+                        );
+                    }
+                    if graph.get(&init_path).is_some() || graph.is_unavailable(&init_path) {
+                        // The prefix is a package: a sibling `prefix.py` is
+                        // a different top-level module, never probed or
+                        // charged.
                         continue;
                     }
-                    match probe_side_target(
-                        repo,
-                        pinned,
-                        target,
-                        side,
-                        &intermediate,
-                        &mut state.total_read,
-                    )? {
-                        ProbeOutcome::Bytes(bytes) => {
-                            match analyze_dependency(
-                                side,
-                                &intermediate,
-                                bytes,
-                                &mut state.notices,
-                                python_graph,
-                            ) {
-                                Some(result) => {
-                                    let loaded_path = result.module.id.path.clone();
-                                    for nested in collect_specifiers(&result) {
-                                        queue.insert((loaded_path.clone(), nested));
-                                    }
-                                    enqueue_package_all_submodules(&mut queue, &result);
-                                    graph.insert(result);
-                                }
-                                None => graph.mark_unavailable(&intermediate),
-                            }
-                        }
-                        ProbeOutcome::Oversized => {
-                            graph.mark_unavailable(&intermediate);
-                            state.notices.push(Notice {
-                                level: NoticeLevel::Warning,
-                                message: format!(
-                                    "{}: import target exceeds the per-file parser budget and was not analyzed",
-                                    crate::projection::display_path(&intermediate)
-                                ),
-                            });
-                        }
-                        ProbeOutcome::Failed(reason) => {
-                            graph.mark_unavailable(&intermediate);
-                            state.notices.push(Notice {
-                                level: NoticeLevel::Warning,
-                                message: format!(
-                                    "{}: import target could not be read ({reason})",
-                                    crate::projection::display_path(&intermediate)
-                                ),
-                            });
-                        }
-                        ProbeOutcome::Missing | ProbeOutcome::Directory => {}
+                    if graph.get(&module_path).is_none() && !graph.is_unavailable(&module_path) {
+                        let outcome = probe_side_target(
+                            repo,
+                            pinned,
+                            target,
+                            side,
+                            &module_path,
+                            &mut state.total_read,
+                        )?;
+                        record_probe_outcome(
+                            outcome,
+                            &mut graph,
+                            &mut queue,
+                            side,
+                            &module_path,
+                            python_graph,
+                            &mut state.notices,
+                        );
+                    }
+                    if graph.get(&module_path).is_some() || graph.is_unavailable(&module_path) {
+                        shadowed = true;
+                        break;
                     }
                 }
+            }
+            if shadowed {
+                // `resolve_spec` reports the specifier unavailable; probing
+                // its candidates would charge and notice modules CPython
+                // never reaches.
+                any_candidates = true;
+                continue;
             }
             let candidates = specifier_candidates(&importer, specifier);
             if candidates.is_empty() {
@@ -2170,65 +2320,42 @@ fn build_side_graph(
                 // later-extension seed shadow an existing earlier file.
                 if graph.get(candidate).is_some() || graph.is_unavailable(candidate) {
                     decided = true;
+                    decided_path = Some(candidate.clone());
                     break;
                 }
-                match probe_side_target(
+                let outcome = probe_side_target(
                     repo,
                     pinned,
                     target,
                     side,
                     candidate,
                     &mut state.total_read,
-                )? {
-                    ProbeOutcome::Missing | ProbeOutcome::Directory => continue,
-                    ProbeOutcome::Oversized => {
-                        graph.mark_unavailable(candidate);
-                        state.notices.push(Notice {
-                            level: NoticeLevel::Warning,
-                            message: format!(
-                                "{}: import target exceeds the per-file parser budget and was not analyzed",
-                                crate::projection::display_path(candidate)
-                            ),
-                        });
-                        decided = true;
-                    }
-                    ProbeOutcome::Failed(reason) => {
-                        graph.mark_unavailable(candidate);
-                        state.notices.push(Notice {
-                            level: NoticeLevel::Warning,
-                            message: format!(
-                                "{}: import target could not be read ({reason})",
-                                crate::projection::display_path(candidate)
-                            ),
-                        });
-                        decided = true;
-                    }
-                    ProbeOutcome::Bytes(bytes) => {
-                        match analyze_dependency(
-                            side,
-                            candidate,
-                            bytes,
-                            &mut state.notices,
-                            python_graph,
-                        ) {
-                            Some(result) => {
-                                let loaded_path = result.module.id.path.clone();
-                                for nested in collect_specifiers(&result) {
-                                    queue.insert((loaded_path.clone(), nested));
-                                }
-                                enqueue_package_all_submodules(&mut queue, &result);
-                                graph.insert(result);
-                            }
-                            None => graph.mark_unavailable(candidate),
-                        }
-                        decided = true;
-                    }
-                }
-                if decided {
+                )?;
+                record_probe_outcome(
+                    outcome,
+                    &mut graph,
+                    &mut queue,
+                    side,
+                    candidate,
+                    python_graph,
+                    &mut state.notices,
+                );
+                if graph.get(candidate).is_some() || graph.is_unavailable(candidate) {
+                    decided = true;
+                    decided_path = Some(candidate.clone());
                     break;
                 }
             }
             if decided {
+                // A loaded package `__init__.py` that does not bind the
+                // fallback member still leaves the submodule import to try
+                // (CPython falls back to `pkg.member`), so the joined
+                // candidate is probed as well.
+                if !is_fallback
+                    && submodule_fallback_needed(&graph, &request, decided_path.as_deref())
+                {
+                    continue;
+                }
                 break;
             }
         }

@@ -2548,3 +2548,359 @@ fn an_oversized_fallback_submodule_still_notices() {
     );
     handle.shutdown();
 }
+
+#[test]
+fn a_package_init_beside_a_plain_module_file_is_not_shadowed() {
+    // C4: `pkg/__init__.py` exists next to `pkg.py`, so `pkg` is a package
+    // and `from pkg.sub import g` resolves to pkg/sub.py -- the sibling
+    // `pkg.py` is a different top-level module, not a shadow, and is never
+    // probed or charged.
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.root().join("pkg")).expect("create pkg directory");
+    fixture.write(
+        "a.py",
+        "from pkg.sub import g\n\ndef f():\n    g()\n\nTAG = 1\n",
+    );
+    fixture.write("pkg.py", "def g():\n    return 0\n");
+    fixture.write("pkg/__init__.py", "VALUE = 1\n");
+    fixture.write("pkg/sub.py", "def g():\n    return 1\n");
+    fixture.commit_all("c1");
+    fixture.write("pkg/sub.py", "def g():\n    return 2\n");
+    fixture.write(
+        "a.py",
+        "from pkg.sub import g\n\ndef f():\n    g()\n\nTAG = 2\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    let report = flow_ready(&events)[0];
+    let file = file_report(report, b"a.py");
+    let SideOutcome::Analyzed {
+        impacted,
+        projection,
+        ..
+    } = &file.new
+    else {
+        panic!("the new side must be analyzed: {file:?}");
+    };
+    assert_eq!(
+        impacted.len(),
+        1,
+        "f must be impacted via pkg/sub.py, not rejected by the sibling pkg.py: {impacted:?}"
+    );
+    let last = impacted[0].via.last().expect("chain ends at the seed");
+    assert_eq!(last.path, b"pkg/sub.py".as_slice(), "seed path: {last:?}");
+    assert!(
+        projection
+            .nodes
+            .iter()
+            .all(|node| node.path != b"pkg.py".as_slice()),
+        "the sibling pkg.py must never load: {projection:?}"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn a_non_binding_package_init_still_probes_its_submodule_fallback() {
+    // C5: `pkg/__init__.py` exists but does not bind `sub`, so CPython
+    // falls back to importing `pkg/sub.py`. The loader must probe the
+    // joined candidate: an oversized submodule behind a non-binding init
+    // still earns its per-target notice. (The submodule-terminal lookup
+    // itself is pinned by the hand-built graph tests in
+    // `flow_cross_file.rs`; the report carries no resolution surface for a
+    // module binding, so the probe -- and its notice -- is the end-to-end
+    // observable.)
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.root().join("pkg")).expect("create pkg directory");
+    let line = b"# pad pad pad pad pad pad pad pad pad pad\n";
+    let mut big = Vec::new();
+    while big.len() + line.len() <= MAX_PARSER_FILE_BYTES + 1 {
+        big.extend_from_slice(line);
+    }
+    big.extend_from_slice(b"X = 1\n");
+    assert!(big.len() > MAX_PARSER_FILE_BYTES);
+    fixture.write("pkg/sub.py", &big);
+    fixture.write("pkg/__init__.py", "VALUE = 1\n");
+    fixture.write(
+        "a.py",
+        "from pkg import sub\n\ndef f():\n    sub()\n    return 1\n",
+    );
+    fixture.commit_all("c1");
+    fixture.write(
+        "a.py",
+        "from pkg import sub\n\ndef f():\n    sub()\n    return 2\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 30000);
+    assert!(!flow_ready(&events).is_empty(), "{events:?}");
+    let report = flow_ready(&events)[0];
+    assert!(
+        report
+            .notices
+            .iter()
+            .any(|notice| notice.message.contains("pkg/sub.py")
+                && notice.message.contains("per-file parser budget")),
+        "the fallback submodule behind a non-binding init must be probed and noticed: {report:?}"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn a_shadowed_submodule_is_neither_charged_nor_noticed() {
+    // M4: `pkg.py` exists without `pkg/__init__.py`, so `from pkg.sub
+    // import g` fails in CPython and `pkg/sub.py` is unreachable: the
+    // loader must not probe it -- and must not notice it -- even when it
+    // is oversized.
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.root().join("pkg")).expect("create pkg directory");
+    let line = b"# pad pad pad pad pad pad pad pad pad pad\n";
+    let mut big = Vec::new();
+    while big.len() + line.len() <= MAX_PARSER_FILE_BYTES + 1 {
+        big.extend_from_slice(line);
+    }
+    big.extend_from_slice(b"def g():\n    return 1\n");
+    assert!(big.len() > MAX_PARSER_FILE_BYTES);
+    fixture.write("pkg.py", "def g():\n    return 0\n");
+    fixture.write("pkg/sub.py", &big);
+    fixture.write(
+        "a.py",
+        "from pkg.sub import g\n\ndef f():\n    g()\n    return 1\n",
+    );
+    fixture.commit_all("c1");
+    fixture.write(
+        "a.py",
+        "from pkg.sub import g\n\ndef f():\n    g()\n    return 2\n",
+    );
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 30000);
+    assert!(!flow_ready(&events).is_empty(), "{events:?}");
+    let report = flow_ready(&events)[0];
+    assert!(
+        report
+            .notices
+            .iter()
+            .all(|notice| !notice.message.contains("pkg/sub.py")),
+        "the unreachable submodule must stay uncharged and un-noticed: {report:?}"
+    );
+    let file = file_report(report, b"a.py");
+    let SideOutcome::Analyzed {
+        impacted,
+        boundaries,
+        ..
+    } = &file.new
+    else {
+        panic!("the new side must be analyzed: {file:?}");
+    };
+    assert!(
+        impacted.is_empty(),
+        "the shadowed specifier must not impact: {impacted:?}"
+    );
+    assert_eq!(
+        boundaries.len(),
+        1,
+        "the call stays a boundary: {boundaries:?}"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn a_gitlink_import_target_falls_through_like_a_directory() {
+    // M3: a committed gitlink (mode 160000) at an import target names a
+    // commit in another repository whose object may not exist here. The
+    // gitlink is unchanged between the two revisions (so it is not a
+    // changed entry and the manifest skip never fires), which puts the
+    // dependency probe in front of it: the probe must treat the gitlink as
+    // a directory and fall through to later candidates instead of failing
+    // on the absent commit object.
+    let fixture = Fixture::new();
+    fixture.write(
+        "a.ts",
+        "import { x } from \"./vendor\";\nexport function f() { function x() { return 0; } x(); return 1; }\n",
+    );
+    git(
+        fixture.root(),
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000,0123456789abcdef0123456789abcdef01234567,vendor",
+        ],
+    );
+    git(fixture.root(), &["add", "a.ts"]);
+    git(fixture.root(), &["commit", "-q", "-m", "c1"]);
+    let from = git_output(fixture.root(), &["rev-parse", "HEAD"]);
+    fixture.write(
+        "a.ts",
+        "import { x } from \"./vendor\";\nexport function f() { function x() { return 0; } x(); return 2; }\n",
+    );
+    git(fixture.root(), &["add", "a.ts"]);
+    git(fixture.root(), &["commit", "-q", "-m", "c2"]);
+    let to = git_output(fixture.root(), &["rev-parse", "HEAD"]);
+
+    let handle = spawn(fixture.root());
+    handle.send(EngineCommand::Open {
+        target: DiffTarget::Range { from, to },
+        generation: 1,
+    });
+    let events = drain_until(&handle, is_opened, 8000);
+    assert!(is_opened(&events), "range session must open: {events:?}");
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    assert!(flow_failed(&events).is_empty(), "{events:?}");
+    let report = flow_ready(&events)[0];
+    assert!(
+        report
+            .notices
+            .iter()
+            .all(|notice| !notice.message.contains("could not be read")),
+        "a gitlink target must not fail on the absent commit object: {report:?}"
+    );
+    assert!(
+        report
+            .notices
+            .iter()
+            .any(|notice| notice.message.contains("could not be resolved")),
+        "the specifier falls through to a visible miss: {report:?}"
+    );
+    let file = file_report(report, b"a.ts");
+    let SideOutcome::Analyzed { boundaries, .. } = &file.new else {
+        panic!("the new side must be analyzed: {file:?}");
+    };
+    assert_eq!(
+        boundaries.len(),
+        1,
+        "the call stays a boundary: {boundaries:?}"
+    );
+    handle.shutdown();
+}
+
+#[test]
+fn a_changed_symlink_is_not_parsed_as_source() {
+    // C8: the new side of `link.ts` is a symlink (mode 120000) whose blob
+    // is a target path. Its bytes must never be parsed as source: both
+    // sides are skipped with a stated reason.
+    let fixture = Fixture::new();
+    fixture.write("link.ts", "export function g() { return 1; }\n");
+    let from = fixture.commit_all("c1");
+    fixture.write("link-target.txt", &b"target.ts"[..]);
+    let blob = git_output(fixture.root(), &["hash-object", "-w", "link-target.txt"]);
+    git(
+        fixture.root(),
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("120000,{blob},link.ts"),
+        ],
+    );
+    git(fixture.root(), &["commit", "-q", "-m", "c2"]);
+    let to = git_output(fixture.root(), &["rev-parse", "HEAD"]);
+
+    let handle = spawn(fixture.root());
+    handle.send(EngineCommand::Open {
+        target: DiffTarget::Range { from, to },
+        generation: 1,
+    });
+    let events = drain_until(&handle, is_opened, 8000);
+    assert!(is_opened(&events), "range session must open: {events:?}");
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    assert!(flow_failed(&events).is_empty(), "{events:?}");
+    let report = flow_ready(&events)[0];
+    let file = file_report(report, b"link.ts");
+    assert!(
+        matches!(
+            file.new,
+            SideOutcome::Skipped {
+                suppression: RevisionSuppression::UnsupportedTarget
+            }
+        ),
+        "the symlink side must be skipped, never parsed: {file:?}"
+    );
+    assert!(
+        matches!(
+            file.old,
+            SideOutcome::Skipped {
+                suppression: RevisionSuppression::UnsupportedTarget
+            }
+        ),
+        "a suppressed side suppresses both sides: {file:?}"
+    );
+    assert!(
+        report
+            .notices
+            .iter()
+            .any(|notice| notice.message.contains("link.ts") && notice.message.contains("symlink")),
+        "the symlink skip must state its reason: {report:?}"
+    );
+    handle.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_local_symlink_is_not_parsed_as_source() {
+    // C8 (worktree side): a committed regular file replaced in the
+    // worktree by a real symlink. The symlink's target bytes are a path,
+    // not source: the side is skipped with a stated reason instead of
+    // parsed.
+    let fixture = Fixture::new();
+    fixture.write("target.ts", "export function g() { return 1; }\n");
+    fixture.write("link.ts", "export function h() { return 2; }\n");
+    fixture.commit_all("c1");
+    fs::remove_file(fixture.root().join("link.ts")).expect("remove link.ts");
+    // Unix has one `symlink` (the kernel does not distinguish file from
+    // directory targets); `symlink_file`/`symlink_dir` are Windows-only.
+    std::os::unix::fs::symlink(
+        fixture.root().join("target.ts"),
+        fixture.root().join("link.ts"),
+    )
+    .expect("create symlink");
+
+    let handle = spawn(fixture.root());
+    open_local(&handle);
+    handle.send(EngineCommand::AnalyzeFlow { generation: 1 });
+
+    let events = drain_until(&handle, |events| !flow_ready(events).is_empty(), 8000);
+    assert!(
+        flow_failed(&events).is_empty(),
+        "a symlink is a per-file condition: {events:?}"
+    );
+    let report = flow_ready(&events)[0];
+    let file = file_report(report, b"link.ts");
+    assert!(
+        matches!(
+            file.new,
+            SideOutcome::Skipped {
+                suppression: RevisionSuppression::UnsupportedTarget
+            }
+        ),
+        "the symlink side must be skipped, never parsed: {file:?}"
+    );
+    assert!(
+        matches!(
+            file.old,
+            SideOutcome::Skipped {
+                suppression: RevisionSuppression::UnsupportedTarget
+            }
+        ),
+        "a suppressed side suppresses both sides: {file:?}"
+    );
+    assert!(
+        report
+            .notices
+            .iter()
+            .any(|notice| notice.message.contains("link.ts") && notice.message.contains("symlink")),
+        "the symlink skip must state its reason: {report:?}"
+    );
+    handle.shutdown();
+}
