@@ -1486,6 +1486,12 @@ fn self_alias_keeps_the_live_provider() {
         "from b import f\n\nf = f\n\ng = f\n",
     ))
     .expect("fixture must analyze");
+    // `from b import f` and the `f = f` self-alias rebind are consecutive
+    // identical ReExport events, so the ordered log collapses the repeat (the
+    // same binding state persisting); last-binding-wins still reaches b.f and
+    // f stays a re-export, never opaque. A NON-adjacent repeat is preserved --
+    // see the repeated-import / rebind regressions in flow_cross_file. `g` has
+    // a single binding.
     assert_eq!(provider_positions(&imported, "f"), vec!["reexport"]);
     assert_eq!(provider_positions(&imported, "g"), vec!["reexport"]);
 }

@@ -313,10 +313,12 @@ pub enum ImportBinding {
 }
 
 /// A static export edge extracted from one module.
-// `Ord` is derived only so `finalize_exports` can dedup pushed bindings with
-// a `BTreeSet` instead of a linear `Vec::contains` scan (M1); it is not part
-// of the serialized contract.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+// `PartialEq`/`Eq` support the adjacent-identical collapse in
+// `finalize_exports`; the ordering traits are not derived because no
+// `BTreeSet`/`BTreeMap`/sort over `ExportBinding` remains (the old M1
+// dedup that needed `Ord` is gone). Ordering is not part of the serialized
+// contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExportBinding {
     /// `export function f`, `export const f = () => {}`, or `export { f }`.
     Local {
@@ -1205,13 +1207,20 @@ fn finalize_exports(
     }
 
     let mut exports: Vec<ExportBinding> = Vec::new();
-    // M1: dedup pushed bindings with a BTreeSet (O(log n)) instead of the
-    // linear `Vec::contains` scan. Opaque occupancy events are positional
-    // (last-binding-wins): a repeat after a callable provider is a distinct,
-    // decisive event and must not be deduplicated away.
-    let mut seen: BTreeSet<ExportBinding> = BTreeSet::new();
-    let mut push_export = |exports: &mut Vec<ExportBinding>, binding: ExportBinding| {
-        if matches!(binding, ExportBinding::Opaque { .. }) || seen.insert(binding.clone()) {
+    // `exports` is an ORDERED binding log, not a set: Python resolves a name
+    // last-binding-wins, and the consumers (flow.rs, module_graph.rs) walk it
+    // in source order, so every binding event is positional. The only safe
+    // collapse is a repeat of the IMMEDIATELY PRECEDING identical binding: two
+    // consecutive identical events are the same binding state persisting, and
+    // last-binding-wins resolves them identically to the single kept event. A
+    // repeat that is NOT adjacent (an intervening binding occurred) is a
+    // distinct, decisive rebinding -- dropping it would let an earlier binding
+    // masquerade as the final one (a wrong PossibleCall edge), so it is always
+    // pushed. This replaces the old global dedup, which collapsed such
+    // non-adjacent repeats and was unsound for every variant.
+    let push_export = |exports: &mut Vec<ExportBinding>, binding: ExportBinding| {
+        let redundant = exports.last() == Some(&binding);
+        if !redundant {
             exports.push(binding);
         }
     };
