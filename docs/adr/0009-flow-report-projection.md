@@ -171,6 +171,16 @@ Removing, renaming, or changing field or evidence-reference semantics requires
 a new version. New enum values are breaking unless consumers are explicitly
 required to accept unknown values.
 
+Scope: `schemaVersion` versions THIS flow wire document only. The
+`callpane manifest` output is a CLI rendering of the manifest data -- text and
+JSON are two renderings of one `ManifestReport` DTO -- not a versioned engine
+wire contract, and it carries no `schemaVersion`; its shape changes to date
+have been additive. Stamping a version marker now would prematurely freeze a
+shape that is not yet a published contract. Decision (S11C alignment): do not
+add `schemaVersion` to `ManifestReport`; if the manifest JSON ever becomes a
+stable machine-consumed contract, promote it to a versioned document in a new
+ADR rather than retroactively stamping a field.
+
 `callpane flow` uses the existing target grammar and `--format text|json`;
 default is text. There is no budget/time/timeout knob. The flow path uses
 checked `write_all` and explicit `flush`. Exit codes: `0` for success

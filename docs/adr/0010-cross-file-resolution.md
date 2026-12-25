@@ -19,9 +19,11 @@ level. Existing labels and ADR 0003 remain binding.
 
 Resolution grows in language-family slices, each in its own PR:
 
-1. TS/JS family (this slice): import/export extraction only. The resolver and
-   engine integration (S11B) consume the metadata described here.
-2. Python: package/import-from mapping and `__init__`/`__all__` semantics.
+1. TS/JS family -- landed: S11A records the import/export extraction
+   described here; S11B adds the resolver and engine integration that consume
+   it.
+2. Python -- landed (S11C): package/import-from mapping and `__init__`/`__all__`
+   semantics.
 3. Rust: `use` paths, `mod` declarations, `pub` visibility and re-exports.
 4. Go: `go.mod` module resolution, capitalized exports, directory packages.
 
@@ -178,8 +180,12 @@ decorated definitions, lambda assignments and identifier aliases resolved
 by exact callable range, class and non-callable occupancy as ordered
 `Opaque` provider events, conditional compound bindings recorded opaque,
 and `__all__` tracking (`all_export_names` for a final literal
-list/tuple, `all_export_unresolved` otherwise). Nested and
-`TYPE_CHECKING`-conditional imports never become module exports;
+list/tuple, `all_export_unresolved` otherwise). An import nested inside a
+function or class body is not a top-level statement and never becomes a
+module export; a module-level conditional import (including `if
+TYPE_CHECKING:`) records its bound name as an ordered `Opaque` occupancy
+event -- it poisons uniqueness for that name but is never a callable or
+re-export edge, because whether the branch ran is not statically knowable;
 `__future__` imports record nothing.
 
 Graph rules for Python, dispatched by the importing file's extension:
@@ -224,3 +230,29 @@ Graph rules for Python, dispatched by the importing file's extension:
   `./b.py` or Python `./b.ts` target stays unavailable), with the same
   budgets, deadline checkpoints, staleness brackets, per-side
   isolation, and grouping/projection as S11B. No wire change.
+
+### Decided behaviors (S11C alignment)
+
+Two review notes were explicitly decided and recorded rather than silently
+changed:
+
+- Trailing-star poisoning (review finding F10). A star import appearing after
+  the last explicit binding of a name poisons completeness unconditionally,
+  even when that star provably cannot bind the name (for example, when the
+  target's literal `__all__` excludes it). This conservative rule is retained:
+  it never claims a wrong candidate, only declines to claim a possibly wrong
+  one. The refinement -- poison only when the star can bind the name -- would
+  require resolving every trailing star and applying last-binding-wins
+  replacement to the stars that do bind the name. That is a resolution-tier
+  behavior change with new edge cases and belongs in a focused PR with a
+  red-proof regression, not in a docs-alignment step. Deferred.
+- Empty-decisive withdrawal for the star arm (#58 review note (a)). The
+  explicit-import arm withdraws its claim when the lookup is complete, binds
+  nothing decisively, and the call site is nested; the star arm (no explicit
+  binding) does not, and a unique same-file candidate stays claimable as
+  `PossibleCall`. This asymmetry is deliberate and pinned by
+  `python_star_import_empty_all_binds_nothing_and_dynamic_all_poisons`: a
+  `PossibleCall` to a unique syntactic candidate is within the syntax tier's
+  contract (ADR 0003), and the withdrawal is a refinement, not a correctness
+  requirement. Changing it would flip the pinned test and needs its own
+  explicit decision and review. Retained as-is.
