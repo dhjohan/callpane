@@ -51,10 +51,10 @@
 //!   NoncomputedMember (Go has no `this`, so no ThisMethod), `index_expression`
 //!   is Computed.
 //!
-//! Cross-file metadata (TypeScript/JavaScript only): the analyzer also records
-//! the static import/export edges needed by the module graph. Other families
-//! produce empty import/export lists until their family slices land; the
-//! serialized flow contract is unchanged.
+//! Cross-file metadata (TypeScript/JavaScript and Python): the analyzer also
+//! records the static import/export edges the module graph needs for those
+//! families (S11B for TS/JS, S11C for Python). Rust and Go still produce empty
+//! import/export lists; the serialized flow contract is unchanged.
 //!
 //! Binding decision: [`CallKind::ConstructorCall`] remains a TS/JS-only shape
 //! (`new_expression`). Python, Rust, and Go have no `new`-expression node, so
@@ -155,8 +155,21 @@ pub enum CallKind {
 /// binding decides a call made inside a nested scope: a name bound at
 /// module level says nothing decisive about a call whose nearest enclosing
 /// scope is a function, lambda, method, closure, or class body. The syntax
-/// tier models no nested scopes, so this marker is the only nesting
-/// information it records; it is family-wide, not Python-specific.
+/// tier records only this binary marker (it models no scope contents); it is
+/// family-wide, not Python-specific.
+///
+/// The marker is lexical, so it approximates Python's evaluation-time scopes
+/// instead of modeling them. A def-time default value is where lexical
+/// position and evaluation diverge: `def f(x = g())` marks `g` as `Nested`
+/// (inside the `function_definition`) although Python evaluates the default in
+/// the enclosing scope when the `def` runs. A decorator call is instead marked
+/// where the decorated definition appears (its `decorated_definition` wrapper
+/// is walked through), not inside the function body, and a comprehension body
+/// follows its lexical position rather than Python 3's comprehension scope.
+/// The resolver treats `Nested` conservatively -- it unions the module-level
+/// binding's candidates with every same-file same-named callable instead of
+/// asserting a decisive module-level binding -- so the lexical approximation
+/// never yields a wrong decisive claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallSiteScope {
     /// Directly in the module's top-level statement sequence.
@@ -252,11 +265,13 @@ pub struct CallSite {
     pub scope: CallSiteScope,
 }
 
-/// A static import declaration from a TypeScript/JavaScript module.
+/// A static import declaration from a TypeScript/JavaScript or Python module.
 ///
 /// Specifier text is present only when it is one static string literal with
 /// no escapes; otherwise the import is absent so the resolver keeps the call
 /// unresolved instead of guessing. `module` is the exact decoded specifier.
+/// Python produces [`ImportBinding::Named`], [`ImportBinding::Namespace`], and
+/// [`ImportBinding::Star`]; `Default` and `SideEffect` are TS/JS shapes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportBinding {
     /// `import { exported as local } from "module"`.
@@ -458,8 +473,10 @@ pub struct RevisionAnalysisResult {
     /// rather than complete-empty. Deduplicated, source order.
     pub unresolved_export_names: Vec<String>,
     /// Whether this module has a star re-export whose source was
-    /// escaped/dynamic (`export * from "./x\u{75}"`): no star edge could
-    /// be recorded, so star traversal is incomplete for every
+    /// escaped/dynamic (`export * from "./x\u{75}"`), or a Python
+    /// conditional star import (`if x: from mod import *`) whose execution
+    /// is not guaranteed: no star edge could be recorded (or the star may
+    /// bind any name), so star traversal is incomplete for every
     /// non-explicit name.
     pub unresolved_star_export: bool,
     /// Python `__all__` when the module's final top-level `__all__`

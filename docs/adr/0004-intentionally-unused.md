@@ -15,8 +15,9 @@ been skipped when the amendment was written.
 
 ADR numbers are identifiers, not ordinals: a gap is allowed and this number
 stays reserved so the sequence never needs renumbering. No ADR 0004 exists and
-none is owed; the next ADR is 0010 (0009 is the flow report projection, ADR
-0009-flow-report-projection.md).
+none is owed. The sequence has since moved past this reservation -- 0009 is the
+flow report projection and 0010 is cross-file resolution -- so the next
+unassigned ADR number is 0011.
 
 ## Consequences
 
