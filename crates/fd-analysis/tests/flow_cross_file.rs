@@ -1090,6 +1090,68 @@ fn a_later_star_that_does_not_bind_keeps_the_earlier_candidate() {
 }
 
 #[test]
+fn a_repeated_star_import_rebinds_back_to_the_first_source() {
+    // Python executes star imports in source order, so `from one import *`,
+    // then `from two import *`, then `from one import *` again leaves f bound
+    // to one.f. The ordered binding log must keep every star occurrence:
+    // collapsing the repeated `StarReExport { one }` would let the middle two
+    // binding masquerade as the final one -- a wrong PossibleCall edge.
+    let one = unchanged(RevisionSide::New, "one.py", "def f():\n    return 1\n");
+    let two = unchanged(RevisionSide::New, "two.py", "def f():\n    return 2\n");
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from one import *\nfrom two import *\nfrom one import *\ndef caller():\n    f()\n",
+    );
+    let expected = callable_named(&one, "f");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), one, two]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::PossibleCall, "{resolved:?}");
+    assert_eq!(resolved.callee, Some(expected), "{resolved:?}");
+}
+
+#[test]
+fn a_repeated_named_import_rebinds_back_to_the_first_source() {
+    // Same last-binding-wins rule for named imports: each `from one import f`
+    // records a ReExport binding, so a third identical import after
+    // `from two import f` must rebind f to one.f. Deduplicating the repeated
+    // ReExport would end the last-binding scan at two -- a wrong edge.
+    let one = unchanged(RevisionSide::New, "one.py", "def f():\n    return 1\n");
+    let two = unchanged(RevisionSide::New, "two.py", "def f():\n    return 2\n");
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "from one import f\nfrom two import f\nfrom one import f\ndef caller():\n    f()\n",
+    );
+    let expected = callable_named(&one, "f");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), one, two]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::PossibleCall, "{resolved:?}");
+    assert_eq!(resolved.callee, Some(expected), "{resolved:?}");
+}
+
+#[test]
+fn a_local_rebound_back_after_an_import_is_not_deduplicated_away() {
+    // `def f` binds f to a.py:f; `g = f` aliases it; `from two import f`
+    // rebinds f to two.f; `f = g` rebinds f BACK to a.py:f. The final
+    // `Local{f, c1}` is identical to the first, but it is a distinct, later
+    // positional event: dropping it would let the intervening import
+    // masquerade as the final binding (a wrong PossibleCall to two.py:f
+    // while runtime reaches a.py:f).
+    let two = unchanged(RevisionSide::New, "two.py", "def f():\n    return 2\n");
+    let a = unchanged(
+        RevisionSide::New,
+        "a.py",
+        "def f():\n    return 1\n\ng = f\n\nfrom two import f\n\nf = g\n\nf()\n",
+    );
+    let expected = callable_named(&a, "f");
+    let graph = graph_of(RevisionSide::New, vec![a.clone(), two]);
+    let resolved = site_by_callee(&a, &resolve_file_with_graph(&a, &graph), "f");
+    assert_eq!(resolved.level, TruthLevel::PossibleCall, "{resolved:?}");
+    assert_eq!(resolved.callee, Some(expected), "{resolved:?}");
+}
+
+#[test]
 fn export_lookup_carries_bound_and_submodule() {
     let init = unchanged(RevisionSide::New, "pkg/__init__.py", "VALUE = 1\n");
     let sub = unchanged(RevisionSide::New, "pkg/sub.py", "def f():\n    return 1\n");
