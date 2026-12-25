@@ -373,14 +373,6 @@ enum ChainedTarget {
     Pattern(String),
 }
 
-impl ChainedTarget {
-    fn into_name(self) -> String {
-        match self {
-            Self::Identifier(name) | Self::Pattern(name) => name,
-        }
-    }
-}
-
 /// The provider live for one Python module name at a point in the scan.
 /// Identifier aliases resolve only against providers live at the alias
 /// statement; any intervening rebinding (opaque event) invalidates them.
@@ -594,7 +586,14 @@ pub fn analyze(input: &RevisionAnalysisInput) -> Result<RevisionAnalysisResult, 
         ordinals: BTreeMap::new(),
         depth_limited: false,
     };
-    extractor.visit(root, 0, false, false, CallSiteScope::Module);
+    extractor.visit(
+        root,
+        0,
+        false,
+        false,
+        CallSiteScope::Module,
+        Ancestry::default(),
+    );
     if family == Family::Python {
         extractor.extract_python_module(root);
     }
@@ -762,39 +761,6 @@ fn constructor_callee(node: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<Strin
             .and_then(|property| node_text(&property, bytes).map(str::to_owned)),
         _ => None,
     }
-}
-
-/// Whether a Python `function_definition` is a method: the nearest enclosing
-/// scope is a class body. Decorators wrap the definition in a
-/// `decorated_definition`, which is walked through; a nested
-/// function/lambda is its own scope and stops the walk.
-fn python_encloses_class(node: tree_sitter::Node<'_>) -> bool {
-    let mut current = node.parent();
-    while let Some(parent) = current {
-        match parent.kind() {
-            "class_definition" => return true,
-            "function_definition" | "lambda" | "module" => return false,
-            _ => {}
-        }
-        current = parent.parent();
-    }
-    false
-}
-
-/// Whether a Rust `function_item` is a method: it is declared inside an
-/// `impl_item` or `trait_item` declaration list. A function item nested in
-/// another function body is its own scope and stops the walk.
-fn rust_in_impl_or_trait(node: tree_sitter::Node<'_>) -> bool {
-    let mut current = node.parent();
-    while let Some(parent) = current {
-        match parent.kind() {
-            "impl_item" | "trait_item" => return true,
-            "function_item" | "closure_expression" | "source_file" => return false,
-            _ => {}
-        }
-        current = parent.parent();
-    }
-    false
 }
 
 /// Classify a Python `call` by the syntax node in its `function` field.
@@ -1058,7 +1024,10 @@ fn python_unwrap_grouping_target(node: tree_sitter::Node<'_>) -> tree_sitter::No
             }
             "tuple_pattern" => {
                 let mut cursor = current.walk();
-                let named: Vec<_> = current.named_children(&mut cursor).collect();
+                let named: Vec<_> = current
+                    .named_children(&mut cursor)
+                    .filter(|child| child.kind() != "comment")
+                    .collect();
                 let mut comma_cursor = current.walk();
                 let has_comma = current
                     .children(&mut comma_cursor)
@@ -1290,6 +1259,20 @@ fn finalize_exports(
     exports
 }
 
+/// Enclosing-scope ancestry threaded through the walk so method
+/// classification never climbs `node.parent()` per callable (tree-sitter
+/// parent lookup is not O(1) on comment-heavy files).
+#[derive(Debug, Clone, Copy, Default)]
+struct Ancestry {
+    /// The nearest enclosing Python scope is a class body (decorated
+    /// definitions walk through; functions, lambdas, and the module reset it).
+    python_in_class: bool,
+    /// The enclosing Rust scope is an `impl_item` or `trait_item`
+    /// declaration list (function items, closures, and the source file reset
+    /// it).
+    rust_in_impl_or_trait: bool,
+}
+
 /// Deterministic tree walker that extracts callables and call sites.
 struct Extractor<'a> {
     family: Family,
@@ -1322,6 +1305,7 @@ impl Extractor<'_> {
         parent_is_program: bool,
         parent_is_top_level_export: bool,
         scope: CallSiteScope,
+        ancestry: Ancestry,
     ) {
         // ERROR/MISSING subtrees of a partial parse are skipped entirely.
         if node.is_error() || node.is_missing() {
@@ -1333,8 +1317,8 @@ impl Extractor<'_> {
         }
         match self.family {
             Family::Ts => self.visit_ts(node, parent_is_program, parent_is_top_level_export, scope),
-            Family::Python => self.visit_python(node, scope),
-            Family::Rust => self.visit_rust(node, scope),
+            Family::Python => self.visit_python(node, scope, ancestry.python_in_class),
+            Family::Rust => self.visit_rust(node, scope, ancestry.rust_in_impl_or_trait),
             Family::Go => self.visit_go(node, scope),
         }
         // Thread ancestry through the recursion instead of calling
@@ -1348,6 +1332,18 @@ impl Extractor<'_> {
         } else {
             scope
         };
+        let child_ancestry = Ancestry {
+            python_in_class: match node.kind() {
+                "class_definition" => true,
+                "function_definition" | "lambda" | "module" => false,
+                _ => ancestry.python_in_class,
+            },
+            rust_in_impl_or_trait: match node.kind() {
+                "impl_item" | "trait_item" => true,
+                "function_item" | "closure_expression" | "source_file" => false,
+                _ => ancestry.rust_in_impl_or_trait,
+            },
+        };
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             self.visit(
@@ -1356,6 +1352,7 @@ impl Extractor<'_> {
                 child_parent_is_program,
                 child_parent_is_top_level_export,
                 child_scope,
+                child_ancestry,
             );
         }
     }
@@ -1892,13 +1889,19 @@ impl Extractor<'_> {
     }
 
     /// Python node kinds.
-    fn visit_python(&mut self, node: tree_sitter::Node<'_>, scope: CallSiteScope) {
+    fn visit_python(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+        scope: CallSiteScope,
+        encloses_class: bool,
+    ) {
         match node.kind() {
             "function_definition" => {
                 // `async def` is still a function_definition (async is a
-                // token); a definition whose enclosing scope is a class body
-                // is a method, possibly wrapped in a decorated_definition.
-                let kind = if python_encloses_class(node) {
+                // token); a definition whose nearest enclosing scope is a
+                // class body is a method, possibly wrapped in a
+                // decorated_definition.
+                let kind = if encloses_class {
                     CallableKind::Method
                 } else {
                     CallableKind::Function
@@ -1956,6 +1959,7 @@ impl Extractor<'_> {
     fn collect_definition_time_bindings<'tree>(
         &mut self,
         node: tree_sitter::Node<'tree>,
+        depth: usize,
     ) -> Vec<WalrusBinding<'tree>> {
         let body = node.child_by_field_name("body").map(|child| child.id());
         let mut bindings = Vec::new();
@@ -1964,20 +1968,24 @@ impl Extractor<'_> {
             if Some(child.id()) == body {
                 continue;
             }
-            self.collect_walrus_bindings(child, &mut bindings, 0);
+            self.collect_walrus_bindings(child, &mut bindings, depth + 1);
         }
         bindings
     }
 
-    fn collect_definition_time_walrus(&mut self, node: tree_sitter::Node<'_>) -> Vec<String> {
-        self.collect_definition_time_bindings(node)
+    fn collect_definition_time_walrus(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+        depth: usize,
+    ) -> Vec<String> {
+        self.collect_definition_time_bindings(node, depth)
             .into_iter()
             .map(|binding| binding.name().to_owned())
             .collect()
     }
 
     fn record_definition_time_walrus(&mut self, node: tree_sitter::Node<'_>) {
-        let bindings = self.collect_definition_time_bindings(node);
+        let bindings = self.collect_definition_time_bindings(node, 0);
         self.record_walrus_bindings(bindings);
     }
 
@@ -2098,7 +2106,7 @@ impl Extractor<'_> {
                 }
             }
             "delete_statement" => {
-                if self.subtree_has_all_subscript(node, 0) {
+                if self.python_statement_mutates_all(node, 0) {
                     self.mark_all_unresolved();
                 }
                 let mut names = Vec::new();
@@ -2128,7 +2136,7 @@ impl Extractor<'_> {
                     }
                     self.record_python_opaque(name);
                 }
-                if self.subtree_has_all_subscript(node, 0) {
+                if self.python_statement_mutates_all(node, 0) {
                     self.mark_all_unresolved();
                 }
                 let mut stars = Vec::new();
@@ -2365,60 +2373,76 @@ impl Extractor<'_> {
         self.record_walrus_in(right);
     }
 
-    /// Collect the nested targets of a chained assignment (`a = b = value`,
-    /// or a pattern outer target `(a, b) = f = value`) into `targets`, and
-    /// return the terminal value node. Every nested target is a rebinding,
-    /// whichever outer-target shape the chain starts from. A bare identifier
-    /// nested target rebinds to the whole terminal value; grouping parentheses
-    /// around it (`(a)`, `((a))`) are not unpacking, so they unwrap to the same
+    /// Record the nested targets of a chained assignment (`a = b = value`,
+    /// or a pattern outer target `(a, b) = f = value`) left-to-right against
+    /// the terminal value. Every nested target is a rebinding, whichever
+    /// outer-target shape the chain starts from. A bare identifier nested
+    /// target rebinds to the whole terminal value; grouping parentheses around
+    /// it (`(a)`, `((a))`) are not unpacking, so they unwrap to the same
     /// bare-identifier case. A name bound inside a real unpack pattern (a
     /// comma-carrying tuple/list, or a star) receives one element of the
     /// unpacked value, so it is recorded as pattern-sourced and never claims
-    /// the terminal value.
-    fn collect_chained_assignment_targets<'tree>(
+    /// the terminal value. Each target's own subscript/pattern walrus bindings
+    /// evaluate at that target in order, after earlier targets were bound.
+    fn record_chained_assignment_targets(
         &mut self,
-        node: tree_sitter::Node<'tree>,
-        targets: &mut Vec<ChainedTarget>,
-    ) -> Option<tree_sitter::Node<'tree>> {
+        node: tree_sitter::Node<'_>,
+        terminal: tree_sitter::Node<'_>,
+    ) {
         let mut value = node.child_by_field_name("right");
         while let Some(current) = value {
             if current.kind() != "assignment" {
                 break;
             }
-            if let Some(inner_left) = current.child_by_field_name("left") {
-                if self.subtree_has_all_subscript(inner_left, 0) {
-                    self.mark_all_unresolved();
-                    self.record_python_opaque("__all__".to_owned());
+            let Some(inner_left) = current.child_by_field_name("left") else {
+                break;
+            };
+            self.record_walrus_in(inner_left);
+            if self.python_target_mutates_all(inner_left, 0) {
+                self.mark_all_unresolved();
+                self.record_python_opaque("__all__".to_owned());
+            }
+            let inner = python_unwrap_grouping_target(inner_left);
+            if inner.kind() == "identifier" {
+                if let Some(name) = node_text(&inner, self.bytes) {
+                    self.record_chained_target_binding(
+                        ChainedTarget::Identifier(name.to_owned()),
+                        terminal,
+                    );
                 }
-                let inner = python_unwrap_grouping_target(inner_left);
-                if inner.kind() == "identifier" {
-                    if let Some(name) = node_text(&inner, self.bytes) {
-                        targets.push(ChainedTarget::Identifier(name.to_owned()));
-                    }
-                } else {
-                    let mut names = Vec::new();
-                    self.collect_pattern_names(inner_left, &mut names, 0);
-                    targets.extend(names.into_iter().map(ChainedTarget::Pattern));
+            } else {
+                let mut names = Vec::new();
+                self.collect_pattern_names(inner_left, &mut names, 0);
+                for name in names {
+                    self.record_chained_target_binding(ChainedTarget::Pattern(name), terminal);
                 }
             }
             value = current.child_by_field_name("right");
         }
-        value
     }
 
     fn record_python_assignment(&mut self, node: tree_sitter::Node<'_>) {
-        if python_terminal_assignment_value(node)
-            .is_some_and(|terminal| python_is_all_alias_value(terminal, self.bytes))
-        {
+        let terminal = python_terminal_assignment_value(node);
+        if terminal.is_some_and(|terminal| python_is_all_alias_value(terminal, self.bytes)) {
             self.note_all_alias();
         }
         let Some(mut left) = node.child_by_field_name("left") else {
             return;
         };
-        // Walrus bindings anywhere in the target subtree (subscripted slices
-        // such as `d[h := 1] = 'a'`) bind at module scope too.
+        // Python evaluates the right-hand side before binding any target:
+        // `f = [f := lambda: 1]` leaves `f` holding the list (opaque), never
+        // the lambda bound by the RHS walrus, and `f = (g := f)` lets the
+        // walrus read the provider `f` had before the assignment. In a chain,
+        // the terminal RHS evaluates first, then each target with its own
+        // walrus bindings binds left-to-right.
+        if let Some(terminal) = terminal {
+            self.record_walrus_in(terminal);
+        }
+        // Walrus bindings anywhere in the outer target subtree (subscripted
+        // slices such as `d[h := 1] = 'a'`) evaluate after the RHS and bind
+        // at module scope too.
         self.record_walrus_in(left);
-        if self.subtree_has_all_subscript(left, 0) {
+        if self.python_target_mutates_all(left, 0) {
             self.mark_all_unresolved();
             self.record_python_opaque("__all__".to_owned());
             let mut names = Vec::new();
@@ -2428,14 +2452,8 @@ impl Extractor<'_> {
                     self.record_python_opaque(name);
                 }
             }
-            self.scan_rhs_walrus(node);
-            let mut chained_targets = Vec::new();
-            if let Some(terminal) =
-                self.collect_chained_assignment_targets(node, &mut chained_targets)
-            {
-                for target in chained_targets {
-                    self.record_chained_target_binding(target, terminal);
-                }
+            if let Some(terminal) = terminal {
+                self.record_chained_assignment_targets(node, terminal);
             }
             return;
         }
@@ -2449,14 +2467,8 @@ impl Extractor<'_> {
         {
             self.mark_all_unresolved();
             self.record_python_opaque("__all__".to_owned());
-            self.scan_rhs_walrus(node);
-            let mut chained_targets = Vec::new();
-            if let Some(terminal) =
-                self.collect_chained_assignment_targets(node, &mut chained_targets)
-            {
-                for target in chained_targets {
-                    self.record_chained_target_binding(target, terminal);
-                }
+            if let Some(terminal) = terminal {
+                self.record_chained_assignment_targets(node, terminal);
             }
             return;
         }
@@ -2465,42 +2477,30 @@ impl Extractor<'_> {
                 return;
             };
             if name == "__all__" {
-                self.record_python_all_assignment(node);
-                if let Some(right) = node.child_by_field_name("right") {
-                    self.record_walrus_in(right);
-                }
-                self.record_python_opaque(name);
-                let mut chained_targets = Vec::new();
-                if let Some(terminal) =
-                    self.collect_chained_assignment_targets(node, &mut chained_targets)
-                {
-                    for target in chained_targets {
-                        self.record_chained_target_binding(target, terminal);
+                // A bare annotation (`__all__: list[str]`) binds nothing at
+                // runtime, exactly like `x: int` below.
+                let Some(terminal) = terminal else {
+                    if node.child_by_field_name("type").is_some() {
+                        return;
                     }
-                }
+                    self.record_python_opaque(name);
+                    return;
+                };
+                self.record_python_all_assignment(node);
+                self.record_python_opaque(name);
+                self.record_chained_assignment_targets(node, terminal);
                 return;
             }
-            // Chained assignment `a = b = value`: collect every target.
-            let mut targets = vec![ChainedTarget::Identifier(name)];
-            let value = self.collect_chained_assignment_targets(node, &mut targets);
-            let Some(value) = value else {
+            let Some(terminal) = terminal else {
                 // A bare annotation (`x: int`) binds nothing at runtime.
                 if node.child_by_field_name("type").is_some() {
                     return;
                 }
-                for target in targets {
-                    self.record_python_opaque(target.into_name());
-                }
+                self.record_python_opaque(name);
                 return;
             };
-            for target in targets {
-                self.record_chained_target_binding(target, value);
-            }
-            // Walrus bindings (and `__all__` mutations) hiding in the RHS
-            // bind module names too: `x = (f := 42)`, `x = __all__.pop()`.
-            if node.child_by_field_name("right").is_some() {
-                self.scan_rhs_walrus(node);
-            }
+            self.record_assignment_target_binding(name, terminal);
+            self.record_chained_assignment_targets(node, terminal);
             return;
         }
         let mut names = Vec::new();
@@ -2516,30 +2516,40 @@ impl Extractor<'_> {
                 self.record_python_opaque(name);
             }
         }
-        if let Some(right) = node.child_by_field_name("right") {
-            self.record_walrus_in(right);
-        }
         // A chained assignment whose OUTER target is a pattern still has
         // nested targets (`(a, b) = f = (1, 2)`): bare identifiers rebind
         // with value-binding semantics (a lambda/alias value stays
         // callable), pattern-sourced names unpack one element and are
         // opaque.
-        let mut chained_targets = Vec::new();
-        if let Some(terminal) = self.collect_chained_assignment_targets(node, &mut chained_targets)
-        {
-            for target in chained_targets {
-                self.record_chained_target_binding(target, terminal);
-            }
+        if let Some(terminal) = terminal {
+            self.record_chained_assignment_targets(node, terminal);
         }
     }
 
     fn record_python_value_binding(&mut self, name: String, right: tree_sitter::Node<'_>) {
+        let value = python_unwrap_parenthesized(right);
+        // Resolve an alias source's live provider BEFORE clearing `name`:
+        // `f = f` reads the provider `f` already had. Resolution is
+        // point-in-time against LIVE providers only: a def/import recorded
+        // earlier but since rebound (opaque event cleared it) must never be
+        // claimed for this alias.
+        let alias_provider = value.and_then(|value| {
+            if value.kind() != "identifier" {
+                return None;
+            }
+            let source = node_text(&value, self.bytes)?;
+            self.live_providers
+                .iter()
+                .rev()
+                .find(|binding| binding.0.as_str() == source)
+                .map(|binding| binding.1.clone())
+        });
         // Any value assignment rebinds the name: clear its live provider
         // first (lambda/alias arms re-establish one below). Without this,
         // `f = 42; g = f` would still claim the stale def's range.
         self.live_providers.retain(|(live, _)| live != &name);
         self.record_explicit_export(name.clone());
-        let Some(value) = python_unwrap_parenthesized(right) else {
+        let Some(value) = value else {
             self.pending_exports.push(PendingExport::Opaque {
                 exported_name: name,
             });
@@ -2559,25 +2569,13 @@ impl Extractor<'_> {
                 });
             }
             "identifier" => {
-                let Some(source) = node_text(&value, self.bytes).map(str::to_owned) else {
+                if node_text(&value, self.bytes).is_none() {
                     self.pending_exports.push(PendingExport::Opaque {
                         exported_name: name,
                     });
                     return;
-                };
-                // Positional occupancy first: if the alias cannot be
-                // resolved to a callable provider, the name stays occupied.
-                // Resolution is point-in-time against LIVE providers only:
-                // a def/import recorded earlier but since rebound (opaque
-                // event cleared it) must never be claimed for this alias.
-                self.record_python_opaque(name.clone());
-                let live = self
-                    .live_providers
-                    .iter()
-                    .rev()
-                    .find(|binding| binding.0 == source)
-                    .map(|binding| binding.1.clone());
-                match live {
+                }
+                match alias_provider {
                     Some(LiveProvider::Range(range)) => {
                         self.module_bindings.push((name.clone(), range.clone()));
                         self.set_live_provider(&name, LiveProvider::Range(range.clone()));
@@ -2600,7 +2598,13 @@ impl Extractor<'_> {
                             source_name: exported,
                         });
                     }
-                    None => {}
+                    None => {
+                        // Positional occupancy: an alias that cannot be
+                        // resolved to a callable provider stays opaque.
+                        self.pending_exports.push(PendingExport::Opaque {
+                            exported_name: name,
+                        });
+                    }
                 }
             }
             _ => {
@@ -2618,7 +2622,7 @@ impl Extractor<'_> {
         // Walrus bindings anywhere in the target subtree (subscripted slices
         // such as `d[h := 1] += 2`) bind at module scope too.
         self.record_walrus_in(left);
-        if self.subtree_has_all_subscript(left, 0) {
+        if self.python_target_mutates_all(left, 0) {
             self.mark_all_unresolved();
             self.record_python_opaque("__all__".to_owned());
             let mut names = Vec::new();
@@ -2628,7 +2632,6 @@ impl Extractor<'_> {
                     self.record_python_opaque(name);
                 }
             }
-            self.scan_rhs_walrus(node);
             return;
         }
         // Walrus bindings / `__all__` mutations hiding in the RHS bind
@@ -2761,30 +2764,113 @@ impl Extractor<'_> {
         }
     }
 
-    /// Whether the subtree contains a subscript of `__all__` (modulo
-    /// parentheses), as in `__all__[0] = ...` or `del (__all__)[0]`: any
-    /// such mutation makes the literal contents unknowable. Does not
-    /// descend into nested function/class/lambda scopes.
-    fn subtree_has_all_subscript(&mut self, node: tree_sitter::Node<'_>, depth: usize) -> bool {
-        if matches!(
-            node.kind(),
-            "function_definition" | "class_definition" | "lambda"
-        ) {
-            return false;
-        }
+    /// Whether an assignment target (possibly parenthesized or a
+    /// destructuring pattern) mutates `__all__` by subscript, as in
+    /// `__all__[0] = ...`, `(__all__)[0] = ...`, `__all__[0][1] = ...`, or
+    /// `__all__[0], x = ...`. Index expressions and right-hand-side reads of
+    /// a `__all__` element are not target positions.
+    fn python_target_mutates_all(&mut self, node: tree_sitter::Node<'_>, depth: usize) -> bool {
         if depth >= MAX_EXTRACTOR_DEPTH {
             self.depth_limited = true;
             return true;
         }
-        if node.kind() == "subscript"
-            && let Some(value) = node.child_by_field_name("value")
-            && self.is_all_identifier(value)
-        {
+        let node = python_unwrap_grouping_target(node);
+        match node.kind() {
+            "subscript" => {
+                let Some(value) = node.child_by_field_name("value") else {
+                    return false;
+                };
+                if self.is_all_identifier(value) {
+                    return true;
+                }
+                self.python_target_mutates_all(value, depth + 1)
+            }
+            "attribute" => node
+                .child_by_field_name("object")
+                .is_some_and(|object| self.python_target_mutates_all(object, depth + 1)),
+            "pattern_list"
+            | "tuple_pattern"
+            | "list_pattern"
+            | "list"
+            | "tuple"
+            | "expression_list"
+            | "parenthesized_expression"
+            | "list_splat_pattern"
+            | "splat_pattern"
+            | "as_pattern_target" => {
+                let mut cursor = node.walk();
+                let children: Vec<_> = node
+                    .named_children(&mut cursor)
+                    .filter(|child| child.kind() != "comment")
+                    .collect();
+                children
+                    .into_iter()
+                    .any(|child| self.python_target_mutates_all(child, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a statement subtree contains a subscript mutation of `__all__`
+    /// in a target position: assignment and augmented-assignment left sides,
+    /// `for` targets, `del` targets, `with ... as` targets, and mutations
+    /// nested in compound-statement bodies. Reads such as `if __all__[0]:` or
+    /// `x = __all__[0]` do not poison the literal export list. Nested
+    /// function/class/lambda scopes are skipped.
+    fn python_statement_mutates_all(&mut self, node: tree_sitter::Node<'_>, depth: usize) -> bool {
+        if depth >= MAX_EXTRACTOR_DEPTH {
+            self.depth_limited = true;
             return true;
         }
-        let mut cursor = node.walk();
-        node.named_children(&mut cursor)
-            .any(|child| self.subtree_has_all_subscript(child, depth + 1))
+        match node.kind() {
+            "function_definition" | "class_definition" | "lambda" => false,
+            "assignment" | "augmented_assignment" => {
+                if node
+                    .child_by_field_name("left")
+                    .is_some_and(|left| self.python_target_mutates_all(left, depth + 1))
+                {
+                    return true;
+                }
+                // Chained assignments nest on the right-hand side.
+                node.child_by_field_name("right")
+                    .is_some_and(|right| self.python_statement_mutates_all(right, depth + 1))
+            }
+            "for_statement" => {
+                if node
+                    .child_by_field_name("left")
+                    .is_some_and(|left| self.python_target_mutates_all(left, depth + 1))
+                {
+                    return true;
+                }
+                ["right", "body", "alternative"].iter().any(|field| {
+                    node.child_by_field_name(field)
+                        .is_some_and(|child| self.python_statement_mutates_all(child, depth + 1))
+                })
+            }
+            "delete_statement" => {
+                let mut cursor = node.walk();
+                let children: Vec<_> = node
+                    .named_children(&mut cursor)
+                    .filter(|child| child.kind() != "comment")
+                    .collect();
+                children
+                    .into_iter()
+                    .any(|child| self.python_target_mutates_all(child, depth + 1))
+            }
+            "as_pattern" => node
+                .child_by_field_name("alias")
+                .is_some_and(|alias| self.python_target_mutates_all(alias, depth + 1)),
+            _ => {
+                let mut cursor = node.walk();
+                let children: Vec<_> = node
+                    .named_children(&mut cursor)
+                    .filter(|child| child.kind() != "comment")
+                    .collect();
+                children
+                    .into_iter()
+                    .any(|child| self.python_statement_mutates_all(child, depth + 1))
+            }
+        }
     }
 
     /// Collect module specifiers of conditional star imports
@@ -2825,10 +2911,17 @@ impl Extractor<'_> {
     }
 
     /// Collect names bound by walrus operators (`(x := ...)`) for the
-    /// compound-binding collector, whose events are opaque by design.
-    fn collect_walrus_names(&mut self, node: tree_sitter::Node<'_>, out: &mut Vec<String>) {
+    /// compound-binding collector, whose events are opaque by design. `depth`
+    /// is threaded from the caller so nested collectors share one recursion
+    /// budget instead of each resetting the cap.
+    fn collect_walrus_names(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+        out: &mut Vec<String>,
+        depth: usize,
+    ) {
         let mut bindings = Vec::new();
-        self.collect_walrus_bindings(node, &mut bindings, 0);
+        self.collect_walrus_bindings(node, &mut bindings, depth);
         out.extend(
             bindings
                 .into_iter()
@@ -2917,7 +3010,7 @@ impl Extractor<'_> {
                 // Def-time evaluation (defaults, bases, return annotations,
                 // keyword arguments) happens when the compound statement
                 // executes, at module scope. Record it before the name.
-                out.extend(self.collect_definition_time_walrus(node));
+                out.extend(self.collect_definition_time_walrus(node, depth));
                 if let Some(name) = node
                     .child_by_field_name("name")
                     .and_then(|name_node| node_text(&name_node, self.bytes))
@@ -2934,7 +3027,7 @@ impl Extractor<'_> {
                     if Some(child.id()) == def_child {
                         continue;
                     }
-                    self.collect_walrus_names(child, out);
+                    self.collect_walrus_names(child, out, depth + 1);
                 }
                 if let Some(definition) = node.child_by_field_name("definition") {
                     self.collect_python_bound_names(definition, out, depth + 1);
@@ -3005,10 +3098,10 @@ impl Extractor<'_> {
             }
             "assignment" | "augmented_assignment" => {
                 if let Some(left) = node.child_by_field_name("left") {
-                    self.collect_pattern_names(left, out, 0);
+                    self.collect_pattern_names(left, out, depth + 1);
                     // Walrus bindings in subscripted targets
                     // (`d[h := 1] = 'a'`) bind at module scope too.
-                    self.collect_walrus_names(left, out);
+                    self.collect_walrus_names(left, out, depth + 1);
                 }
                 if python_terminal_assignment_value(node)
                     .is_some_and(|terminal| python_is_all_alias_value(terminal, self.bytes))
@@ -3035,8 +3128,8 @@ impl Extractor<'_> {
             }
             "for_statement" => {
                 if let Some(left) = node.child_by_field_name("left") {
-                    self.collect_pattern_names(left, out, 0);
-                    self.collect_walrus_names(left, out);
+                    self.collect_pattern_names(left, out, depth + 1);
+                    self.collect_walrus_names(left, out, depth + 1);
                 }
                 for field in ["right", "body", "alternative"] {
                     if let Some(child) = node.child_by_field_name(field) {
@@ -3061,7 +3154,7 @@ impl Extractor<'_> {
                 // (possibly parenthesized). Match `case ... as x`: the
                 // alias identifier is the last named child, unfielded.
                 if let Some(alias) = node.child_by_field_name("alias") {
-                    self.collect_pattern_names(alias, out, 0);
+                    self.collect_pattern_names(alias, out, depth + 1);
                 } else {
                     let mut cursor = node.walk();
                     let children: Vec<tree_sitter::Node<'_>> =
@@ -3146,7 +3239,7 @@ impl Extractor<'_> {
             }
             "type_alias_statement" => {
                 if let Some(left) = node.child_by_field_name("left") {
-                    self.collect_pattern_names(left, out, 0);
+                    self.collect_pattern_names(left, out, depth + 1);
                 }
             }
             "call" => {
@@ -3170,8 +3263,8 @@ impl Extractor<'_> {
             "delete_statement" => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
-                    self.collect_pattern_names(child, out, 0);
-                    self.collect_walrus_names(child, out);
+                    self.collect_pattern_names(child, out, depth + 1);
+                    self.collect_walrus_names(child, out, depth + 1);
                 }
             }
             _ => {
@@ -3184,12 +3277,17 @@ impl Extractor<'_> {
     }
 
     /// Rust node kinds.
-    fn visit_rust(&mut self, node: tree_sitter::Node<'_>, scope: CallSiteScope) {
+    fn visit_rust(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+        scope: CallSiteScope,
+        in_impl_or_trait: bool,
+    ) {
         match node.kind() {
             "function_item" => {
                 // `async fn` is still a function_item; one declared inside an
                 // impl or trait declaration list is a method.
-                let kind = if rust_in_impl_or_trait(node) {
+                let kind = if in_impl_or_trait {
                     CallableKind::Method
                 } else {
                     CallableKind::Function
